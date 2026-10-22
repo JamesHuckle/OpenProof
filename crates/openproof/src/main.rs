@@ -1,6 +1,13 @@
 //! OpenProof command line and desktop app.
 
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod bench;
+mod png;
+mod review;
+mod server;
+#[cfg(windows)]
+mod win;
 
 use std::io::Read;
 
@@ -18,16 +25,48 @@ Usage:
   openproof rewrite [TEXT|-]      Rewrite text in an app's style (--app, --style)
   openproof add-word WORD         Add a word to your dictionary
   openproof bench [--models a,b] [--cpu] [--out FILE]
+  openproof serve [PORT]          Run only the local HTTP API (default port 38111)
   openproof paths                 Show where settings, dictionary and models live
 ";
 
+#[cfg(windows)]
+fn run_app() -> Result<(), String> {
+    win::app::run()
+}
+
+#[cfg(not(windows))]
+fn run_app() -> Result<(), String> {
+    eprintln!("The desktop app is Windows-only for now; serving the API instead.");
+    let engine = std::sync::Arc::new(engine());
+    let (srv, port) = server::bind(&engine, server::DEFAULT_PORT)?;
+    eprintln!("OpenProof API on http://127.0.0.1:{port}");
+    server::serve(engine, srv)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Release builds are GUI-subsystem (no console window for the tray app);
+    // reconnect to the terminal for command-line use.
+    #[cfg(windows)]
+    if !args.is_empty() && args[0] != "review" {
+        unsafe {
+            let _ = windows::Win32::System::Console::AttachConsole(windows::Win32::System::Console::ATTACH_PARENT_PROCESS);
+        }
+    }
     let result = match args.first().map(String::as_str) {
         Some("check") => cmd_check(&args[1..], false),
         Some("rewrite") => cmd_check(&args[1..], true),
         Some("add-word") => engine().add_word(args.get(1).map(String::as_str).unwrap_or("")),
         Some("bench") => bench::run(&args[1..]),
+        Some("review") => review::run(&args[1..]),
+        Some("serve") => {
+            let port = args.get(1).and_then(|p| p.parse().ok()).unwrap_or(server::DEFAULT_PORT);
+            let engine = std::sync::Arc::new(engine());
+            server::bind(&engine, port).and_then(|(srv, port)| {
+                eprintln!("OpenProof API on http://127.0.0.1:{port}");
+                server::serve(engine, srv)
+            })
+        }
         Some("paths") => {
             let p = Paths::discover();
             println!("settings:   {}\ndictionary: {}\nmodels:     {}\nruntime:    {}", p.config().display(), p.dictionary().display(), p.models().display(), p.runtime().display());
@@ -37,10 +76,10 @@ fn main() {
             print!("{USAGE}");
             Ok(())
         }
-        _ => {
-            print!("{USAGE}");
-            Ok(())
-        }
+        None => run_app(),
+        Some(other) => Err(format!("unknown command {other}
+
+{USAGE}")),
     };
     if let Err(e) = result {
         eprintln!("openproof: {e}");

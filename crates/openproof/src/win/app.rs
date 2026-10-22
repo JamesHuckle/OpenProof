@@ -1,0 +1,571 @@
+//! The always-on desktop app: tray icon, global shortcut, check-as-you-type
+//! and applying accepted fixes back into the original app.
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
+
+use global_hotkey::hotkey::HotKey;
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+use openproof_core::config::{Config, Paths};
+use openproof_core::{CheckRequest, CheckResult, Engine, diff, text};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon, TrayIconBuilder};
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect};
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext};
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_A;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::w;
+
+use super::badge::{self, BadgeState};
+use super::input;
+use super::uia::{Focused, Uia};
+use crate::review::{ReviewInput, ReviewOutput};
+use crate::server;
+
+enum Job {
+    /// Shortcut pressed: check the focused field (or selection) now.
+    Manual,
+    /// Badge clicked: review the last check.
+    Review,
+    SetAuto(bool),
+    ReloadConfig,
+}
+
+/// Where checked text came from, so fixes go back to the same place.
+enum Source {
+    Field(Focused),
+    Selection(Focused),
+    Clipboard { hwnd: HWND, selected_all: bool },
+}
+
+pub fn run() -> Result<(), String> {
+    let result = run_inner();
+    if let Err(e) = &result {
+        let paths = Paths::discover();
+        let _ = std::fs::create_dir_all(paths.logs());
+        let _ = std::fs::write(paths.logs().join("openproof-error.log"), e);
+    }
+    result
+}
+
+fn run_inner() -> Result<(), String> {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _mutex = CreateMutexW(None, true, w!("Local\\OpenProofSingleInstance"));
+        if windows::Win32::Foundation::GetLastError() == windows::Win32::Foundation::ERROR_ALREADY_EXISTS {
+            return Err("OpenProof is already running (see the tray)".into());
+        }
+    }
+    let paths = Paths::discover();
+    let config = Config::load(&paths.config()).unwrap_or_default();
+    if !paths.config().exists() {
+        let _ = config.save(&paths.config());
+    }
+    let engine = Arc::new(Engine::from_config(config.clone(), paths.clone()));
+
+    let (http, port) = server::bind(&engine, server::DEFAULT_PORT)?;
+    {
+        let engine = engine.clone();
+        std::thread::Builder::new()
+            .name("openproof-http".into())
+            .spawn(move || {
+                let _ = server::serve(engine, http);
+            })
+            .map_err(|e| e.to_string())?;
+    }
+    std::thread::Builder::new().name("openproof-keys".into()).spawn(input::run_keyboard_hook).map_err(|e| e.to_string())?;
+
+    let (tx, rx) = mpsc::channel::<Job>();
+    {
+        let engine = engine.clone();
+        let auto = config.auto_check;
+        std::thread::Builder::new()
+            .name("openproof-worker".into())
+            .spawn(move || Worker::new(engine, auto, port).run(rx))
+            .map_err(|e| e.to_string())?;
+    }
+
+    // UI thread: badge window, tray icon and shortcut.
+    badge::create().map_err(|e| e.to_string())?;
+    let hotkeys = GlobalHotKeyManager::new().map_err(|e| e.to_string())?;
+    let hotkey: HotKey = config.hotkey.parse().unwrap_or_else(|_| "Ctrl+Alt+G".parse().unwrap());
+    let hotkey_ok = hotkeys.register(hotkey).is_ok();
+
+    let check_now = MenuItem::new(format!("Check now\t{}", config.hotkey), true, None);
+    let auto_item = CheckMenuItem::new("Check as I type", true, config.auto_check, None);
+    let settings = MenuItem::new("Settings and app styles\u{2026}", true, None);
+    let dictionary = MenuItem::new("Dictionary\u{2026}", true, None);
+    let quit = MenuItem::new("Quit OpenProof", true, None);
+    let menu = Menu::new();
+    let model_line = MenuItem::new(
+        engine.llm().map_or("Model: off (rules only)".to_string(), |l| format!("Model: {}", l.describe())),
+        false,
+        None,
+    );
+    menu.append_items(&[&check_now, &auto_item, &PredefinedMenuItem::separator(), &settings, &dictionary, &model_line, &PredefinedMenuItem::separator(), &quit])
+        .map_err(|e| e.to_string())?;
+    let tooltip = if hotkey_ok {
+        format!("OpenProof \u{2013} {} to check", config.hotkey)
+    } else {
+        format!("OpenProof \u{2013} shortcut {} is taken; use the tray menu", config.hotkey)
+    };
+    let _tray = TrayIconBuilder::new()
+        .with_icon(tray_icon_image())
+        .with_tooltip(tooltip)
+        .with_menu(Box::new(menu))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let mut config_mtime = std::fs::metadata(paths.config()).and_then(|m| m.modified()).ok();
+    unsafe {
+        SetTimer(None, 1, 50, None);
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+            if msg.message != WM_TIMER {
+                continue;
+            }
+            while let Ok(ev) = GlobalHotKeyEvent::receiver().try_recv() {
+                if ev.id == hotkey.id() && ev.state == HotKeyState::Pressed {
+                    let _ = tx.send(Job::Manual);
+                }
+            }
+            while let Ok(ev) = MenuEvent::receiver().try_recv() {
+                if ev.id == check_now.id() {
+                    let _ = tx.send(Job::Manual);
+                } else if ev.id == auto_item.id() {
+                    let on = auto_item.is_checked();
+                    let _ = tx.send(Job::SetAuto(on));
+                    let mut cfg = engine.config();
+                    cfg.auto_check = on;
+                    let _ = cfg.save(&paths.config());
+                    config_mtime = std::fs::metadata(paths.config()).and_then(|m| m.modified()).ok();
+                } else if ev.id == settings.id() {
+                    open_file(&paths.config());
+                } else if ev.id == dictionary.id() {
+                    if !paths.dictionary().exists() {
+                        let _ = std::fs::write(paths.dictionary(), "# One word per line. Words here are never flagged.\n");
+                    }
+                    open_file(&paths.dictionary());
+                } else if ev.id == quit.id() {
+                    if let Some(llm) = engine.llm() {
+                        llm.unload();
+                    }
+                    PostQuitMessage(0);
+                }
+            }
+            while tray_icon::TrayIconEvent::receiver().try_recv().is_ok() {}
+            if badge::CLICKED.swap(false, Ordering::Relaxed) {
+                let _ = tx.send(Job::Review);
+            }
+            // Pick up edits to config.toml (styles, dialect) without a restart.
+            let mtime = std::fs::metadata(paths.config()).and_then(|m| m.modified()).ok();
+            if mtime != config_mtime {
+                config_mtime = mtime;
+                let _ = tx.send(Job::ReloadConfig);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn open_file(path: &std::path::Path) {
+    let _ = std::process::Command::new("notepad.exe").arg(path).spawn();
+}
+
+struct Worker {
+    engine: Arc<Engine>,
+    uia: Uia,
+    auto: bool,
+    /// The field the badge currently refers to.
+    last: Option<(Source, CheckResult)>,
+    last_focus_poll: Instant,
+    port: u16,
+}
+
+/// Pause after typing before an automatic check (ms).
+const TYPING_PAUSE_MS: u64 = 900;
+
+impl Worker {
+    fn new(engine: Arc<Engine>, auto: bool, port: u16) -> Self {
+        Self { engine, uia: Uia::new().expect("UI Automation unavailable"), auto, last: None, last_focus_poll: Instant::now(), port }
+    }
+
+    fn run(mut self, rx: mpsc::Receiver<Job>) {
+        loop {
+            match rx.recv_timeout(Duration::from_millis(150)) {
+                Ok(Job::Manual) => self.manual(),
+                Ok(Job::Review) => self.review_last(),
+                Ok(Job::SetAuto(on)) => {
+                    self.auto = on;
+                    if !on {
+                        badge::hide();
+                    }
+                }
+                Ok(Job::ReloadConfig) => {
+                    let paths = self.engine.paths().clone();
+                    if let Ok(cfg) = Config::load(&paths.config()) {
+                        self.auto = cfg.auto_check;
+                        self.engine.set_config(cfg);
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => self.tick(),
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    }
+
+    /// Background loop: follow focus and check finished sentences.
+    fn tick(&mut self) {
+        if self.last_focus_poll.elapsed() > Duration::from_millis(300) {
+            self.last_focus_poll = Instant::now();
+            self.follow_focus();
+        }
+        if !self.auto {
+            return;
+        }
+        let idle = input::now_ms().saturating_sub(input::LAST_KEY_MS.load(Ordering::Relaxed));
+        if idle < TYPING_PAUSE_MS || !input::TYPED.load(Ordering::Relaxed) {
+            return;
+        }
+        let had_issues = matches!(badge::current(), BadgeState::Issues(_));
+        // Check after a finished sentence, or re-count while fixing things by hand.
+        if !(input::SENTENCE_ENDED.swap(false, Ordering::Relaxed) || had_issues) {
+            return;
+        }
+        input::TYPED.store(false, Ordering::Relaxed);
+        let Some(f) = self.uia.read_focused() else { return };
+        let cfg = self.engine.config();
+        let profile = cfg.profile_for(&f.process, &f.title);
+        if profile.is_some_and(|p| p.disabled || p.auto_check == Some(false)) || f.text.trim().is_empty() {
+            return;
+        }
+        let req = CheckRequest { text: f.text.clone(), app: f.process.clone(), title: f.title.clone(), only_complete: true, ..Default::default() };
+        let rect = f.rect;
+        let slow = self.engine.llm().is_some_and(|l| !l.is_loaded());
+        if slow {
+            badge::show(BadgeState::Checking, rect);
+        }
+        let result = self.engine.check(&req);
+        // Only show the badge if the user is still in the same field.
+        if let Some(now) = self.uia.focused_element()
+            && self.uia.same_element(&now, &f.element)
+        {
+            badge::show(state_for(&result), rect);
+        }
+        self.last = Some((Source::Field(f), result));
+    }
+
+    fn follow_focus(&mut self) {
+        let Some((Source::Field(f) | Source::Selection(f), _)) = &self.last else { return };
+        match self.uia.focused_element() {
+            Some(now) if self.uia.same_element(&now, &f.element) => {
+                // Keep the badge on the field if its window moved.
+                if badge::current() != BadgeState::Hidden {
+                    let rect = unsafe { now.CurrentBoundingRectangle().unwrap_or(f.rect) };
+                    if rect != f.rect {
+                        badge::show(badge::current(), rect);
+                        if let Some((Source::Field(f) | Source::Selection(f), _)) = &mut self.last {
+                            f.rect = rect;
+                        }
+                    }
+                }
+            }
+            _ => {
+                if badge::current() != BadgeState::Hidden {
+                    badge::hide();
+                }
+            }
+        }
+    }
+
+    fn manual(&mut self) {
+        input::wait_for_modifiers_released();
+        let (source, text, app, title, rect) = match self.uia.read_focused() {
+            Some(f) if f.selection.is_some() => {
+                let t = f.selection.clone().unwrap();
+                let (a, ti, r) = (f.process.clone(), f.title.clone(), f.rect);
+                (Source::Selection(f), t, a, ti, r)
+            }
+            Some(f) if !f.text.trim().is_empty() => {
+                let t = f.text.clone();
+                let (a, ti, r) = (f.process.clone(), f.title.clone(), f.rect);
+                (Source::Field(f), t, a, ti, r)
+            }
+            _ => {
+                // Apps without UI Automation text: fall back to the clipboard.
+                let (hwnd, app) = super::uia::foreground_process();
+                let Some((t, selected_all)) = input::copy_selection_or_all() else {
+                    badge::show(BadgeState::Error, cursor_rect());
+                    return;
+                };
+                (Source::Clipboard { hwnd, selected_all }, t, app, super::uia::window_title(hwnd), cursor_rect())
+            }
+        };
+        badge::show(BadgeState::Checking, rect);
+        let result = self.engine.check(&CheckRequest { text, app: app.clone(), title: title.clone(), ..Default::default() });
+        badge::show(state_for(&result), rect);
+        self.open_review(source, result, app, title, rect);
+    }
+
+    fn review_last(&mut self) {
+        let Some((source, _)) = self.last.take() else { return };
+        // Re-check so the review reflects edits made since (cached, so fast).
+        let Source::Field(f) = source else { return };
+        let Some(fresh) = self.uia.read_focused().filter(|n| self.uia.same_element(&n.element, &f.element)) else {
+            badge::hide();
+            return;
+        };
+        let (app, title, rect) = (fresh.process.clone(), fresh.title.clone(), fresh.rect);
+        let result = self.engine.check(&CheckRequest { text: fresh.text.clone(), app: app.clone(), title: title.clone(), ..Default::default() });
+        self.open_review(Source::Field(fresh), result, app, title, rect);
+    }
+
+    fn open_review(&mut self, source: Source, result: CheckResult, app: String, title: String, anchor: RECT) {
+        let hwnd = match &source {
+            Source::Field(f) | Source::Selection(f) => f.hwnd,
+            Source::Clipboard { hwnd, .. } => *hwnd,
+        };
+        let style = self.engine.config().style_for(&app, &title);
+        let dir = std::env::temp_dir();
+        let stamp = input::now_ms();
+        let in_path = dir.join(format!("openproof-review-{stamp}.json"));
+        let out_path = dir.join(format!("openproof-review-{stamp}.out.json"));
+        let n = result.suggestions.len().max(1);
+        let height = (130.0 + 78.0 * n.min(5) as f32).min(560.0) + 20.0;
+        let input = ReviewInput { result: result.clone(), app, title, style, pos: review_position(anchor, 460.0, height), target_hwnd: hwnd.0 as isize, port: self.port };
+        if std::fs::write(&in_path, serde_json::to_string(&input).unwrap()).is_err() {
+            return;
+        }
+        unsafe {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+        }
+        let exe = std::env::current_exe().unwrap_or_else(|_| "openproof.exe".into());
+        let status = std::process::Command::new(exe).arg("review").arg(&in_path).arg(&out_path).status();
+        let _ = std::fs::remove_file(&in_path);
+        let output: ReviewOutput = std::fs::read_to_string(&out_path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        let _ = std::fs::remove_file(&out_path);
+        if status.is_err() {
+            return;
+        }
+        badge::hide();
+        if let Some(final_text) = output.final_text {
+            self.apply(&source, &result.text, &final_text);
+        }
+        // Refresh the badge for the field we just edited.
+        if let Source::Field(f) | Source::Selection(f) = &source
+            && let Some(now) = self.uia.read_focused().filter(|n| self.uia.same_element(&n.element, &f.element))
+        {
+            let r = self.engine.check(&CheckRequest { text: now.text.clone(), app: now.process.clone(), title: now.title.clone(), only_complete: true, ..Default::default() });
+            badge::show(state_for(&r), now.rect);
+            self.last = Some((Source::Field(now), r));
+        }
+    }
+
+    /// Writes accepted changes back: sentence by sentence through UI
+    /// Automation when possible (keeps formatting elsewhere in the document),
+    /// otherwise by pasting over the selection or the whole field.
+    fn apply(&self, source: &Source, original: &str, final_text: &str) {
+        match source {
+            Source::Field(f) => {
+                input::restore_focus(f.hwnd);
+                self.uia.focus(&f.element);
+                if f.text_pattern {
+                    let blocks = changed_blocks(original, final_text);
+                    let mut done = 0;
+                    for (old, new) in &blocks {
+                        // Re-read: earlier replacements shift the text.
+                        let current = self.uia.read_focused().map(|n| n.text).unwrap_or_else(|| original.to_string());
+                        match self.uia.select_text(&f.element, old, &current) {
+                            Ok(()) => {
+                                let _ = input::paste_text(new);
+                                std::thread::sleep(Duration::from_millis(80));
+                                done += 1;
+                            }
+                            Err(e) => {
+                                log(&format!("select failed in {}: {e}", f.process));
+                                break;
+                            }
+                        }
+                    }
+                    if done == blocks.len() {
+                        log(&format!("applied {done} sentence(s) in {} via selection", f.process));
+                        return;
+                    }
+                    if done > 0 {
+                        return; // partly applied; don't risk replacing the whole field
+                    }
+                }
+                match self.uia.set_value(&f.element, final_text) {
+                    Ok(()) => log(&format!("applied in {} via SetValue", f.process)),
+                    Err(e) => {
+                        log(&format!("SetValue failed in {}: {e}; pasting over Ctrl+A", f.process));
+                        if original.len() <= 8000 {
+                            input::ctrl(VK_A);
+                            std::thread::sleep(Duration::from_millis(40));
+                            let _ = input::paste_text(final_text);
+                        }
+                    }
+                }
+            }
+            Source::Selection(f) => {
+                input::restore_focus(f.hwnd);
+                self.uia.focus(&f.element);
+                if f.text_pattern
+                    && let Err(e) = self.uia.select_text(&f.element, original, &f.text)
+                {
+                    log(&format!("reselect failed in {}: {e}", f.process));
+                }
+                let _ = input::paste_text(final_text);
+            }
+            Source::Clipboard { hwnd, selected_all } => {
+                input::restore_focus(*hwnd);
+                if *selected_all {
+                    input::ctrl(VK_A);
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+                let _ = input::paste_text(final_text);
+            }
+        }
+    }
+}
+
+/// Appends a line to logs/openproof.log (kept under 1 MB).
+fn log(line: &str) {
+    use std::io::Write;
+    let path = Paths::discover().logs().join("openproof.log");
+    if std::fs::metadata(&path).map(|m| m.len() > 1_000_000).unwrap_or(false) {
+        let _ = std::fs::remove_file(&path);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{} {line}", input::now_ms());
+    }
+}
+
+fn state_for(r: &CheckResult) -> BadgeState {
+    let n = r.suggestions.iter().filter(|s| !s.tentative).count();
+    if r.model_error.is_some() && n == 0 {
+        BadgeState::Error
+    } else if n == 0 {
+        BadgeState::Clean
+    } else {
+        BadgeState::Issues(n)
+    }
+}
+
+/// Groups the differences between `original` and `final_text` into whole
+/// sentences: (old sentence text, new sentence text).
+pub fn changed_blocks(original: &str, final_text: &str) -> Vec<(String, String)> {
+    let edits = diff::word_edits(original, final_text);
+    let sentences = text::split_sentences(original);
+    let mut blocks: Vec<std::ops::Range<usize>> = Vec::new();
+    for e in &edits {
+        let start = sentences.iter().find(|s| s.range.end >= e.range.start).map_or(e.range.start, |s| s.range.start.min(e.range.start));
+        let end = sentences.iter().rev().find(|s| s.range.start <= e.range.end).map_or(e.range.end, |s| s.range.end.max(e.range.end));
+        match blocks.last_mut() {
+            Some(b) if start <= b.end => b.end = b.end.max(end),
+            _ => blocks.push(start..end),
+        }
+    }
+    blocks
+        .into_iter()
+        .map(|b| {
+            let inside: Vec<diff::Edit> = edits
+                .iter()
+                .filter(|e| e.range.start >= b.start && e.range.end <= b.end)
+                .map(|e| diff::Edit { range: e.range.start - b.start..e.range.end - b.start, replacement: e.replacement.clone() })
+                .collect();
+            let old = original[b.clone()].to_string();
+            let new = diff::apply_edits(&old, &inside);
+            (old, new)
+        })
+        .collect()
+}
+
+fn cursor_rect() -> RECT {
+    let mut p = windows::Win32::Foundation::POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut p);
+    }
+    RECT { left: p.x - 40, top: p.y - 40, right: p.x + 40, bottom: p.y + 40 }
+}
+
+/// Places the review panel next to the field, inside the monitor, in
+/// logical points.
+fn review_position(anchor: RECT, width: f32, height: f32) -> Option<[f32; 2]> {
+    unsafe {
+        let mon = MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(mon, &mut info).as_bool() {
+            return None;
+        }
+        let (mut dx, mut dy) = (96u32, 96u32);
+        let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+        let scale = dx as f32 / 96.0;
+        let wa = info.rcWork;
+        let (w, h) = ((width * scale) as i32, (height * scale) as i32);
+        let mut x = anchor.right - w;
+        let mut y = anchor.bottom + (4.0 * scale) as i32;
+        if y + h > wa.bottom {
+            y = anchor.top - h - (4.0 * scale) as i32;
+        }
+        if y < wa.top {
+            y = wa.bottom - h; // field fills the screen: sit at its bottom edge
+        }
+        x = x.clamp(wa.left, (wa.right - w).max(wa.left));
+        y = y.clamp(wa.top, (wa.bottom - h).max(wa.top));
+        Some([x as f32 / scale, y as f32 / scale])
+    }
+}
+
+/// A blue rounded square with a white tick, drawn in code.
+fn tray_icon_image() -> Icon {
+    const S: usize = 32;
+    let mut rgba = vec![0u8; S * S * 4];
+    let tick = |x: f32, y: f32| -> f32 {
+        // Distance to the two strokes of a tick.
+        let seg = |ax: f32, ay: f32, bx: f32, by: f32| {
+            let (vx, vy, wx, wy) = (bx - ax, by - ay, x - ax, y - ay);
+            let t = ((wx * vx + wy * vy) / (vx * vx + vy * vy)).clamp(0.0, 1.0);
+            ((wx - t * vx).powi(2) + (wy - t * vy).powi(2)).sqrt()
+        };
+        seg(9.0, 16.5, 14.0, 21.5).min(seg(14.0, 21.5, 23.5, 10.5))
+    };
+    for y in 0..S {
+        for x in 0..S {
+            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+            // Rounded square, radius 8.
+            let (cx, cy) = (fx.clamp(8.0, 24.0), fy.clamp(8.0, 24.0));
+            let d = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt();
+            let a = (8.5 - d).clamp(0.0, 1.0);
+            let t = (2.4 - tick(fx, fy)).clamp(0.0, 1.0);
+            let mix = |bg: f32| (bg * (1.0 - t) + 255.0 * t) as u8;
+            let i = (y * S + x) * 4;
+            rgba[i] = mix(10.0);
+            rgba[i + 1] = mix(132.0);
+            rgba[i + 2] = mix(255.0);
+            rgba[i + 3] = (a * 255.0) as u8;
+        }
+    }
+    Icon::from_rgba(rgba, S as u32, S as u32).expect("tray icon")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::changed_blocks;
+
+    #[test]
+    fn groups_changes_by_sentence() {
+        let o = "Hello there. I has a apple. This is fine.\nTheir going home.";
+        let f = "Hello there. I have an apple. This is fine.\nThey're going home.";
+        assert_eq!(
+            changed_blocks(o, f),
+            vec![("I has a apple.".to_string(), "I have an apple.".to_string()), ("Their going home.".to_string(), "They're going home.".to_string())]
+        );
+    }
+}

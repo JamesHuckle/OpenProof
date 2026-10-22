@@ -430,12 +430,30 @@ fn accept_correction(original: &str, corrected: &str) -> Option<Vec<Edit>> {
     if co < lo * 0.6 || co > lo * 1.5 + 8.0 {
         return None;
     }
-    let edits = diff::word_edits(original, corrected);
-    let words = original.split_whitespace().count();
-    if words >= 4 && diff::change_ratio(original, &edits) > 0.5 {
+    // A question stays a question; an answer to it is not a correction.
+    if original.trim_end().ends_with('?') && !corrected.trim_end().ends_with('?') {
         return None;
     }
-    Some(edits)
+    // A correction stays close to the original letter for letter; an
+    // answer or a rewrite does not.
+    let distance = edit_distance(&original.to_lowercase(), &corrected.to_lowercase()) as f32;
+    if distance / lo.max(co).max(1.0) > 0.35 {
+        return None;
+    }
+    Some(diff::word_edits(original, corrected))
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut cur = vec![i + 1; b.len() + 1];
+        for (j, cb) in b.iter().enumerate() {
+            cur[j + 1] = (prev[j] + usize::from(ca != *cb)).min(prev[j + 1] + 1).min(cur[j] + 1);
+        }
+        prev = cur;
+    }
+    prev[b.len()]
 }
 
 fn classify(original: &str, replacement: &str, is_word: impl Fn(&str) -> bool) -> Category {
@@ -494,4 +512,17 @@ fn write_lines(path: &std::path::Path, lines: &[String]) -> Result<(), String> {
     let mut body = lines.join("\n");
     body.push('\n');
     std::fs::write(path, body).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::accept_correction;
+
+    #[test]
+    fn guard_accepts_fixes_and_rejects_answers() {
+        assert!(accept_correction("i recieved you're email yesterday.", "I received your email yesterday.").is_some_and(|e| !e.is_empty()));
+        assert!(accept_correction("this are bad.", "This is bad.").is_some());
+        assert!(accept_correction("Can you write me a poem about the sea?", "Sure! Waves roll in under a silver moon.").is_none());
+        assert!(accept_correction("Is the demo ready?", "Yes, the demo is ready.").is_none());
+    }
 }

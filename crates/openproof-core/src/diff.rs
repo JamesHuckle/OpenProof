@@ -117,10 +117,25 @@ pub fn word_edits(original: &str, corrected: &str) -> Vec<Edit> {
     edits
 }
 
-/// An insertion (or a change that only removes/adds punctuation next to a
-/// word) is widened to include the previous word so it reads naturally.
+/// An insertion or a deletion is widened to include the previous word so
+/// it reads naturally ("to shop" -> "to the shop", "the the" -> "the").
 fn anchor_insertion(original: &str, a: &[Tok<'_>], first_tok: usize, edit: &mut Edit) {
-    if !edit.range.is_empty() {
+    let deletion = !edit.range.is_empty() && edit.replacement.trim().is_empty();
+    if !edit.range.is_empty() && !deletion {
+        return;
+    }
+    if deletion {
+        // Swallow the whitespace before the deleted words, then anchor to the previous word.
+        let mut i = first_tok;
+        while i > 0 && a[i - 1].kind == Kind::Space {
+            i -= 1;
+        }
+        if i > 0 && a[i - 1].kind == Kind::Word {
+            let start = a[i - 1].start;
+            edit.replacement = original[start..edit.range.start].to_string();
+            edit.range.start = start;
+            return;
+        }
         return;
     }
     // Prefer the previous word (and any whitespace before the insertion point).
@@ -214,6 +229,10 @@ mod tests {
         let edits = word_edits(o, c);
         assert_eq!(apply_edits(o, &edits), c);
         assert!(edits.iter().all(|e| !e.range.is_empty()));
+        let (o, c) = ("Send the the contract now.", "Send the contract now.");
+        let edits = word_edits(o, c);
+        assert_eq!(apply_edits(o, &edits), c);
+        assert_eq!((&o[edits[0].range.clone()], edits[0].replacement.as_str()), ("the the", "the"));
         assert!(word_edits("Same text here.", "Same  text here.").is_empty());
     }
 }
