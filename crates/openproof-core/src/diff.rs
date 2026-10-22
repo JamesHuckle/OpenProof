@@ -1,0 +1,219 @@
+//! Turns a corrected sentence back into small, reviewable edits.
+
+use std::ops::Range;
+
+use similar::{Algorithm, DiffOp, capture_diff_slices};
+
+/// One replacement of `range` (bytes in the original) with `replacement`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Edit {
+    pub range: Range<usize>,
+    pub replacement: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Word,
+    Space,
+    Punct,
+}
+
+#[derive(Debug, Clone)]
+struct Tok<'a> {
+    text: &'a str,
+    start: usize,
+    kind: Kind,
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '\'' || c == '\u{2019}' || c == '_'
+}
+
+fn tokenize(s: &str) -> Vec<Tok<'_>> {
+    let mut out = Vec::new();
+    let mut iter = s.char_indices().peekable();
+    while let Some((start, c)) = iter.next() {
+        let kind = if is_word_char(c) {
+            Kind::Word
+        } else if c.is_whitespace() {
+            Kind::Space
+        } else {
+            Kind::Punct
+        };
+        let mut end = start + c.len_utf8();
+        if kind != Kind::Punct {
+            while let Some(&(i, n)) = iter.peek() {
+                let same = match kind {
+                    Kind::Word => is_word_char(n) || (n == '-' && next_is_word(s, i + 1)),
+                    Kind::Space => n.is_whitespace(),
+                    Kind::Punct => false,
+                };
+                if !same {
+                    break;
+                }
+                end = i + n.len_utf8();
+                iter.next();
+            }
+        }
+        out.push(Tok { text: &s[start..end], start, kind });
+    }
+    out
+}
+
+fn next_is_word(s: &str, i: usize) -> bool {
+    s[i..].chars().next().is_some_and(is_word_char)
+}
+
+/// Word-level diff of `original` against `corrected`. Pure whitespace
+/// changes are ignored; insertions are anchored to the preceding word so
+/// every edit has visible original text.
+pub fn word_edits(original: &str, corrected: &str) -> Vec<Edit> {
+    let a = tokenize(original);
+    let b = tokenize(corrected);
+    let a_txt: Vec<&str> = a.iter().map(|t| t.text).collect();
+    let b_txt: Vec<&str> = b.iter().map(|t| t.text).collect();
+    let ops = capture_diff_slices(Algorithm::Patience, &a_txt, &b_txt);
+
+    // Group consecutive non-equal ops, allowing single-space equal tokens
+    // between changes to join them ("teh cat sat" -> "the cats sat").
+    let mut groups: Vec<(Range<usize>, Range<usize>)> = Vec::new(); // token ranges in a and b
+    for op in ops {
+        let (tag_equal, ar, br) = match op {
+            DiffOp::Equal { old_index, new_index, len } => (true, old_index..old_index + len, new_index..new_index + len),
+            DiffOp::Delete { old_index, old_len, new_index } => (false, old_index..old_index + old_len, new_index..new_index),
+            DiffOp::Insert { old_index, new_index, new_len } => (false, old_index..old_index, new_index..new_index + new_len),
+            DiffOp::Replace { old_index, old_len, new_index, new_len } => {
+                (false, old_index..old_index + old_len, new_index..new_index + new_len)
+            }
+        };
+        if tag_equal {
+            continue;
+        }
+        if let Some(last) = groups.last_mut() {
+            let gap = &a[last.0.end..ar.start];
+            if gap.iter().all(|t| t.kind == Kind::Space) && gap.len() <= 1 && last.1.end + gap.len() == br.start {
+                last.0.end = ar.end;
+                last.1.end = br.end;
+                continue;
+            }
+        }
+        groups.push((ar, br));
+    }
+
+    let mut edits = Vec::new();
+    for (ar, br) in groups {
+        let old: String = a[ar.clone()].iter().map(|t| t.text).collect();
+        let new: String = b[br.clone()].iter().map(|t| t.text).collect();
+        if old.split_whitespace().eq(new.split_whitespace()) {
+            continue; // whitespace-only change
+        }
+        let start = a.get(ar.start).map_or(original.len(), |t| t.start);
+        let end = if ar.end > ar.start { a[ar.end - 1].start + a[ar.end - 1].text.len() } else { start };
+        let mut edit = Edit { range: start..end, replacement: new };
+        anchor_insertion(original, &a, ar.start, &mut edit);
+        trim_shared_whitespace(original, &mut edit);
+        edits.push(edit);
+    }
+    edits
+}
+
+/// An insertion (or a change that only removes/adds punctuation next to a
+/// word) is widened to include the previous word so it reads naturally.
+fn anchor_insertion(original: &str, a: &[Tok<'_>], first_tok: usize, edit: &mut Edit) {
+    if !edit.range.is_empty() {
+        return;
+    }
+    // Prefer the previous word (and any whitespace before the insertion point).
+    let mut i = first_tok;
+    while i > 0 {
+        i -= 1;
+        if a[i].kind == Kind::Word {
+            let start = a[i].start;
+            let prefix = &original[start..edit.range.start];
+            edit.replacement = format!("{prefix}{}", edit.replacement);
+            edit.range.start = start;
+            return;
+        }
+    }
+    // At sentence start: attach to the following word.
+    if let Some(next) = a[first_tok..].iter().find(|t| t.kind == Kind::Word) {
+        let end = next.start + next.text.len();
+        let suffix = &original[edit.range.end..end];
+        edit.replacement = format!("{}{suffix}", edit.replacement);
+        edit.range.end = end;
+    }
+}
+
+fn trim_shared_whitespace(original: &str, edit: &mut Edit) {
+    // Leading/trailing whitespace that is identical on both sides is not part of the change.
+    while let (Some(o), Some(r)) = (original[edit.range.clone()].chars().last(), edit.replacement.chars().last()) {
+        if o == r && o.is_whitespace() && edit.range.len() > 1 {
+            edit.range.end -= o.len_utf8();
+            edit.replacement.pop();
+        } else {
+            break;
+        }
+    }
+}
+
+/// Applies non-overlapping edits (any order) to `text`.
+pub fn apply_edits(text: &str, edits: &[Edit]) -> String {
+    let mut sorted: Vec<&Edit> = edits.iter().collect();
+    sorted.sort_by_key(|e| e.range.start);
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0;
+    for e in sorted {
+        if e.range.start < pos {
+            continue; // overlapping; keep the earlier one
+        }
+        out.push_str(&text[pos..e.range.start]);
+        out.push_str(&e.replacement);
+        pos = e.range.end;
+    }
+    out.push_str(&text[pos..]);
+    out
+}
+
+/// Fraction of original words that the correction touched.
+pub fn change_ratio(original: &str, edits: &[Edit]) -> f32 {
+    let words = original.split_whitespace().count().max(1);
+    let changed: usize = edits
+        .iter()
+        .map(|e| original[e.range.clone()].split_whitespace().count().max(1))
+        .sum();
+    changed as f32 / words as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn show(o: &str, c: &str) -> Vec<(String, String)> {
+        word_edits(o, c)
+            .into_iter()
+            .map(|e| (o[e.range].to_string(), e.replacement))
+            .collect()
+    }
+
+    #[test]
+    fn finds_word_and_punctuation_edits() {
+        assert_eq!(
+            show("i has went to teh shop yesterday", "I had gone to the shop yesterday."),
+            vec![
+                ("i has went".into(), "I had gone".into()),
+                ("teh".into(), "the".into()),
+                ("yesterday".into(), "yesterday.".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn anchors_insertions_and_round_trips() {
+        let o = "I went to shop and bought apple.";
+        let c = "I went to the shop and bought an apple.";
+        let edits = word_edits(o, c);
+        assert_eq!(apply_edits(o, &edits), c);
+        assert!(edits.iter().all(|e| !e.range.is_empty()));
+        assert!(word_edits("Same text here.", "Same  text here.").is_empty());
+    }
+}

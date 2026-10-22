@@ -1,0 +1,253 @@
+//! Small-LLM backends: an on-demand local llama-server, or any
+//! OpenAI-compatible endpoint.
+
+use std::fs::File;
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+pub trait Llm: Send + Sync {
+    /// Runs one chat completion and returns the assistant text.
+    fn complete(&self, system: &str, user: &str, max_tokens: u32) -> Result<String, String>;
+    fn describe(&self) -> String;
+    /// Frees resources (unloads a local model). Default: nothing to do.
+    fn unload(&self) {}
+    /// Whether a model is currently loaded in memory.
+    fn is_loaded(&self) -> bool {
+        true
+    }
+}
+
+fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(60)))
+        .http_status_as_error(false)
+        .build()
+        .into()
+}
+
+fn chat(agent: &ureq::Agent, url: &str, api_key: Option<&str>, body: &Value) -> Result<String, String> {
+    let mut req = agent.post(url).header("Content-Type", "application/json");
+    if let Some(key) = api_key {
+        req = req.header("Authorization", &format!("Bearer {key}"));
+    }
+    let mut resp = req.send_json(body).map_err(|e| format!("request failed: {e}"))?;
+    let status = resp.status();
+    let v: Value = resp.body_mut().read_json().map_err(|e| format!("bad response ({status}): {e}"))?;
+    if !status.is_success() {
+        return Err(format!("model error {status}: {v}"));
+    }
+    v["choices"][0]["message"]["content"]
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| format!("no content in response: {v}"))
+}
+
+/// A remote OpenAI-compatible endpoint (OpenAI, Ollama, LM Studio, a home server).
+pub struct RemoteLlm {
+    pub base_url: String,
+    pub model: String,
+    pub api_key: Option<String>,
+    agent: ureq::Agent,
+}
+
+impl RemoteLlm {
+    pub fn new(base_url: &str, model: &str, api_key: Option<String>) -> Self {
+        Self { base_url: base_url.trim_end_matches('/').into(), model: model.into(), api_key, agent: agent() }
+    }
+}
+
+impl Llm for RemoteLlm {
+    fn complete(&self, system: &str, user: &str, max_tokens: u32) -> Result<String, String> {
+        let body = json!({
+            "model": self.model,
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            "max_completion_tokens": max_tokens,
+        });
+        chat(&self.agent, &format!("{}/chat/completions", self.base_url), self.api_key.as_deref(), &body)
+    }
+    fn describe(&self) -> String {
+        format!("{} at {}", self.model, self.base_url)
+    }
+}
+
+/// Settings for a llama-server child process.
+#[derive(Debug, Clone)]
+pub struct LocalLlmSettings {
+    pub server: PathBuf,
+    pub model: PathBuf,
+    pub gpu: bool,
+    pub threads: u32,
+    pub ctx: u32,
+    pub idle_unload: Duration,
+    pub log_file: Option<PathBuf>,
+    /// Extra llama-server arguments (e.g. `--no-repack`).
+    pub extra_args: Vec<String>,
+}
+
+struct Running {
+    child: Child,
+    port: u16,
+}
+
+/// Starts llama-server the first time it is needed and stops it after an
+/// idle period, so the model only occupies RAM while you are writing.
+pub struct LocalLlm {
+    settings: LocalLlmSettings,
+    state: Mutex<Option<Running>>,
+    last_used: Mutex<Instant>,
+    agent: ureq::Agent,
+}
+
+impl LocalLlm {
+    pub fn new(settings: LocalLlmSettings) -> Arc<Self> {
+        let me = Arc::new(Self { settings, state: Mutex::new(None), last_used: Mutex::new(Instant::now()), agent: agent() });
+        let weak = Arc::downgrade(&me);
+        std::thread::Builder::new()
+            .name("openproof-llm-reaper".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(Duration::from_secs(5));
+                    let Some(me) = weak.upgrade() else { break };
+                    let idle = me.last_used.lock().unwrap().elapsed();
+                    if idle >= me.settings.idle_unload && me.is_loaded() {
+                        me.unload();
+                    }
+                }
+            })
+            .ok();
+        me
+    }
+
+    fn free_port() -> Result<u16, String> {
+        let l = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        Ok(l.local_addr().map_err(|e| e.to_string())?.port())
+    }
+
+    fn ensure_running(&self) -> Result<u16, String> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(r) = state.as_mut() {
+            if r.child.try_wait().map_err(|e| e.to_string())?.is_none() {
+                return Ok(r.port);
+            }
+            *state = None; // crashed; restart below
+        }
+        let s = &self.settings;
+        if !s.server.exists() {
+            return Err(format!("llama-server not found at {} (run `openproof setup`)", s.server.display()));
+        }
+        if !s.model.exists() {
+            return Err(format!("model not found at {} (run `openproof setup`)", s.model.display()));
+        }
+        let port = Self::free_port()?;
+        let mut cmd = Command::new(&s.server);
+        cmd.arg("-m").arg(&s.model)
+            .args(["--host", "127.0.0.1", "--port", &port.to_string()])
+            .args(["-c", &s.ctx.to_string(), "-np", "1", "-t", &s.threads.to_string()])
+            .args(["-ngl", if s.gpu { "99" } else { "0" }])
+            // Small batches keep the logits buffer small (Qwen3.5 has a 248k
+            // vocabulary); a sentence prompt is only a few hundred tokens.
+            .args(["-b", "128", "-ub", "128"])
+            .args(["--reasoning", "off", "--no-webui", "-cram", "64"])
+            .args(if s.gpu { &[][..] } else { &["--no-repack"][..] }) // keep weights memory-mapped
+            .args(&s.extra_args)
+            .stdin(Stdio::null());
+        match s.log_file.as_ref().and_then(|p| File::create(p).ok()) {
+            Some(f) => {
+                let f2 = f.try_clone().map_err(|e| e.to_string())?;
+                cmd.stdout(Stdio::from(f)).stderr(Stdio::from(f2));
+            }
+            None => {
+                cmd.stdout(Stdio::null()).stderr(Stdio::null());
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+            cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
+        }
+        let child = cmd.spawn().map_err(|e| format!("could not start llama-server: {e}"))?;
+        crate::process::kill_with_parent(&child);
+        *state = Some(Running { child, port });
+
+        // Wait for the model to load.
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let health = format!("http://127.0.0.1:{port}/health");
+        loop {
+            if let Some(r) = state.as_mut()
+                && let Ok(Some(code)) = r.child.try_wait()
+            {
+                *state = None;
+                return Err(format!("llama-server exited during startup ({code}); see logs"));
+            }
+            if let Ok(resp) = self.agent.get(&health).call()
+                && resp.status().is_success()
+            {
+                return Ok(port);
+            }
+            if Instant::now() > deadline {
+                return Err("llama-server did not become ready in 90 s".into());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Loads the model now (e.g. when the user starts typing) to hide startup latency.
+    pub fn warm(&self) -> Result<(), String> {
+        *self.last_used.lock().unwrap() = Instant::now();
+        self.ensure_running().map(|_| ())
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.state.lock().unwrap().as_ref().map(|r| r.child.id())
+    }
+}
+
+impl Llm for LocalLlm {
+    fn complete(&self, system: &str, user: &str, max_tokens: u32) -> Result<String, String> {
+        *self.last_used.lock().unwrap() = Instant::now();
+        let port = self.ensure_running()?;
+        let body = json!({
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            "max_tokens": max_tokens,
+            "temperature": 0.0,
+            "top_k": 1,
+            "cache_prompt": true,
+            "chat_template_kwargs": {"enable_thinking": false},
+        });
+        let out = chat(&self.agent, &format!("http://127.0.0.1:{port}/v1/chat/completions"), None, &body);
+        *self.last_used.lock().unwrap() = Instant::now();
+        out
+    }
+
+    fn describe(&self) -> String {
+        format!(
+            "{} via {}",
+            self.settings.model.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default(),
+            if self.settings.gpu { "llama.cpp (GPU)" } else { "llama.cpp (CPU)" }
+        )
+    }
+
+    fn unload(&self) {
+        if let Some(mut r) = self.state.lock().unwrap().take() {
+            let _ = r.child.kill();
+            let _ = r.child.wait();
+        }
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.state.lock().unwrap().is_some()
+    }
+}
+
+impl Drop for LocalLlm {
+    fn drop(&mut self) {
+        self.unload();
+    }
+}
