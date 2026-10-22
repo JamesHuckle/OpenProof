@@ -164,7 +164,7 @@ fn render(hwnd: HWND, state: BadgeState, anchor: RECT) {
             BadgeState::Hidden => unreachable!(),
         };
         let dots = (state == BadgeState::Checking).then(|| FRAME.load(Ordering::Relaxed));
-        paint_layered(hwnd, x, y, size, color, &label, dpi, dots);
+        let _ = paint_layered(hwnd, x, y, size, color, &label, dpi, dots);
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         if state == BadgeState::Clean {
             SetTimer(Some(hwnd), CLEAN_HIDE_TIMER, 1800, None);
@@ -177,10 +177,20 @@ fn render(hwnd: HWND, state: BadgeState, anchor: RECT) {
 /// With `dots`, draws three white dots bouncing in a wave (animation frame
 /// number) instead of the label.
 #[allow(clippy::too_many_arguments)]
-unsafe fn paint_layered(hwnd: HWND, x: i32, y: i32, size: i32, (r, g, b): (u8, u8, u8), label: &str, dpi: u32, dots: Option<u32>) {
+unsafe fn paint_layered(hwnd: HWND, x: i32, y: i32, size: i32, (r, g, b): (u8, u8, u8), label: &str, dpi: u32, dots: Option<u32>) -> bool {
     unsafe {
+        let Some(pixel_count) = size.checked_mul(size).filter(|&n| size > 0 && n > 0) else {
+            return false;
+        };
         let screen = GetDC(None);
+        if screen.0.is_null() {
+            return false;
+        }
         let mem = CreateCompatibleDC(Some(screen));
+        if mem.0.is_null() {
+            ReleaseDC(None, screen);
+            return false;
+        }
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -197,37 +207,75 @@ unsafe fn paint_layered(hwnd: HWND, x: i32, y: i32, size: i32, (r, g, b): (u8, u
         let Ok(dib) = CreateDIBSection(Some(mem), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
             let _ = DeleteDC(mem);
             ReleaseDC(None, screen);
-            return;
+            return false;
         };
+        if bits.is_null() {
+            let _ = DeleteObject(dib.into());
+            let _ = DeleteDC(mem);
+            ReleaseDC(None, screen);
+            return false;
+        }
         let old = SelectObject(mem, dib.into());
+        if old.0.is_null() || old.0 as isize == -1 {
+            let _ = DeleteObject(dib.into());
+            let _ = DeleteDC(mem);
+            ReleaseDC(None, screen);
+            return false;
+        }
+        let cleanup = || {
+            SelectObject(mem, old);
+            let _ = DeleteObject(dib.into());
+            let _ = DeleteDC(mem);
+            ReleaseDC(None, screen);
+        };
+
+        // A new DIB's contents are unspecified, including when no text is drawn.
+        std::ptr::write_bytes(bits as *mut u32, 0, pixel_count as usize);
 
         // 1. Render the label as a white-on-black coverage mask.
-        let font = CreateFontW(
-            -((if label.chars().count() > 1 { 11 } else { 13 }) * dpi as i32 / 96),
-            0,
-            0,
-            0,
-            FW_SEMIBOLD.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            ANTIALIASED_QUALITY,
-            (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
-            w!("Segoe UI"),
-        );
-        let old_font = SelectObject(mem, font.into());
-        SetBkMode(mem, TRANSPARENT);
-        SetTextColor(mem, COLORREF(0x00FF_FFFF));
-        let mut rc = RECT { left: 0, top: 0, right: size, bottom: size };
-        let mut wide: Vec<u16> = label.encode_utf16().collect();
-        DrawTextW(mem, &mut wide, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        // Checking uses dots and an empty label. DrawTextW can dereference the
+        // dangling pointer of an empty Vec even when its character count is 0.
+        if !label.is_empty() {
+            let font = CreateFontW(
+                -((if label.chars().count() > 1 { 11 } else { 13 }) * dpi as i32 / 96),
+                0,
+                0,
+                0,
+                FW_SEMIBOLD.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                ANTIALIASED_QUALITY,
+                (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
+                w!("Segoe UI"),
+            );
+            if font.0.is_null() {
+                cleanup();
+                return false;
+            }
+            let old_font = SelectObject(mem, font.into());
+            if old_font.0.is_null() || old_font.0 as isize == -1 {
+                let _ = DeleteObject(font.into());
+                cleanup();
+                return false;
+            }
+            SetBkMode(mem, TRANSPARENT);
+            SetTextColor(mem, COLORREF(0x00FF_FFFF));
+            let mut rc = RECT { left: 0, top: 0, right: size, bottom: size };
+            let mut wide: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
+            let text_len = wide.len() - 1;
+            // Keep the terminator in allocated storage, outside the explicit count.
+            DrawTextW(mem, &mut wide[..text_len], &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            SelectObject(mem, old_font);
+            let _ = DeleteObject(font.into());
+        }
         let _ = GdiFlush();
 
         // 2. Composite: AA disc in the badge colour, white text on top, premultiplied.
-        let px = std::slice::from_raw_parts_mut(bits as *mut u32, (size * size) as usize);
+        let px = std::slice::from_raw_parts_mut(bits as *mut u32, pixel_count as usize);
         let c = (size as f32 - 1.0) / 2.0;
         let radius = size as f32 / 2.0 - 0.5;
         let s = dpi as f32 / 96.0;
@@ -261,13 +309,64 @@ unsafe fn paint_layered(hwnd: HWND, x: i32, y: i32, size: i32, (r, g, b): (u8, u
         let src = POINT { x: 0, y: 0 };
         let sz = SIZE { cx: size, cy: size };
         let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
-        let _ = UpdateLayeredWindow(hwnd, Some(screen), Some(&dst), Some(&sz), Some(mem), Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA);
+        let updated = UpdateLayeredWindow(hwnd, Some(screen), Some(&dst), Some(&sz), Some(mem), Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA).is_ok();
 
-        SelectObject(mem, old_font);
-        let _ = DeleteObject(font.into());
-        SelectObject(mem, old);
-        let _ = DeleteObject(dib.into());
-        let _ = DeleteDC(mem);
-        ReleaseDC(None, screen);
+        cleanup();
+        updated
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestWindow(HWND);
+
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = DestroyWindow(self.0);
+            }
+        }
+    }
+
+    /// Calls the real GDI/DIB/DrawTextW/UpdateLayeredWindow path without the
+    /// app, model, hooks, global input, clipboard, timers or a visible window.
+    #[test]
+    fn layered_badge_renders_checking_frames_and_text_without_activation() {
+        std::thread::spawn(|| unsafe {
+            // The stock class avoids badge globals; WS_VISIBLE is never set.
+            // paint_layered uploads pixels but does not show/activate windows.
+            let window = TestWindow(CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!("OpenProof badge renderer regression"),
+                WS_POPUP,
+                0, 0, 1, 1,
+                None, None, None, None,
+            ).expect("create hidden layered test window"));
+
+            for dpi in [96, 144, 192] {
+                let size = (22 * dpi / 96) as i32;
+                // The original crash happened with this empty Checking label.
+                for frame in 0..120 {
+                    assert!(paint_layered(window.0, 0, 0, size, (10, 132, 255), "", dpi, Some(frame)), "Checking frame {frame}, DPI {dpi}");
+                }
+                // Also cover an empty mask without dots and every text shape:
+                // Clean, zero/single-digit Issues, capped Issues, and Error.
+                for (label, color) in [
+                    ("", (10, 132, 255)),
+                    ("\u{2713}", (52, 199, 89)),
+                    ("0", (255, 59, 48)),
+                    ("1", (255, 59, 48)),
+                    ("9", (255, 59, 48)),
+                    ("9+", (255, 59, 48)),
+                    ("!", (255, 149, 0)),
+                ] {
+                    assert!(paint_layered(window.0, 0, 0, size, color, label, dpi, None), "label {label:?}, DPI {dpi}");
+                }
+                assert!(!IsWindowVisible(window.0).as_bool(), "test window must stay hidden");
+            }
+        }).join().expect("badge renderer thread");
     }
 }
