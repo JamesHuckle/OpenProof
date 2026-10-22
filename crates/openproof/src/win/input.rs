@@ -63,6 +63,12 @@ fn forget_typed() {
     t.text.clear();
 }
 
+fn delete_previous_word(text: &mut String) {
+    let trimmed = text.trim_end().len();
+    let start = text[..trimmed].char_indices().rev().find(|(_, c)| c.is_whitespace()).map_or(0, |(i, c)| i + c.len_utf8());
+    text.truncate(start);
+}
+
 /// Updates the typed text for one key press.
 fn track_key(vk: VIRTUAL_KEY, scan: u32) {
     let down = |k: VIRTUAL_KEY| unsafe { GetAsyncKeyState(k.0 as i32) } < 0;
@@ -78,9 +84,7 @@ fn track_key(vk: VIRTUAL_KEY, scan: u32) {
         VK_SHIFT | VK_LSHIFT | VK_RSHIFT | VK_CONTROL | VK_LCONTROL | VK_RCONTROL | VK_MENU | VK_LMENU | VK_RMENU | VK_CAPITAL => {}
         VK_BACK if ctrl && !alt => {
             // Ctrl+Backspace deletes the previous word.
-            let trimmed = t.text.trim_end().len();
-            let start = t.text[..trimmed].rfind(|c: char| c.is_whitespace()).map_or(0, |i| i + 1);
-            t.text.truncate(start);
+            delete_previous_word(&mut t.text);
         }
         VK_BACK => {
             t.text.pop();
@@ -121,6 +125,28 @@ fn track_key(vk: VIRTUAL_KEY, scan: u32) {
         let cut = t.text.len() - TYPED_LIMIT;
         let cut = (cut..t.text.len()).find(|&i| t.text.is_char_boundary(i)).unwrap_or(t.text.len());
         t.text.drain(..cut);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::delete_previous_word;
+
+    #[test]
+    fn ctrl_backspace_preserves_utf8_boundaries() {
+        for (before, after) in [
+            ("one two ", "one "),
+            ("one\u{00a0}two", "one\u{00a0}"),
+            ("caf\u{00e9}\u{2003}words\u{3000}", "caf\u{00e9}\u{2003}"),
+            ("\u{1f600} words", "\u{1f600} "),
+            ("\u{00e9}clair", ""),
+            ("\u{00a0}\u{2003}", ""),
+            ("", ""),
+        ] {
+            let mut text = before.to_owned();
+            delete_previous_word(&mut text);
+            assert_eq!(text, after, "Ctrl+Backspace for {before:?}");
+        }
     }
 }
 
