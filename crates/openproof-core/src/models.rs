@@ -33,14 +33,14 @@ pub const MODELS: &[ModelInfo] = &[
         file: "LFM2.5-1.2B-Instruct-Q4_K_M.gguf",
         url: "https://huggingface.co/LiquidAI/LFM2.5-1.2B-Instruct-GGUF/resolve/main/LFM2.5-1.2B-Instruct-Q4_K_M.gguf",
         size_mb: 697,
-        note: "77% fixed, 1 false alarm; only ~100 MB private RAM",
+        note: "77% fixed (83% with rules), 1 false alarm; only ~100 MB private RAM",
     },
     ModelInfo {
         id: "gemma3-1b",
         file: "gemma-3-1b-it-Q4_K_M.gguf",
         url: "https://huggingface.co/ggml-org/gemma-3-1b-it-GGUF/resolve/main/gemma-3-1b-it-Q4_K_M.gguf",
         size_mb: 769,
-        note: "Not recommended: 20% false alarms",
+        note: "Not recommended: 15% false alarms",
     },
     ModelInfo {
         id: "lfm2.5-350m",

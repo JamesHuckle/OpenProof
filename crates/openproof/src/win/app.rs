@@ -97,6 +97,7 @@ fn run_inner() -> Result<(), String> {
 
     let check_now = MenuItem::new(format!("Check now\t{}", config.hotkey), true, None);
     let auto_item = CheckMenuItem::new("Check as I type", true, config.auto_check, None);
+    let startup_item = CheckMenuItem::new("Start with Windows", true, autostart_enabled(), None);
     let settings = MenuItem::new("Settings and app styles\u{2026}", true, None);
     let dictionary = MenuItem::new("Dictionary\u{2026}", true, None);
     let quit = MenuItem::new("Quit OpenProof", true, None);
@@ -106,7 +107,7 @@ fn run_inner() -> Result<(), String> {
         false,
         None,
     );
-    menu.append_items(&[&check_now, &auto_item, &PredefinedMenuItem::separator(), &settings, &dictionary, &model_line, &PredefinedMenuItem::separator(), &quit])
+    menu.append_items(&[&check_now, &auto_item, &startup_item, &PredefinedMenuItem::separator(), &settings, &dictionary, &model_line, &PredefinedMenuItem::separator(), &quit])
         .map_err(|e| e.to_string())?;
     let tooltip = if hotkey_ok {
         format!("OpenProof \u{2013} {} to check", config.hotkey)
@@ -145,6 +146,8 @@ fn run_inner() -> Result<(), String> {
                     cfg.auto_check = on;
                     let _ = cfg.save(&paths.config());
                     config_mtime = std::fs::metadata(paths.config()).and_then(|m| m.modified()).ok();
+                } else if ev.id == startup_item.id() {
+                    set_autostart(startup_item.is_checked());
                 } else if ev.id == settings.id() {
                     open_file(&paths.config());
                 } else if ev.id == dictionary.id() {
@@ -172,6 +175,33 @@ fn run_inner() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+const RUN_KEY: windows::core::PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+
+fn autostart_enabled() -> bool {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, w!("OpenProof"), RRF_RT_REG_SZ, None, None, None).is_ok() }
+}
+
+/// Adds or removes OpenProof from the current user's startup programs.
+fn set_autostart(on: bool) {
+    use windows::Win32::System::Registry::*;
+    unsafe {
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, None, KEY_SET_VALUE, &mut key).is_err() {
+            return;
+        }
+        if on {
+            let exe = std::env::current_exe().unwrap_or_default();
+            let value: Vec<u16> = format!("\"{}\"", exe.display()).encode_utf16().chain([0]).collect();
+            let bytes = std::slice::from_raw_parts(value.as_ptr() as *const u8, value.len() * 2);
+            let _ = RegSetValueExW(key, w!("OpenProof"), None, REG_SZ, Some(bytes));
+        } else {
+            let _ = RegDeleteValueW(key, w!("OpenProof"));
+        }
+        let _ = RegCloseKey(key);
+    }
 }
 
 fn open_file(path: &std::path::Path) {

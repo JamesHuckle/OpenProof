@@ -1,0 +1,10 @@
+Harper rules only                  fixed 20/30 ( 67%)  false alarms  2/20 ( 10%)
+Qwen3.5-2B-Q4_K_M.gguf             model fixed 26/30 ( 87%)  false alarms  0/20 (  0%)
+                                   +rules fixed 27/30 ( 90%)  false alarms  0/20 (  0%)  | 726 ms/sentence (p95 1021 ms), load 1127 ms, RAM 1437 MB ws / 429 MB private
+Qwen3.5-0.8B-Q4_K_M.gguf           model fixed 17/30 ( 57%)  false alarms  0/20 (  0%)
+                                   +rules fixed 23/30 ( 77%)  false alarms  0/20 (  0%)  | 553 ms/sentence (p95 1119 ms), load 1538 ms, RAM 721 MB ws / 425 MB private
+LFM2.5-1.2B-Instruct-Q4_K_M.gguf   model fixed 23/30 ( 77%)  false alarms  1/20 (  5%)
+                                   +rules fixed 25/30 ( 83%)  false alarms  1/20 (  5%)  | 1116 ms/sentence (p95 1331 ms), load 825 ms, RAM 779 MB ws / 100 MB private
+gemma-3-1b-it-Q4_K_M.gguf          model fixed 18/30 ( 60%)  false alarms  3/20 ( 15%)
+                                   +rules fixed 20/30 ( 67%)  false alarms  3/20 ( 15%)  | 1635 ms/sentence (p95 2396 ms), load 1186 ms, RAM 878 MB ws / 160 MB private
+wrote bench/results/final-cpu.json

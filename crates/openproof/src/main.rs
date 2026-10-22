@@ -6,6 +6,7 @@ mod bench;
 mod png;
 mod review;
 mod server;
+mod setup;
 #[cfg(windows)]
 mod win;
 
@@ -18,6 +19,8 @@ const USAGE: &str = "OpenProof: local spelling, grammar and style checking for e
 
 Usage:
   openproof                       Start the desktop app (tray, shortcut, checks as you type)
+  openproof setup [--model ID] [--gpu] [--list]
+                                  Download the llama.cpp runtime and a model
   openproof check [TEXT|-]        Check text (or stdin) and print suggestions
         --json                    Print the full result as JSON
         --rules                   Rules only (no model)
@@ -59,6 +62,7 @@ fn main() {
         Some("add-word") => engine().add_word(args.get(1).map(String::as_str).unwrap_or("")),
         Some("bench") => bench::run(&args[1..]),
         Some("review") => review::run(&args[1..]),
+        Some("setup") => setup::run(&args[1..]),
         Some("serve") => {
             let port = args.get(1).and_then(|p| p.parse().ok()).unwrap_or(server::DEFAULT_PORT);
             let engine = std::sync::Arc::new(engine());
