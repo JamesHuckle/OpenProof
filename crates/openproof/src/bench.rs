@@ -4,9 +4,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use openproof_core::config::{Config, Paths};
-use openproof_core::diff::{Edit, apply_edits};
-use openproof_core::llm::{LocalLlm, LocalLlmSettings, Llm};
-use openproof_core::{CheckRequest, Engine, Source, models};
+use openproof_core::llm::{LocalLlm, LocalLlmSettings, Llm, Usage};
+use openproof_core::{CheckRequest, Engine, models};
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize)]
@@ -62,8 +61,11 @@ struct ModelReport {
     p95_ms: u128,
     working_set_mb: Option<u64>,
     private_mb: Option<u64>,
-    model_only: Score,
-    combined: Score,
+    score: Score,
+    /// Tokens per sentence and llama.cpp speeds, for projecting other hardware.
+    usage: Usage,
+    prompt_tok_per_s: f64,
+    gen_tok_per_s: f64,
     misses: Vec<(String, String)>,
 }
 
@@ -98,13 +100,6 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let scratch = std::env::temp_dir().join(format!("openproof-bench-{}", std::process::id()));
     let bench_paths = Paths { root: scratch.clone() };
 
-    let mut rules = Score::default();
-    let engine = Engine::with_llm(Config::default(), bench_paths.clone(), None);
-    for c in &cases {
-        rules.add(c, &engine.check(&CheckRequest::new(c.input.clone())).corrected);
-    }
-    println!("{:<34} {}", "Harper rules only", rules.line());
-
     let mut reports = Vec::new();
     for file in &model_ids {
         let mut cfg = Config::default();
@@ -129,8 +124,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let load_ms = t.elapsed().as_millis();
         let llm: Arc<dyn Llm> = local.clone();
         let engine = Engine::with_llm(cfg, bench_paths.clone(), Some(llm));
-        let mut model_only = Score::default();
-        let mut combined = Score::default();
+        local.take_usage();
+        let mut score = Score::default();
         let mut times = Vec::new();
         let mut misses = Vec::new();
         for c in &cases {
@@ -140,33 +135,33 @@ pub fn run(args: &[String]) -> Result<(), String> {
             if let Some(e) = &r.model_error {
                 return Err(format!("{file}: {e}"));
             }
-            let model_edits: Vec<Edit> = r
-                .suggestions
-                .iter()
-                .filter(|s| s.source == Source::Model)
-                .map(|s| Edit { range: s.range(), replacement: s.replacements[0].clone() })
-                .collect();
-            model_only.add(c, &apply_edits(&c.input, &model_edits));
-            combined.add(c, &r.corrected);
+            score.add(c, &r.corrected);
             if !c.expected.iter().any(|e| e == &r.corrected) {
                 misses.push((c.input.clone(), r.corrected.clone()));
             }
         }
+        let usage = local.take_usage();
         let (working_set_mb, private_mb) = local.pid().map(process_memory_mb).unwrap_or((None, None));
         local.unload();
         times.sort();
         let mean_ms = times.iter().sum::<u128>() as f32 / times.len().max(1) as f32;
         let p95_ms = times[(times.len() * 95 / 100).min(times.len() - 1)];
-        println!("{:<34} model {}", file, model_only.line());
+        let per = |n: u64| n as f64 / usage.requests.max(1) as f64;
+        let rate = |n: u64, ms: f64| if ms > 0.0 { n as f64 * 1000.0 / ms } else { 0.0 };
+        let (prompt_tok_per_s, gen_tok_per_s) = (rate(usage.prompt_tokens, usage.prompt_ms), rate(usage.generated_tokens, usage.generated_ms));
+        println!("{:<34} {}", file, score.line());
         println!(
-            "{:<34} +rules {}  | {:.0} ms/sentence (p95 {} ms), load {} ms, RAM {} MB ws / {} MB private",
+            "{:<34} {:.0} ms/sentence (p95 {} ms), load {} ms, RAM {} MB ws / {} MB private | {:.0} prompt + {:.0} generated tok/sentence at {:.0} / {:.1} tok/s",
             "",
-            combined.line(),
             mean_ms,
             p95_ms,
             load_ms,
             working_set_mb.map_or("?".into(), |m| m.to_string()),
-            private_mb.map_or("?".into(), |m| m.to_string())
+            private_mb.map_or("?".into(), |m| m.to_string()),
+            per(usage.prompt_tokens),
+            per(usage.generated_tokens),
+            prompt_tok_per_s,
+            gen_tok_per_s
         );
         reports.push(ModelReport {
             model: file.clone(),
@@ -177,13 +172,15 @@ pub fn run(args: &[String]) -> Result<(), String> {
             p95_ms,
             working_set_mb,
             private_mb,
-            model_only,
-            combined,
+            score,
+            usage,
+            prompt_tok_per_s,
+            gen_tok_per_s,
             misses,
         });
     }
     if let Some(out) = out_path {
-        let body = serde_json::json!({ "rules_only": rules, "models": reports });
+        let body = serde_json::json!({ "cases": cases_path, "models": reports });
         std::fs::write(&out, serde_json::to_string_pretty(&body).unwrap()).map_err(|e| e.to_string())?;
         println!("wrote {out}");
     }

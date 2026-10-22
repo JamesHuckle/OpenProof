@@ -15,14 +15,14 @@ use tray_icon::{Icon, TrayIconBuilder};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect};
 use windows::Win32::System::Threading::CreateMutexW;
-use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext};
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_A;
+use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_A, VK_RIGHT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
 use super::badge::{self, BadgeState};
 use super::input;
-use super::uia::{Focused, Uia};
+use super::uia::{Focused, Uia, Unreadable};
 use crate::review::{ReviewInput, ReviewOutput};
 use crate::server;
 
@@ -40,6 +40,8 @@ enum Source {
     Field(Focused),
     Selection(Focused),
     Clipboard { hwnd: HWND, selected_all: bool },
+    /// An app that hides its text: what the user typed before the caret.
+    Typed { hwnd: HWND, text: String },
 }
 
 pub fn run() -> Result<(), String> {
@@ -269,7 +271,37 @@ impl Worker {
             return;
         }
         input::TYPED.store(false, Ordering::Relaxed);
-        let Some(f) = self.uia.read_focused() else { return };
+        match self.uia.read_focused_or_why() {
+            Ok(f) => self.auto_check_field(f),
+            Err(Unreadable::Opaque) => self.auto_check_typed(),
+            Err(Unreadable::Skip) => {}
+        }
+    }
+
+    /// Checks what was typed into an app that hides its text.
+    fn auto_check_typed(&mut self) {
+        let (hwnd, app) = super::uia::foreground_process();
+        let Some(text) = input::typed_text(hwnd) else {
+            log(&format!("no typed text for {app} ({})", input::typed_debug()));
+            return;
+        };
+        let title = super::uia::window_title(hwnd);
+        let cfg = self.engine.config();
+        if cfg.profile_for(&app, &title).is_some_and(|p| p.disabled || p.auto_check == Some(false)) {
+            return;
+        }
+        let rect = typed_anchor(hwnd);
+        if self.engine.llm().is_some_and(|l| !l.is_loaded()) {
+            badge::show(BadgeState::Checking, rect);
+        }
+        let result = self.engine.check(&CheckRequest { text: text.clone(), app, title, only_complete: true, ..Default::default() });
+        if super::uia::foreground_process().0 == hwnd {
+            badge::show(state_for(&result), typed_anchor(hwnd));
+        }
+        self.last = Some((Source::Typed { hwnd, text }, result));
+    }
+
+    fn auto_check_field(&mut self, f: Focused) {
         let cfg = self.engine.config();
         let profile = cfg.profile_for(&f.process, &f.title);
         if profile.is_some_and(|p| p.disabled || p.auto_check == Some(false)) || f.text.trim().is_empty() {
@@ -292,6 +324,12 @@ impl Worker {
     }
 
     fn follow_focus(&mut self) {
+        if let Some((Source::Typed { hwnd, .. }, _)) = &self.last {
+            if super::uia::foreground_process().0 != *hwnd && badge::current() != BadgeState::Hidden {
+                badge::hide();
+            }
+            return;
+        }
         let Some((Source::Field(f) | Source::Selection(f), _)) = &self.last else { return };
         match self.uia.focused_element() {
             Some(now) if self.uia.same_element(&now, &f.element) => {
@@ -316,25 +354,34 @@ impl Worker {
 
     fn manual(&mut self) {
         input::wait_for_modifiers_released();
-        let (source, text, app, title, rect) = match self.uia.read_focused() {
-            Some(f) if f.selection.is_some() => {
+        let (source, text, app, title, rect) = match self.uia.read_focused_or_why() {
+            Err(Unreadable::Skip) => return,
+            Ok(f) if f.selection.is_some() => {
                 let t = f.selection.clone().unwrap();
                 let (a, ti, r) = (f.process.clone(), f.title.clone(), f.rect);
                 (Source::Selection(f), t, a, ti, r)
             }
-            Some(f) if !f.text.trim().is_empty() => {
+            Ok(f) if !f.text.trim().is_empty() => {
                 let t = f.text.clone();
                 let (a, ti, r) = (f.process.clone(), f.title.clone(), f.rect);
                 (Source::Field(f), t, a, ti, r)
             }
             _ => {
-                // Apps without UI Automation text: fall back to the clipboard.
+                // Apps without UI Automation text: a selection, else what was
+                // typed here, else the whole field through the clipboard.
                 let (hwnd, app) = super::uia::foreground_process();
+                let title = super::uia::window_title(hwnd);
+                if let Some(t) = input::copy_selection().filter(|t| !t.trim().is_empty()) {
+                    (Source::Clipboard { hwnd, selected_all: false }, t, app, title, cursor_rect())
+                } else if let Some(t) = input::typed_text(hwnd) {
+                    (Source::Typed { hwnd, text: t.clone() }, t, app, title, typed_anchor(hwnd))
+                } else {
                 let Some((t, selected_all)) = input::copy_selection_or_all() else {
                     badge::show(BadgeState::Error, cursor_rect());
                     return;
                 };
-                (Source::Clipboard { hwnd, selected_all }, t, app, super::uia::window_title(hwnd), cursor_rect())
+                (Source::Clipboard { hwnd, selected_all }, t, app, title, cursor_rect())
+                }
             }
         };
         badge::show(BadgeState::Checking, rect);
@@ -346,6 +393,16 @@ impl Worker {
     fn review_last(&mut self) {
         let Some((source, _)) = self.last.take() else { return };
         // Re-check so the review reflects edits made since (cached, so fast).
+        if let Source::Typed { hwnd, .. } = source {
+            let Some(text) = input::typed_text(hwnd) else {
+                badge::hide();
+                return;
+            };
+            let (app, title) = (super::uia::process_of(hwnd), super::uia::window_title(hwnd));
+            let result = self.engine.check(&CheckRequest { text: text.clone(), app: app.clone(), title: title.clone(), ..Default::default() });
+            self.open_review(Source::Typed { hwnd, text }, result, app, title, typed_anchor(hwnd));
+            return;
+        }
         let Source::Field(f) = source else { return };
         let Some(fresh) = self.uia.read_focused().filter(|n| self.uia.same_element(&n.element, &f.element)) else {
             badge::hide();
@@ -359,7 +416,7 @@ impl Worker {
     fn open_review(&mut self, source: Source, result: CheckResult, app: String, title: String, anchor: RECT) {
         let hwnd = match &source {
             Source::Field(f) | Source::Selection(f) => f.hwnd,
-            Source::Clipboard { hwnd, .. } => *hwnd,
+            Source::Clipboard { hwnd, .. } | Source::Typed { hwnd, .. } => *hwnd,
         };
         let style = self.engine.config().style_for(&app, &title);
         let dir = std::env::temp_dir();
@@ -394,6 +451,13 @@ impl Worker {
             let r = self.engine.check(&CheckRequest { text: now.text.clone(), app: now.process.clone(), title: now.title.clone(), only_complete: true, ..Default::default() });
             badge::show(state_for(&r), now.rect);
             self.last = Some((Source::Field(now), r));
+        }
+        if let Source::Typed { hwnd, .. } = &source
+            && let Some(text) = input::typed_text(*hwnd)
+        {
+            let r = self.engine.check(&CheckRequest { text: text.clone(), app: app_of(*hwnd), only_complete: true, ..Default::default() });
+            badge::show(state_for(&r), typed_anchor(*hwnd));
+            self.last = Some((Source::Typed { hwnd: *hwnd, text }, r));
         }
     }
 
@@ -453,6 +517,35 @@ impl Worker {
                 }
                 let _ = input::paste_text(final_text);
             }
+            Source::Typed { hwnd, text } => {
+                // The caret sits right after the typed text: select back from
+                // the first changed sentence, make sure the selection is what
+                // we expect, then paste the fix over it.
+                input::restore_focus(*hwnd);
+                std::thread::sleep(Duration::from_millis(80));
+                let start = changed_tail_start(text, final_text);
+                let (old_tail, new_tail) = (&text[start..], &final_text[start..]);
+                input::select_back(old_tail.chars().count());
+                std::thread::sleep(Duration::from_millis(60));
+                let norm = |s: &str| s.replace("\r\n", "\n");
+                match input::copy_selection() {
+                    Some(sel) if norm(&sel) == norm(old_tail) => {
+                        let _ = input::paste_text(new_tail);
+                        input::set_typed_text(*hwnd, final_text);
+                        log(&format!("applied {} chars in {} via typed text", old_tail.chars().count(), app_of(*hwnd)));
+                    }
+                    other => {
+                        input::press(VK_RIGHT);
+                        log(&format!(
+                            "typed text did not match the field in {} (expected {} chars, selection {:?} chars); nothing changed",
+                            app_of(*hwnd),
+                            old_tail.chars().count(),
+                            other.map(|s| s.chars().count())
+                        ));
+                        badge::show(BadgeState::Error, typed_anchor(*hwnd));
+                    }
+                }
+            }
             Source::Clipboard { hwnd, selected_all } => {
                 input::restore_focus(*hwnd);
                 if *selected_all {
@@ -478,7 +571,7 @@ fn log(line: &str) {
 }
 
 fn state_for(r: &CheckResult) -> BadgeState {
-    let n = r.suggestions.iter().filter(|s| !s.tentative).count();
+    let n = r.suggestions.len();
     if r.model_error.is_some() && n == 0 {
         BadgeState::Error
     } else if n == 0 {
@@ -515,6 +608,42 @@ pub fn changed_blocks(original: &str, final_text: &str) -> Vec<(String, String)>
             (old, new)
         })
         .collect()
+}
+
+/// Byte offset where the sentence containing the first change starts.
+/// `original` and `final_text` are identical before it.
+fn changed_tail_start(original: &str, final_text: &str) -> usize {
+    let first_diff = original
+        .char_indices()
+        .zip(final_text.chars())
+        .find(|((_, a), b)| a != b)
+        .map_or(original.len().min(final_text.len()), |((i, _), _)| i);
+    let start = text::split_sentences(original)
+        .into_iter()
+        .find(|s| s.range.start <= first_diff && first_diff <= s.range.end)
+        .map_or(first_diff, |s| s.range.start.min(first_diff));
+    // Never split a character in either string.
+    (0..=start).rev().find(|&i| original.is_char_boundary(i) && final_text.is_char_boundary(i)).unwrap_or(0)
+}
+
+fn app_of(hwnd: HWND) -> String {
+    super::uia::process_of(hwnd)
+}
+
+/// Where the badge goes for typed text: just after the caret if the app
+/// reports one, otherwise the window's bottom-right corner.
+fn typed_anchor(hwnd: HWND) -> RECT {
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as i32;
+    let (size, margin) = (22 * dpi / 96, 6 * dpi / 96);
+    if let Some(c) = super::uia::caret_rect(hwnd) {
+        let mid = (c.top + c.bottom) / 2;
+        return RECT { left: c.left, top: mid - size, right: c.right + 8 * dpi / 96 + size + margin, bottom: mid + size / 2 + margin };
+    }
+    let mut r = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(hwnd, &mut r);
+    }
+    r
 }
 
 fn cursor_rect() -> RECT {
@@ -587,7 +716,17 @@ fn tray_icon_image() -> Icon {
 
 #[cfg(test)]
 mod tests {
-    use super::changed_blocks;
+    use super::{changed_blocks, changed_tail_start};
+
+    #[test]
+    fn typed_tail_starts_at_the_changed_sentence() {
+        let o = "All good here. i has a apple";
+        let f = "All good here. I have an apple.";
+        let start = changed_tail_start(o, f);
+        assert_eq!(&o[start..], "i has a apple");
+        assert_eq!(&f[start..], "I have an apple.");
+        assert_eq!(changed_tail_start("caf\u{e9} ok", "caf\u{e9} OK"), 0);
+    }
 
     #[test]
     fn groups_changes_by_sentence() {

@@ -108,7 +108,7 @@ fn protected_regex() -> &'static Regex {
             r"|\b[A-Za-z]:\\\S+",                   // Windows paths
             r"|(?:\.{0,2}/)?(?:[\w.-]+/)+[\w.-]+",  // unix paths
             r"|\b\w+\.(?:rs|ts|tsx|js|py|md|json|toml|yaml|yml|exe|dll|kt|txt|csv|html)\b",
-            r"|\b\d[\d,.:/-]*\b",                  // numbers, dates, times
+            r"|\b\d[\d,.:/-]*(?:[A-Za-z]{1,3})?\b", // numbers, dates, times, 7pm, 5km, 3rd
             r"|\b[a-z]+[A-Z]\w*\b",                 // camelCase identifiers
             r"|\b\w+_\w+\b",                         // snake_case identifiers
         ))
@@ -126,23 +126,6 @@ pub fn protected_spans(text: &str) -> Vec<Range<usize>> {
 /// and Android clients.
 pub fn utf16_offset(text: &str, byte: usize) -> usize {
     text[..byte].encode_utf16().count()
-}
-
-/// Maps Harper's char indices to byte offsets.
-pub struct CharMap {
-    byte_of_char: Vec<usize>,
-}
-
-impl CharMap {
-    pub fn new(text: &str) -> Self {
-        let mut byte_of_char: Vec<usize> = text.char_indices().map(|(b, _)| b).collect();
-        byte_of_char.push(text.len());
-        Self { byte_of_char }
-    }
-
-    pub fn byte(&self, char_index: usize) -> usize {
-        self.byte_of_char[char_index.min(self.byte_of_char.len() - 1)]
-    }
 }
 
 pub fn overlaps(a: &Range<usize>, b: &Range<usize>) -> bool {

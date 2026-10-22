@@ -30,7 +30,17 @@ fn agent() -> ureq::Agent {
         .into()
 }
 
-fn chat(agent: &ureq::Agent, url: &str, api_key: Option<&str>, body: &Value) -> Result<String, String> {
+/// Token counts and timings reported by llama-server, summed over requests.
+#[derive(Debug, Clone, Copy, Default, serde::Serialize)]
+pub struct Usage {
+    pub requests: u64,
+    pub prompt_tokens: u64,
+    pub prompt_ms: f64,
+    pub generated_tokens: u64,
+    pub generated_ms: f64,
+}
+
+fn chat(agent: &ureq::Agent, url: &str, api_key: Option<&str>, body: &Value) -> Result<(String, Value), String> {
     let mut req = agent.post(url).header("Content-Type", "application/json");
     if let Some(key) = api_key {
         req = req.header("Authorization", &format!("Bearer {key}"));
@@ -41,10 +51,11 @@ fn chat(agent: &ureq::Agent, url: &str, api_key: Option<&str>, body: &Value) -> 
     if !status.is_success() {
         return Err(format!("model error {status}: {v}"));
     }
-    v["choices"][0]["message"]["content"]
+    let content = v["choices"][0]["message"]["content"]
         .as_str()
         .map(str::to_string)
-        .ok_or_else(|| format!("no content in response: {v}"))
+        .ok_or_else(|| format!("no content in response: {v}"))?;
+    Ok((content, v))
 }
 
 /// A remote OpenAI-compatible endpoint (OpenAI, Ollama, LM Studio, a home server).
@@ -68,7 +79,7 @@ impl Llm for RemoteLlm {
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
             "max_completion_tokens": max_tokens,
         });
-        chat(&self.agent, &format!("{}/chat/completions", self.base_url), self.api_key.as_deref(), &body)
+        chat(&self.agent, &format!("{}/chat/completions", self.base_url), self.api_key.as_deref(), &body).map(|(c, _)| c)
     }
     fn describe(&self) -> String {
         format!("{} at {}", self.model, self.base_url)
@@ -100,12 +111,13 @@ pub struct LocalLlm {
     settings: LocalLlmSettings,
     state: Mutex<Option<Running>>,
     last_used: Mutex<Instant>,
+    usage: Mutex<Usage>,
     agent: ureq::Agent,
 }
 
 impl LocalLlm {
     pub fn new(settings: LocalLlmSettings) -> Arc<Self> {
-        let me = Arc::new(Self { settings, state: Mutex::new(None), last_used: Mutex::new(Instant::now()), agent: agent() });
+        let me = Arc::new(Self { settings, state: Mutex::new(None), last_used: Mutex::new(Instant::now()), usage: Mutex::default(), agent: agent() });
         let weak = Arc::downgrade(&me);
         std::thread::Builder::new()
             .name("openproof-llm-reaper".into())
@@ -204,6 +216,11 @@ impl LocalLlm {
         self.ensure_running().map(|_| ())
     }
 
+    /// Returns and resets the token counts since the last call.
+    pub fn take_usage(&self) -> Usage {
+        std::mem::take(&mut *self.usage.lock().unwrap())
+    }
+
     pub fn pid(&self) -> Option<u32> {
         self.state.lock().unwrap().as_ref().map(|r| r.child.id())
     }
@@ -223,7 +240,15 @@ impl Llm for LocalLlm {
         });
         let out = chat(&self.agent, &format!("http://127.0.0.1:{port}/v1/chat/completions"), None, &body);
         *self.last_used.lock().unwrap() = Instant::now();
-        out
+        let (content, v) = out?;
+        let t = &v["timings"];
+        let mut u = self.usage.lock().unwrap();
+        u.requests += 1;
+        u.prompt_tokens += t["prompt_n"].as_u64().unwrap_or(0);
+        u.prompt_ms += t["prompt_ms"].as_f64().unwrap_or(0.0);
+        u.generated_tokens += t["predicted_n"].as_u64().unwrap_or(0);
+        u.generated_ms += t["predicted_ms"].as_f64().unwrap_or(0.0);
+        Ok(content)
     }
 
     fn describe(&self) -> String {

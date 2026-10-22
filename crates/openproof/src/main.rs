@@ -111,7 +111,6 @@ fn cmd_check(args: &[String], rewrite: bool) -> Result<(), String> {
     while let Some(a) = it.next() {
         match a.as_str() {
             "--json" => json = true,
-            "--rules" => req.use_model = false,
             "--app" => req.app = it.next().cloned().unwrap_or_default(),
             "--style" => req.style = it.next().cloned(),
             "-" => text = None,

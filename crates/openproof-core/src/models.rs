@@ -10,44 +10,44 @@ pub struct ModelInfo {
     pub note: &'static str,
 }
 
-/// Chosen from the October 2026 benchmark in `bench/README.md`.
+/// Chosen from the October 2026 benchmark (see README, "Choosing the model").
 pub const DEFAULT_MODEL: ModelInfo = MODELS[0];
 
 pub const MODELS: &[ModelInfo] = &[
+    ModelInfo {
+        id: "gemma4-e2b",
+        file: "gemma-4-E2B-it-Q4_K_M.gguf",
+        url: "https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q4_K_M.gguf",
+        size_mb: 3107,
+        note: "Default. Fixed 97% of errors with no false alarms; ~1.1 s/sentence on CPU, ~285 MB private RAM",
+    },
+    ModelInfo {
+        id: "gemma4-e4b",
+        file: "gemma-4-E4B-it-Q4_K_M.gguf",
+        url: "https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF/resolve/main/gemma-4-E4B-it-Q4_K_M.gguf",
+        size_mb: 4977,
+        note: "98% fixed, 3% false alarms; about twice as slow as E2B, ~365 MB private RAM",
+    },
+    ModelInfo {
+        id: "qwen3.5-4b",
+        file: "Qwen3.5-4B-Q4_K_M.gguf",
+        url: "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf",
+        size_mb: 2741,
+        note: "88% fixed, no false alarms; ~2.4 s/sentence on CPU, ~675 MB private RAM",
+    },
     ModelInfo {
         id: "qwen3.5-2b",
         file: "Qwen3.5-2B-Q4_K_M.gguf",
         url: "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf",
         size_mb: 1222,
-        note: "Default. Fixed 87% of errors with no false alarms; ~1 s/sentence on CPU, ~430 MB private RAM",
+        note: "Smaller download. 80% fixed, 5% false alarms; ~1 s/sentence, ~430 MB private RAM",
     },
     ModelInfo {
         id: "qwen3.5-0.8b",
         file: "Qwen3.5-0.8B-Q4_K_M.gguf",
         url: "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q4_K_M.gguf",
         size_mb: 508,
-        note: "Lite. 57% alone (77% with rules), no false alarms, ~0.6 s/sentence; for phones and low-RAM PCs",
-    },
-    ModelInfo {
-        id: "lfm2.5-1.2b",
-        file: "LFM2.5-1.2B-Instruct-Q4_K_M.gguf",
-        url: "https://huggingface.co/LiquidAI/LFM2.5-1.2B-Instruct-GGUF/resolve/main/LFM2.5-1.2B-Instruct-Q4_K_M.gguf",
-        size_mb: 697,
-        note: "77% fixed (83% with rules), 1 false alarm; only ~100 MB private RAM",
-    },
-    ModelInfo {
-        id: "gemma3-1b",
-        file: "gemma-3-1b-it-Q4_K_M.gguf",
-        url: "https://huggingface.co/ggml-org/gemma-3-1b-it-GGUF/resolve/main/gemma-3-1b-it-Q4_K_M.gguf",
-        size_mb: 769,
-        note: "Not recommended: 15% false alarms",
-    },
-    ModelInfo {
-        id: "lfm2.5-350m",
-        file: "LFM2.5-350M-Q4_K_M.gguf",
-        url: "https://huggingface.co/LiquidAI/LFM2.5-350M-GGUF/resolve/main/LFM2.5-350M-Q4_K_M.gguf",
-        size_mb: 219,
-        note: "Not recommended: 43% fixed, 15% false alarms",
+        note: "Lite. ~50% fixed, no false alarms, ~0.4 s/sentence; for old PCs",
     },
 ];
 

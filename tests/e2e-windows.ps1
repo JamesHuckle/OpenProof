@@ -17,7 +17,9 @@ param(
     [string[]]$Expected = @("I received your email yesterday."),
     [int]$TimeoutSec = 60,
     # TextBox exercises SetValue; RichTextBox exercises TextPattern selection (like Word and browsers).
-    [ValidateSet('TextBox', 'RichTextBox', 'Wpf')][string]$Control = 'TextBox'
+    [ValidateSet('TextBox', 'RichTextBox', 'Wpf')][string]$Control = 'TextBox',
+    # Pretend the app hides its text, so fixes go back through the typed-text path.
+    [switch]$ForceTyped
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
@@ -78,7 +80,7 @@ Add-Type -AssemblyName System.Windows.Forms
 $realHome = Join-Path $env:LOCALAPPDATA 'OpenProof'
 $testHome = Join-Path $work 'home'
 New-Item -ItemType Directory -Path $testHome | Out-Null
-$model = (Join-Path $realHome 'models\Qwen3.5-2B-Q4_K_M.gguf').Replace('\', '/')
+$model = (Join-Path $realHome 'models\gemma-4-E2B-it-Q4_K_M.gguf').Replace('\', '/')
 $server = (Join-Path $realHome 'runtime\cpu\llama-server.exe').Replace('\', '/')
 @"
 auto_check = true
@@ -98,10 +100,12 @@ try {
     $started += $target
     $env:OPENPROOF_ACCEPT_INJECTED = '1'
     $env:OPENPROOF_HOME = $testHome
+    if ($ForceTyped) { $env:OPENPROOF_FORCE_TYPED = '1' }
     $app = Start-Process $Exe -PassThru
     $started += $app
     Remove-Item Env:\OPENPROOF_ACCEPT_INJECTED
     Remove-Item Env:\OPENPROOF_HOME
+    Remove-Item Env:\OPENPROOF_FORCE_TYPED -ErrorAction SilentlyContinue
 
     # Wait for both to be ready.
     $deadline = (Get-Date).AddSeconds(20)

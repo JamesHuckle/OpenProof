@@ -1,5 +1,5 @@
-//! OpenProof engine: instant Harper rules plus sentence-by-sentence
-//! corrections from a small local language model.
+//! OpenProof engine: sentence-by-sentence corrections from a small local
+//! language model, with guards that keep it to fixing mistakes.
 //!
 //! ```no_run
 //! use openproof_core::{CheckRequest, Engine, config::{Config, Paths}};
@@ -16,8 +16,8 @@ pub mod llm;
 pub mod models;
 mod process;
 pub mod prompt;
-mod rules;
 pub mod text;
+pub mod words;
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -30,7 +30,6 @@ use serde::{Deserialize, Serialize};
 use config::{Config, Paths};
 use diff::Edit;
 use llm::{LocalLlm, LocalLlmSettings, Llm, RemoteLlm};
-use rules::Rules;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -45,8 +44,6 @@ pub enum Category {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Source {
-    /// Harper's rule engine (instant).
-    Rules,
     /// The language model.
     Model,
 }
@@ -69,10 +66,6 @@ pub struct Suggestion {
     pub message: String,
     pub category: Category,
     pub source: Source,
-    /// A rule flag the model disagreed with (often a name or jargon). Shown,
-    /// but left out of "accept all" and `corrected`.
-    #[serde(default)]
-    pub tentative: bool,
 }
 
 impl Suggestion {
@@ -96,7 +89,6 @@ impl Suggestion {
             message,
             category,
             source,
-            tentative: false,
         }
     }
 
@@ -115,15 +107,13 @@ pub struct CheckRequest {
     pub title: String,
     /// Explicit style instruction; overrides the app profile.
     pub style: Option<String>,
-    /// Ask the language model as well as the rules.
-    pub use_model: bool,
     /// Only send finished sentences to the model (typing mode).
     pub only_complete: bool,
 }
 
 impl Default for CheckRequest {
     fn default() -> Self {
-        Self { text: String::new(), app: String::new(), title: String::new(), style: None, use_model: true, only_complete: false }
+        Self { text: String::new(), app: String::new(), title: String::new(), style: None, only_complete: false }
     }
 }
 
@@ -141,7 +131,7 @@ pub struct CheckResult {
     pub corrected: String,
     /// Which model answered, if any.
     pub model: Option<String>,
-    /// Why the model was skipped or failed (rules still ran).
+    /// Why the model was skipped or failed.
     pub model_error: Option<String>,
     pub millis: u64,
 }
@@ -164,7 +154,6 @@ struct WordLists {
 pub struct Engine {
     config: Mutex<Config>,
     paths: Paths,
-    rules: Mutex<Rules>,
     llm: Option<Arc<dyn Llm>>,
     lists: Mutex<WordLists>,
     cache: Mutex<HashMap<u64, Option<Vec<Edit>>>>,
@@ -201,11 +190,9 @@ impl Engine {
 
     pub fn with_llm(config: Config, paths: Paths, llm: Option<Arc<dyn Llm>>) -> Self {
         let lists = load_lists(&paths);
-        let rules = Rules::new(config.harper_dialect(), &lists.words);
         Self {
             config: Mutex::new(config),
             paths,
-            rules: Mutex::new(rules),
             llm,
             lists: Mutex::new(lists),
             cache: Mutex::new(HashMap::new()),
@@ -223,8 +210,6 @@ impl Engine {
     /// Swaps in a new configuration (dialect, styles). The model backend is
     /// kept; restart to change it.
     pub fn set_config(&self, config: Config) {
-        let words = self.lists.lock().unwrap().words.clone();
-        *self.rules.lock().unwrap() = Rules::new(config.harper_dialect(), &words);
         *self.config.lock().unwrap() = config;
         self.cache.lock().unwrap().clear();
     }
@@ -244,16 +229,14 @@ impl Engine {
         if word.is_empty() || word.contains(char::is_whitespace) && word.split_whitespace().count() > 4 {
             return Err("not a word".into());
         }
-        let words = {
+        {
             let mut lists = self.lists.lock().unwrap();
             if lists.words.iter().any(|w| w == &word) {
                 return Ok(());
             }
             lists.words.push(word.clone());
-            lists.words.clone()
-        };
+        }
         append_line(&self.paths.dictionary(), &word)?;
-        *self.rules.lock().unwrap() = Rules::new(self.config.lock().unwrap().harper_dialect(), &words);
         self.cache.lock().unwrap().clear();
         Ok(())
     }
@@ -265,7 +248,6 @@ impl Engine {
             lists.words.clone()
         };
         write_lines(&self.paths.dictionary(), &words)?;
-        *self.rules.lock().unwrap() = Rules::new(self.config.lock().unwrap().harper_dialect(), &words);
         self.cache.lock().unwrap().clear();
         Ok(())
     }
@@ -288,90 +270,60 @@ impl Engine {
         self.lists.lock().unwrap().words.iter().filter(|w| lower.contains(&w.to_lowercase())).cloned().collect()
     }
 
-    /// Rules only: microseconds to milliseconds, no model.
-    pub fn check_rules(&self, text: &str) -> Vec<Suggestion> {
-        let protected = text::protected_spans(text);
-        let lists = self.lists.lock().unwrap();
-        let mut out = self.rules.lock().unwrap().check(text);
-        out.retain(|s| !lists.ignored.contains(&s.id) && !protected.iter().any(|p| text::overlaps(&s.range(), p)));
-        out
-    }
-
-    /// Full check: rules for everything, plus the model for each sentence.
+    /// Checks every sentence with the model. Results are cached per
+    /// sentence, so re-checking a long text only costs the changed sentences.
     pub fn check(&self, req: &CheckRequest) -> CheckResult {
         let started = Instant::now();
         let text = req.text.as_str();
-        let mut rule_suggestions = self.check_rules(text);
-        let mut model_suggestions = Vec::new();
+        let mut suggestions = Vec::new();
         let mut model_error = None;
         let mut model_name = None;
-        let mut checked_sentences: Vec<Range<usize>> = Vec::new();
 
-        if req.use_model && let Some(llm) = &self.llm {
-            let style = self.style_for(req);
-            let dialect = self.config.lock().unwrap().dialect_name();
-            model_name = Some(llm.describe());
-            let protected = text::protected_spans(text);
-            for sentence in text::split_sentences(text) {
-                if req.only_complete && !sentence.complete {
-                    continue;
-                }
-                let s = &text[sentence.range.clone()];
-                if s.split_whitespace().count() < 2 || !s.chars().any(char::is_alphabetic) {
-                    continue;
-                }
-                match self.correct_sentence(llm.as_ref(), s, dialect, &style) {
-                    Ok(edits) => {
-                        checked_sentences.push(sentence.range.clone());
-                        let keep = self.keep_words(s);
-                        for e in edits {
-                            let range = sentence.range.start + e.range.start..sentence.range.start + e.range.end;
-                            if protected.iter().any(|p| text::overlaps(&range, p)) {
-                                continue;
-                            }
-                            let original = &text[range.clone()];
-                            if keep.iter().any(|w| original.contains(w.as_str()) && !e.replacement.contains(w.as_str())) {
-                                continue;
-                            }
-                            let category = classify(original, &e.replacement, |w| self.rules.lock().unwrap().is_word(w));
-                            model_suggestions.push(Suggestion::new(
-                                text,
-                                range,
-                                vec![e.replacement.clone()],
-                                message_for(category).into(),
-                                category,
-                                Source::Model,
-                            ));
-                        }
+        match &self.llm {
+            None => model_error = Some("the language model is off (llm.mode = \"off\")".to_string()),
+            Some(llm) => {
+                let style = self.style_for(req);
+                let dialect = self.config.lock().unwrap().dialect_name();
+                model_name = Some(llm.describe());
+                let protected = text::protected_spans(text);
+                let ignored = self.lists.lock().unwrap().ignored.clone();
+                for sentence in text::split_sentences(text) {
+                    if req.only_complete && !sentence.complete {
+                        continue;
                     }
-                    Err(err) => {
-                        model_error = Some(err);
-                        break; // rules still apply; don't hammer a broken backend
+                    let s = &text[sentence.range.clone()];
+                    if s.split_whitespace().count() < 2 || !s.chars().any(char::is_alphabetic) {
+                        continue;
+                    }
+                    match self.correct_sentence(llm.as_ref(), s, dialect, &style) {
+                        Ok(edits) => {
+                            let keep = self.keep_words(s);
+                            for e in edits {
+                                let range = sentence.range.start + e.range.start..sentence.range.start + e.range.end;
+                                if protected.iter().any(|p| text::overlaps(&range, p)) {
+                                    continue;
+                                }
+                                let original = &text[range.clone()];
+                                if keep.iter().any(|w| original.contains(w.as_str()) && !e.replacement.contains(w.as_str())) {
+                                    continue;
+                                }
+                                let category = classify(original, &e.replacement, words::is_word);
+                                let s = Suggestion::new(text, range, vec![e.replacement.clone()], message_for(category).into(), category, Source::Model);
+                                if !ignored.contains(&s.id) {
+                                    suggestions.push(s);
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            model_error = Some(err);
+                            break; // don't hammer a broken backend
+                        }
                     }
                 }
             }
         }
 
-        // The model has read the whole sentence, so where both flag the same
-        // words its fix wins. A rule spelling flag inside a sentence the model
-        // checked and left alone is usually a name or jargon: keep it, but as
-        // tentative.
-        rule_suggestions.retain(|r| !model_suggestions.iter().any(|m| text::overlaps(&r.range(), &m.range())));
-        for r in &mut rule_suggestions {
-            let in_checked = checked_sentences.iter().any(|c| c.start <= r.start && r.end <= c.end);
-            r.tentative = in_checked && r.category == Category::Spelling;
-        }
-        let ignored = self.lists.lock().unwrap().ignored.clone();
-        model_suggestions.retain(|s| !ignored.contains(&s.id));
-
-        let mut suggestions = rule_suggestions;
-        suggestions.extend(model_suggestions);
-        suggestions.sort_by_key(|s| (s.start, s.end));
-        let edits: Vec<Edit> = suggestions
-            .iter()
-            .filter(|s| !s.tentative)
-            .map(|s| Edit { range: s.range(), replacement: s.replacements[0].clone() })
-            .collect();
+        let edits: Vec<Edit> = suggestions.iter().map(|s| Edit { range: s.range(), replacement: s.replacements[0].clone() }).collect();
         CheckResult {
             corrected: diff::apply_edits(text, &edits),
             text: text.to_string(),
@@ -466,7 +418,7 @@ fn classify(original: &str, replacement: &str, is_word: impl Fn(&str) -> bool) -
     let words: Vec<&str> = original.split_whitespace().collect();
     if words.len() == 1 && replacement.split_whitespace().count() == 1 {
         let w = letters(words[0]);
-        if !w.is_empty() && !is_word(&w) {
+        if !w.is_empty() && !w.chars().all(|c| c.is_ascii_digit()) && !is_word(&w) {
             return Category::Spelling;
         }
     }

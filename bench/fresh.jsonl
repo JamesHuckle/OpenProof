@@ -1,0 +1,50 @@
+{"input": "I wanted to let you know that the delivery have been delayed until next week.", "expected": ["I wanted to let you know that the delivery has been delayed until next week."], "tags": ["error"]}
+{"input": "Sorry for the late reply, I was in meetings all day and didnt see you're message.", "expected": ["Sorry for the late reply, I was in meetings all day and didn't see your message.", "Sorry for the late reply; I was in meetings all day and didn't see your message."], "tags": ["error"]}
+{"input": "Could you send me the invoice so I can proccess the payment?", "expected": ["Could you send me the invoice so I can process the payment?"], "tags": ["error"]}
+{"input": "We was hoping to finish the project by the end of the month.", "expected": ["We were hoping to finish the project by the end of the month."], "tags": ["error"]}
+{"input": "The new intern is very enthusiastic and learn quickly.", "expected": ["The new intern is very enthusiastic and learns quickly."], "tags": ["error"]}
+{"input": "Let me know if your free on Thursday afternoon.", "expected": ["Let me know if you're free on Thursday afternoon."], "tags": ["error"]}
+{"input": "I've attached the documents you asked for, please let me know if anything is missing.", "expected": ["I've attached the documents you asked for; please let me know if anything is missing.", "I've attached the documents you asked for. Please let me know if anything is missing.", "I've attached the documents you asked for, please let me know if anything is missing."], "tags": ["error"]}
+{"input": "Its a shame we couldnt make it to the wedding.", "expected": ["It's a shame we couldn't make it to the wedding."], "tags": ["error"]}
+{"input": "The results was better than we expected.", "expected": ["The results were better than we expected."], "tags": ["error"]}
+{"input": "She's been working on this since three weeks.", "expected": ["She's been working on this for three weeks."], "tags": ["error"]}
+{"input": "I'm not sure weather the train is running today.", "expected": ["I'm not sure whether the train is running today."], "tags": ["error"]}
+{"input": "Thank you for you're patience while we fix the issue.", "expected": ["Thank you for your patience while we fix the issue."], "tags": ["error"]}
+{"input": "The kids was so excited to see there grandparents.", "expected": ["The kids were so excited to see their grandparents."], "tags": ["error"]}
+{"input": "I have went through the contract and everything looks fine.", "expected": ["I have gone through the contract and everything looks fine.", "I went through the contract and everything looks fine.", "I have gone through the contract, and everything looks fine.", "I went through the contract, and everything looks fine."], "tags": ["error"]}
+{"input": "Please make sure to recieve the parcel before 5pm.", "expected": ["Please make sure to receive the parcel before 5pm."], "tags": ["error"]}
+{"input": "Do you know who's car is parked outside?", "expected": ["Do you know whose car is parked outside?"], "tags": ["error"]}
+{"input": "He don't think the plan will work.", "expected": ["He doesn't think the plan will work."], "tags": ["error"]}
+{"input": "Can we reschedule are call to tomorrow?", "expected": ["Can we reschedule our call to tomorrow?", "Can we reschedule our call for tomorrow?"], "tags": ["error"]}
+{"input": "There's a lot of reasons why this might fail.", "expected": ["There are a lot of reasons why this might fail."], "tags": ["error"]}
+{"input": "The team are confident that they will definately win.", "expected": ["The team are confident that they will definitely win.", "The team is confident that they will definitely win."], "tags": ["error"]}
+{"input": "I look forward to meet you next week.", "expected": ["I look forward to meeting you next week."], "tags": ["error"]}
+{"input": "The book which I borrowed it from the library is overdue.", "expected": ["The book which I borrowed from the library is overdue.", "The book that I borrowed from the library is overdue.", "The book I borrowed from the library is overdue."], "tags": ["error"]}
+{"input": "My manager told me to don't worry about it.", "expected": ["My manager told me not to worry about it."], "tags": ["error"]}
+{"input": "we should probably leave soon or we'll miss the bus", "expected": ["We should probably leave soon or we'll miss the bus.", "We should probably leave soon, or we'll miss the bus."], "tags": ["error"]}
+{"input": "The meeting room is to small for everyone.", "expected": ["The meeting room is too small for everyone."], "tags": ["error"]}
+{"input": "I could not of done it without you.", "expected": ["I could not have done it without you.", "I couldn't have done it without you."], "tags": ["error"]}
+{"input": "Who did you gave the keys to?", "expected": ["Who did you give the keys to?"], "tags": ["error"]}
+{"input": "This is the most cheapest option we have.", "expected": ["This is the cheapest option we have."], "tags": ["error"]}
+{"input": "Everyone have their own opinion on this.", "expected": ["Everyone has their own opinion on this."], "tags": ["error"]}
+{"input": "The weather was realy nice so we went to the beach.", "expected": ["The weather was really nice so we went to the beach.", "The weather was really nice, so we went to the beach."], "tags": ["error"]}
+{"input": "Running late, be there in 5!", "expected": ["Running late, be there in 5!"], "tags": ["clean"]}
+{"input": "Can you ping me when the build's green?", "expected": ["Can you ping me when the build's green?"], "tags": ["clean"]}
+{"input": "We hit 10k users last week, which is huge.", "expected": ["We hit 10k users last week, which is huge."], "tags": ["clean"]}
+{"input": "I'm heading to the gym after work.", "expected": ["I'm heading to the gym after work."], "tags": ["clean"]}
+{"input": "Have you tried turning it off and on again?", "expected": ["Have you tried turning it off and on again?"], "tags": ["clean"]}
+{"input": "Great work on the launch, team!", "expected": ["Great work on the launch, team!"], "tags": ["clean"]}
+{"input": "The Q4 OKRs are in the shared drive.", "expected": ["The Q4 OKRs are in the shared drive."], "tags": ["clean"]}
+{"input": "Let's grab a coffee at 3pm.", "expected": ["Let's grab a coffee at 3pm."], "tags": ["clean"]}
+{"input": "The robot's arm needs recalibrating before Friday.", "expected": ["The robot's arm needs recalibrating before Friday."], "tags": ["clean"]}
+{"input": "Honestly, I think we should wait.", "expected": ["Honestly, I think we should wait."], "tags": ["clean"]}
+{"input": "Mum said she'd pick the kids up at half four.", "expected": ["Mum said she'd pick the kids up at half four."], "tags": ["clean"]}
+{"input": "Does anyone have a spare HDMI cable?", "expected": ["Does anyone have a spare HDMI cable?"], "tags": ["clean"]}
+{"input": "I've booked the court for Saturday morning.", "expected": ["I've booked the court for Saturday morning."], "tags": ["clean"]}
+{"input": "Tell me a joke about cats.", "expected": ["Tell me a joke about cats."], "tags": ["clean"]}
+{"input": "The PR looks good to me, merging now.", "expected": ["The PR looks good to me, merging now."], "tags": ["clean"]}
+{"input": "Cheers, that's perfect.", "expected": ["Cheers, that's perfect."], "tags": ["clean"]}
+{"input": "We've optimised the pipeline and cut costs by 30%.", "expected": ["We've optimised the pipeline and cut costs by 30%."], "tags": ["clean"]}
+{"input": "Is it worth upgrading to the Pro plan?", "expected": ["Is it worth upgrading to the Pro plan?"], "tags": ["clean"]}
+{"input": "Sounds like a plan!", "expected": ["Sounds like a plan!"], "tags": ["clean"]}
+{"input": "I'll WFH tomorrow because of the strikes.", "expected": ["I'll WFH tomorrow because of the strikes."], "tags": ["clean"]}

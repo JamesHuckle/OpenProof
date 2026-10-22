@@ -13,6 +13,17 @@ const MAX_CHARS: i32 = 20_000;
 
 pub struct Uia {
     automation: IUIAutomation,
+    /// Windows already asked to turn on their accessibility tree.
+    woken: std::cell::RefCell<std::collections::HashSet<isize>>,
+}
+
+/// Why the focused control could not be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unreadable {
+    /// A password field, OpenProof's own window or a read-only control: leave it alone.
+    Skip,
+    /// The app does not expose its text; fall back to what the user typed.
+    Opaque,
 }
 
 /// What the user is typing in, captured at check time.
@@ -36,7 +47,7 @@ impl Uia {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let automation: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
-            Ok(Self { automation })
+            Ok(Self { automation, woken: Default::default() })
         }
     }
 
@@ -52,14 +63,49 @@ impl Uia {
     /// fields, read-only controls, OpenProof's own windows and anything
     /// that is not a text field.
     pub fn read_focused(&self) -> Option<Focused> {
-        unsafe {
-            let element = self.automation.GetFocusedElement().ok()?;
-            if element.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(true) {
-                return None;
+        self.read_focused_or_why().ok()
+    }
+
+    /// Like `read_focused`, but says whether the field should be skipped or
+    /// is simply unreadable. Chromium and Electron apps (T3 Code, Slack,
+    /// Discord, VS Code, Teams) keep their web content hidden from UI
+    /// Automation until an assistive technology asks for it; the first
+    /// time a window's field is unreadable we ask, the way a screen reader
+    /// does, and read it again.
+    pub fn read_focused_or_why(&self) -> Result<Focused, Unreadable> {
+        // Tests set OPENPROOF_FORCE_TYPED=1 to exercise the typed-text path.
+        static FORCE_TYPED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *FORCE_TYPED.get_or_init(|| std::env::var_os("OPENPROOF_FORCE_TYPED").is_some()) {
+            return Err(Unreadable::Opaque);
+        }
+        match self.read_once() {
+            Err(Unreadable::Opaque) => {
+                let hwnd = unsafe { GetForegroundWindow() };
+                if self.woken.borrow_mut().insert(hwnd.0 as isize) && wake_accessibility(hwnd) {
+                    for _ in 0..6 {
+                        std::thread::sleep(std::time::Duration::from_millis(120));
+                        match self.read_once() {
+                            Err(Unreadable::Opaque) => continue,
+                            other => return other,
+                        }
+                    }
+                }
+                Err(Unreadable::Opaque)
             }
-            let pid = element.CurrentProcessId().ok()? as u32;
-            if pid == std::process::id() {
-                return None;
+            other => other,
+        }
+    }
+
+    fn read_once(&self) -> Result<Focused, Unreadable> {
+        use Unreadable::{Opaque, Skip};
+        unsafe {
+            let element = self.automation.GetFocusedElement().map_err(|_| Opaque)?;
+            if element.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false) {
+                return Err(Skip);
+            }
+            let pid = element.CurrentProcessId().map_err(|_| Opaque)? as u32;
+            if pid == std::process::id() || process_name(pid).is_some_and(|p| p == "openproof") {
+                return Err(Skip);
             }
             let rect = element.CurrentBoundingRectangle().unwrap_or_default();
             let hwnd = GetForegroundWindow();
@@ -83,21 +129,20 @@ impl Uia {
                         .and_then(|r| r.GetText(MAX_CHARS).ok())
                         .map(|b| b.to_string())
                         .filter(|s| !s.trim().is_empty());
-                    return Some(Focused { element, text, selection, rect, hwnd, process, title, text_pattern: true });
+                    return Ok(Focused { element, text, selection, rect, hwnd, process, title, text_pattern: true });
                 }
             }
             if let Ok(vp) = element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
-                if vp.CurrentIsReadOnly().map(|b| b.as_bool()).unwrap_or(true) {
-                    return None;
-                }
                 let control = element.CurrentControlType().unwrap_or_default();
-                if control != UIA_EditControlTypeId && control != UIA_DocumentControlTypeId && control != UIA_ComboBoxControlTypeId {
-                    return None;
+                if control == UIA_EditControlTypeId || control == UIA_DocumentControlTypeId || control == UIA_ComboBoxControlTypeId {
+                    if vp.CurrentIsReadOnly().map(|b| b.as_bool()).unwrap_or(true) {
+                        return Err(Skip);
+                    }
+                    let text = vp.CurrentValue().map(|b| b.to_string()).unwrap_or_default();
+                    return Ok(Focused { element, text, selection: None, rect, hwnd, process, title, text_pattern: false });
                 }
-                let text = vp.CurrentValue().map(|b| b.to_string()).unwrap_or_default();
-                return Some(Focused { element, text, selection: None, rect, hwnd, process, title, text_pattern: false });
             }
-            None
+            Err(Opaque)
         }
     }
 
@@ -157,6 +202,52 @@ impl Uia {
     }
 }
 
+/// Asks a window for its IAccessible2 service, which is how Chromium (and
+/// so Electron and WebView apps) detects a screen reader and turns on its
+/// accessibility tree. Harmless for other apps. Returns true if asked.
+pub fn wake_accessibility(hwnd: HWND) -> bool {
+    use windows::Win32::System::Com::IServiceProvider;
+    use windows::core::{GUID, Interface};
+    const OBJID_CLIENT: i32 = -4;
+    const IID_IACCESSIBLE2: GUID = GUID::from_u128(0xE89F726E_C4F4_4c19_BB19_B647D7FA8478);
+    if hwnd.0.is_null() {
+        return false;
+    }
+    unsafe {
+        let mut raw = std::ptr::null_mut();
+        if AccessibleObjectFromWindow(hwnd, OBJID_CLIENT as u32, &IAccessible::IID, &mut raw).is_err() || raw.is_null() {
+            return false;
+        }
+        let acc = IAccessible::from_raw(raw);
+        let Ok(sp) = acc.cast::<IServiceProvider>() else { return false };
+        let mut out = std::ptr::null_mut();
+        let hr = (Interface::vtable(&sp).QueryService)(sp.as_raw(), &IID_IACCESSIBLE2, &IID_IACCESSIBLE2, &mut out);
+        if hr.is_ok() && !out.is_null() {
+            drop(windows::core::IUnknown::from_raw(out));
+        }
+        true
+    }
+}
+
+/// Screen rectangle of the text caret in `hwnd`'s thread, if the app reports one.
+pub fn caret_rect(hwnd: HWND) -> Option<RECT> {
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::UI::WindowsAndMessaging::{GUITHREADINFO, GetGUIThreadInfo};
+    unsafe {
+        let thread = GetWindowThreadProcessId(hwnd, None);
+        let mut info = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        GetGUIThreadInfo(thread, &mut info).ok()?;
+        if info.hwndCaret.0.is_null() || info.rcCaret.bottom <= info.rcCaret.top {
+            return None;
+        }
+        let mut tl = windows::Win32::Foundation::POINT { x: info.rcCaret.left, y: info.rcCaret.top };
+        let mut br = windows::Win32::Foundation::POINT { x: info.rcCaret.right, y: info.rcCaret.bottom };
+        let _ = ClientToScreen(info.hwndCaret, &mut tl);
+        let _ = ClientToScreen(info.hwndCaret, &mut br);
+        Some(RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y })
+    }
+}
+
 pub fn window_title(hwnd: HWND) -> String {
     let mut buf = [0u16; 512];
     let n = unsafe { GetWindowTextW(hwnd, &mut buf) };
@@ -189,4 +280,13 @@ pub fn process_name(pid: u32) -> Option<String> {
         let file = path.rsplit('\\').next()?.to_lowercase();
         Some(file.trim_end_matches(".exe").to_string())
     }
+}
+
+/// Process name (lower case, no ".exe") of the app that owns `hwnd`.
+pub fn process_of(hwnd: HWND) -> String {
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    process_name(pid).unwrap_or_default()
 }

@@ -25,7 +25,7 @@ pub struct Config {
 #[serde(default)]
 pub struct LlmConfig {
     /// "local" runs llama-server on demand, "remote" calls `endpoint`,
-    /// "off" uses the rule engine only.
+    /// "off" disables checking.
     pub mode: String,
     /// GGUF file name (inside the models folder) or absolute path.
     pub model: String,
@@ -149,24 +149,13 @@ impl Config {
             .map_or_else(|| self.default_style.clone(), |p| p.style.clone())
     }
 
-    pub fn harper_dialect(&self) -> harper_core::Dialect {
-        use harper_core::Dialect::*;
-        match self.dialect.to_lowercase().as_str() {
-            "american" | "us" | "en-us" => American,
-            "canadian" | "ca" => Canadian,
-            "australian" | "au" => Australian,
-            "indian" | "in" => Indian,
-            _ => British,
-        }
-    }
-
     pub fn dialect_name(&self) -> &'static str {
-        match self.harper_dialect() {
-            harper_core::Dialect::American => "American",
-            harper_core::Dialect::Canadian => "Canadian",
-            harper_core::Dialect::Australian => "Australian",
-            harper_core::Dialect::Indian => "Indian",
-            harper_core::Dialect::British => "British",
+        match self.dialect.to_lowercase().as_str() {
+            "american" | "us" | "en-us" => "American",
+            "canadian" | "ca" => "Canadian",
+            "australian" | "au" => "Australian",
+            "indian" | "in" => "Indian",
+            _ => "British",
         }
     }
 }

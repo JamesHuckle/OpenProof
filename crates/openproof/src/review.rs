@@ -133,8 +133,8 @@ impl App {
     }
 
     fn accept_all(&mut self) {
-        for (s, st) in self.input.result.suggestions.iter().zip(self.states.iter_mut()) {
-            if *st == State::Pending && !s.tentative {
+        for st in self.states.iter_mut() {
+            if *st == State::Pending {
                 *st = State::Accepted(0);
             }
         }
@@ -160,9 +160,6 @@ impl App {
                         let label = ui.label(RichText::new(category_label(s.category)).color(category_colour(s.category)).strong().size(12.0));
                         if !s.message.is_empty() {
                             label.on_hover_text(strip_markdown(&s.message));
-                        }
-                        if s.tentative {
-                            ui.label(RichText::new("maybe a name").weak().size(12.0));
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui.add(egui::Button::new(RichText::new("Accept").color(Color32::WHITE).size(13.0)).fill(ACCENT)).clicked() {

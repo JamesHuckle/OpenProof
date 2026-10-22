@@ -12,9 +12,9 @@ The desktop app (and `openproof serve` on Linux) listens on `127.0.0.1`. It uses
 
 ```http
 POST /v1/check
-{"text": "...", "app": "slack", "title": "", "use_model": true, "only_complete": false}
+{"text": "...", "app": "slack", "title": "", "only_complete": false}
 -> {"text", "corrected", "suggestions": [{"id","start","end","start_utf16","end_utf16",
-     "original","replacements","message","category","source","tentative"}], "model", "model_error", "millis"}
+     "original","replacements","message","category","source"}], "model", "model_error", "millis"}
 
 POST /v1/rewrite   same body, optional "style"   -> {"rewritten", "style", "millis"}
 POST /v1/words     {"word": "Zoon"}               adds to the shared dictionary

@@ -1,0 +1,148 @@
+{
+  "cases": "bench/cases.jsonl",
+  "models": [
+    {
+      "backend": "cpu",
+      "gen_tok_per_s": 18.052226549472074,
+      "load_ms": 2765,
+      "mean_ms": 1158.43994140625,
+      "misses": [
+        [
+          "I has went to the shop yesterday.",
+          "I have gone to the shop yesterday."
+        ]
+      ],
+      "model": "gemma-4-E2B-it-Q4_K_M.gguf",
+      "p95_ms": 1959,
+      "private_mb": 286,
+      "prompt_tok_per_s": 38.56146623294593,
+      "score": {
+        "clean": 20,
+        "errors": 30,
+        "false_positives": 0,
+        "fixed": 29
+      },
+      "size_mb": 3106,
+      "usage": {
+        "generated_ms": 28805.311,
+        "generated_tokens": 520,
+        "prompt_ms": 28888.943000000007,
+        "prompt_tokens": 1114,
+        "requests": 51
+      },
+      "working_set_mb": 1588
+    },
+    {
+      "backend": "cpu",
+      "gen_tok_per_s": 8.121219350327834,
+      "load_ms": 2759,
+      "mean_ms": 2690.10009765625,
+      "misses": [
+        [
+          "I has went to the shop yesterday.",
+          "I have gone to the shop yesterday."
+        ],
+        [
+          "Who's laptop is this?",
+          "Who's laptop is this?"
+        ],
+        [
+          "Could you double check the numbers for me",
+          "Could you double-check the numbers for me"
+        ]
+      ],
+      "model": "Qwen3.5-4B-Q4_K_M.gguf",
+      "p95_ms": 4610,
+      "private_mb": 674,
+      "prompt_tok_per_s": 17.706376673315834,
+      "score": {
+        "clean": 20,
+        "errors": 30,
+        "false_positives": 0,
+        "fixed": 27
+      },
+      "size_mb": 2740,
+      "usage": {
+        "generated_ms": 63044.71999999998,
+        "generated_tokens": 512,
+        "prompt_ms": 71160.80399999999,
+        "prompt_tokens": 1260,
+        "requests": 51
+      },
+      "working_set_mb": 3002
+    },
+    {
+      "backend": "cpu",
+      "gen_tok_per_s": 8.713877222208689,
+      "load_ms": 3875,
+      "mean_ms": 2436.6201171875,
+      "misses": [],
+      "model": "gemma-4-E4B-it-Q4_K_M.gguf",
+      "p95_ms": 4133,
+      "private_mb": 364,
+      "prompt_tok_per_s": 17.965628945705284,
+      "score": {
+        "clean": 20,
+        "errors": 30,
+        "false_positives": 0,
+        "fixed": 30
+      },
+      "size_mb": 4977,
+      "usage": {
+        "generated_ms": 59560.16899999999,
+        "generated_tokens": 519,
+        "prompt_ms": 62007.292000000016,
+        "prompt_tokens": 1114,
+        "requests": 51
+      },
+      "working_set_mb": 3097
+    },
+    {
+      "backend": "cpu",
+      "gen_tok_per_s": 19.906701334394405,
+      "load_ms": 2139,
+      "mean_ms": 1063.0,
+      "misses": [
+        [
+          "I has went to the shop yesterday.",
+          "I have gone to the shop yesterday."
+        ],
+        [
+          "Their going to be late for the meeting.",
+          "Their going to be late for the meeting."
+        ],
+        [
+          "We need to analyze the data before the deadline.",
+          "We need to analyze the data before the deadline."
+        ],
+        [
+          "Who's laptop is this?",
+          "Who's laptop is this?"
+        ],
+        [
+          "There is less people here than last year.",
+          "There is less people here than last year."
+        ]
+      ],
+      "model": "Qwen3.5-2B-Q4_K_M.gguf",
+      "p95_ms": 1700,
+      "private_mb": 429,
+      "prompt_tok_per_s": 46.291846727254615,
+      "score": {
+        "clean": 20,
+        "errors": 30,
+        "false_positives": 0,
+        "fixed": 25
+      },
+      "size_mb": 1280,
+      "usage": {
+        "generated_ms": 25719.981999999996,
+        "generated_tokens": 512,
+        "prompt_ms": 27218.615999999998,
+        "prompt_tokens": 1260,
+        "requests": 51
+      },
+      "working_set_mb": 1437
+    }
+  ]
+}

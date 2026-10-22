@@ -1,0 +1,9 @@
+gemma-4-E2B-it-Q4_K_M.gguf         fixed 55/57 ( 96%)  false alarms  0/25 (  0%)
+                                   1091 ms/sentence (p95 1474 ms), load 3461 ms, RAM 1588 MB ws / 285 MB private | 20 prompt + 10 generated tok/sentence at 36 / 18.1 tok/s
+Qwen3.5-4B-Q4_K_M.gguf             fixed 49/57 ( 86%)  false alarms  0/25 (  0%)
+                                   2573 ms/sentence (p95 5612 ms), load 2858 ms, RAM 3001 MB ws / 674 MB private | 23 prompt + 9 generated tok/sentence at 16 / 8.0 tok/s
+gemma-4-E4B-it-Q4_K_M.gguf         fixed 55/57 ( 96%)  false alarms  1/25 (  4%)
+                                   2147 ms/sentence (p95 3348 ms), load 5434 ms, RAM 3099 MB ws / 365 MB private | 20 prompt + 10 generated tok/sentence at 17 / 9.7 tok/s
+Qwen3.5-2B-Q4_K_M.gguf             fixed 44/57 ( 77%)  false alarms  1/25 (  4%)
+                                   1095 ms/sentence (p95 1959 ms), load 1773 ms, RAM 1436 MB ws / 428 MB private | 23 prompt + 9 generated tok/sentence at 42 / 17.2 tok/s
+wrote bench/results/v3-holdout-cpu.json

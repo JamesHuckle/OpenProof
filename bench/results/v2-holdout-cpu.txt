@@ -1,0 +1,15 @@
+Qwen3.5-2B-Q4_K_M.gguf             fixed 45/57 ( 79%)  false alarms  1/25 (  4%)
+                                   855 ms/sentence (p95 1218 ms), load 2043 ms, RAM 1436 MB ws / 428 MB private | 22 prompt + 9 generated tok/sentence at 51 / 22.6 tok/s
+Qwen3.5-4B-Q4_K_M.gguf             fixed 50/57 ( 88%)  false alarms  0/25 (  0%)
+                                   1847 ms/sentence (p95 2420 ms), load 2833 ms, RAM 3002 MB ws / 674 MB private | 22 prompt + 9 generated tok/sentence at 22 / 11.1 tok/s
+gemma-4-E2B-it-Q4_K_M.gguf         fixed 55/57 ( 96%)  false alarms  3/25 ( 12%)
+                                   1228 ms/sentence (p95 2448 ms), load 2733 ms, RAM 1586 MB ws / 282 MB private | 19 prompt + 10 generated tok/sentence at 35 / 14.4 tok/s
+LFM2.5-2.6B-Q4_K_M.gguf            fixed  0/57 (  0%)  false alarms  0/25 (  0%)
+                                   6983 ms/sentence (p95 8108 ms), load 2982 ms, RAM 1729 MB ws / 177 MB private | 125 prompt + 81 generated tok/sentence at 58 / 16.8 tok/s
+LFM2.5-8B-A1B-Q4_K_M.gguf          fixed  0/57 (  0%)  false alarms  0/25 (  0%)
+                                   4884 ms/sentence (p95 5514 ms), load 2772 ms, RAM 4954 MB ws / 167 MB private | 125 prompt + 81 generated tok/sentence at 79 / 24.6 tok/s
+gemma-4-E4B-it-Q4_K_M.gguf         fixed 55/57 ( 96%)  false alarms  2/25 (  8%)
+                                   1900 ms/sentence (p95 2411 ms), load 7856 ms, RAM 3091 MB ws / 357 MB private | 19 prompt + 10 generated tok/sentence at 19 / 11.0 tok/s
+Qwen3.5-0.8B-Q4_K_M.gguf           fixed 26/57 ( 46%)  false alarms  0/25 (  0%)
+                                   433 ms/sentence (p95 587 ms), load 1530 ms, RAM 721 MB ws / 424 MB private | 22 prompt + 9 generated tok/sentence at 103 / 42.9 tok/s
+wrote bench/results/v2-holdout-cpu.json
