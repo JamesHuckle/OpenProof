@@ -1,0 +1,39 @@
+{
+  "cases": "bench/cases.jsonl",
+  "models": [
+    {
+      "backend": "cpu",
+      "gen_tok_per_s": 18.658706633942668,
+      "load_ms": 1942,
+      "mean_ms": 1875.8800048828125,
+      "misses": [
+        [
+          "I has went to the shop yesterday.",
+          "[clarity] I went to the shop yesterday."
+        ]
+      ],
+      "model": "gemma-4-E2B-it-Q4_K_M.gguf",
+      "p95_ms": 2469,
+      "private_mb": 378,
+      "prompt_tok_per_s": 39.180947071044066,
+      "score": {
+        "clarity_false": 1,
+        "clarity_flagged": 0,
+        "clean": 20,
+        "errors": 30,
+        "false_positives": 0,
+        "fixed": 29,
+        "nonsense": 0
+      },
+      "size_mb": 3106,
+      "usage": {
+        "generated_ms": 36765.678,
+        "generated_tokens": 686,
+        "prompt_ms": 55511.674999999996,
+        "prompt_tokens": 2175,
+        "requests": 98
+      },
+      "working_set_mb": 1681
+    }
+  ]
+}

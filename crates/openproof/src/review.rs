@@ -6,7 +6,7 @@
 use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Key, Layout, Margin, RichText, Stroke, Vec2};
-use openproof_core::{Category, CheckResult, Suggestion, diff};
+use openproof_core::{CheckResult, Suggestion, diff};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -62,37 +62,11 @@ enum RewriteState {
 
 const ACCENT: Color32 = Color32::from_rgb(10, 132, 255);
 
-fn category_colour(c: Category) -> Color32 {
-    match c {
-        Category::Spelling => Color32::from_rgb(255, 69, 58),
-        Category::Grammar => Color32::from_rgb(10, 132, 255),
-        Category::Punctuation => Color32::from_rgb(175, 82, 222),
-        Category::Capitalisation => Color32::from_rgb(255, 159, 10),
-        Category::Style => Color32::from_rgb(48, 176, 99),
-    }
-}
 
-fn category_label(c: Category) -> &'static str {
-    match c {
-        Category::Spelling => "Spelling",
-        Category::Grammar => "Grammar",
-        Category::Punctuation => "Punctuation",
-        Category::Capitalisation => "Capitalisation",
-        Category::Style => "Style",
-    }
-}
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, input: ReviewInput, output: Arc<Mutex<ReviewOutput>>) -> Self {
-        install_fonts(&cc.egui_ctx);
-        let mut style = (*cc.egui_ctx.global_style()).clone();
-        style.spacing.item_spacing = Vec2::new(8.0, 8.0);
-        style.spacing.button_padding = Vec2::new(12.0, 5.0);
-        style.visuals.widgets.inactive.corner_radius = CornerRadius::same(7);
-        style.visuals.widgets.hovered.corner_radius = CornerRadius::same(7);
-        style.visuals.widgets.active.corner_radius = CornerRadius::same(7);
-        style.visuals.selection.bg_fill = ACCENT;
-        cc.egui_ctx.set_global_style(style);
+        install_style(&cc.egui_ctx);
         let n = input.result.suggestions.len();
         Self {
             style: input.style.clone(),
@@ -119,6 +93,20 @@ impl App {
                 _ => None,
             })
             .collect();
+        // An accepted sentence rewrite replaces any word fixes inside it.
+        let rewrites: Vec<std::ops::Range<usize>> = self
+            .input
+            .result
+            .suggestions
+            .iter()
+            .zip(&self.states)
+            .filter(|(s, st)| s.category == openproof_core::Category::Clarity && matches!(st, State::Accepted(_)))
+            .map(|(s, _)| s.range())
+            .collect();
+        let edits: Vec<diff::Edit> = edits
+            .into_iter()
+            .filter(|e| rewrites.contains(&e.range) || !rewrites.iter().any(|r| r.start <= e.range.start && e.range.end <= r.end))
+            .collect();
         (!edits.is_empty()).then(|| diff::apply_edits(&self.input.result.text, &edits))
     }
 
@@ -132,9 +120,11 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
+    /// Accepts every word-level fix. Sentence rewrites are only applied
+    /// when accepted one by one.
     fn accept_all(&mut self) {
-        for st in self.states.iter_mut() {
-            if *st == State::Pending {
+        for (s, st) in self.input.result.suggestions.iter().zip(self.states.iter_mut()) {
+            if *st == State::Pending && s.category != openproof_core::Category::Clarity {
                 *st = State::Accepted(0);
             }
         }
@@ -156,55 +146,22 @@ impl App {
             ui.set_width(ui.available_width());
             match state {
                 State::Pending => {
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        let label = ui.label(RichText::new(category_label(s.category)).color(category_colour(s.category)).strong().size(12.0));
-                        if !s.message.is_empty() {
-                            label.on_hover_text(strip_markdown(&s.message));
+                    let data = crate::card::CardData::from_suggestion(&self.input.result.text, &s);
+                    match crate::card::card_body(ui, &data, dark) {
+                        Some(crate::card::Choice::Accept) => self.states[i] = State::Accepted(0),
+                        Some(crate::card::Choice::Ignore) => {
+                            self.states[i] = State::Ignored;
+                            self.output.lock().unwrap().ignored.push(s.id.clone());
+                            let _ = crate::server::post(self.input.port, "/v1/ignore", &json!({"id": s.id}));
                         }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.add(egui::Button::new(RichText::new("Accept").color(Color32::WHITE).size(13.0)).fill(ACCENT)).clicked() {
-                                self.states[i] = State::Accepted(0);
-                            }
-                            if ui.add(egui::Button::new(RichText::new("Ignore").size(13.0)).frame(false)).clicked() {
-                                self.states[i] = State::Ignored;
-                                self.output.lock().unwrap().ignored.push(s.id.clone());
-                                let _ = crate::server::post(self.input.port, "/v1/ignore", &json!({"id": s.id}));
-                            }
-                            let word = s.original.trim();
-                            if s.category == Category::Spelling
-                                && !word.is_empty()
-                                && !word.contains(' ')
-                                && ui.add(egui::Button::new(RichText::new("Add word").size(13.0)).frame(false)).on_hover_text("Add to your dictionary").clicked()
-                            {
-                                self.states[i] = State::AddedWord;
-                                self.output.lock().unwrap().words.push(word.to_string());
-                                let _ = crate::server::post(self.input.port, "/v1/words", &json!({"word": word}));
-                            }
-                        });
-                    });
-                    // The change in context: "...words [old -> new] words..."
-                    let (before, after) = context(&self.input.result.text, s.start, s.end);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        if !before.is_empty() {
-                            ui.label(RichText::new(before).weak().size(14.0));
+                        Some(crate::card::Choice::AddWord) => {
+                            let word = s.original.trim().to_string();
+                            self.states[i] = State::AddedWord;
+                            self.output.lock().unwrap().words.push(word.clone());
+                            let _ = crate::server::post(self.input.port, "/v1/words", &json!({"word": word}));
                         }
-                        if !s.original.trim().is_empty() {
-                            ui.label(RichText::new(s.original.trim()).strikethrough().color(Color32::from_rgb(255, 69, 58)).size(14.0));
-                        }
-                        let first = if s.replacements[0].trim().is_empty() { "(remove)".to_string() } else { s.replacements[0].trim().to_string() };
-                        if ui.add(egui::Button::new(RichText::new(first).color(ACCENT).strong().size(14.0)).frame(false)).on_hover_text("Accept").clicked() {
-                            self.states[i] = State::Accepted(0);
-                        }
-                        for (k, alt) in s.replacements.iter().enumerate().skip(1) {
-                            if ui.add(egui::Button::new(RichText::new(format!("or {}", alt.trim())).size(13.0)).frame(false)).on_hover_text("Use this instead").clicked() {
-                                self.states[i] = State::Accepted(k);
-                            }
-                        }
-                        if !after.is_empty() {
-                            ui.label(RichText::new(after).weak().size(14.0));
-                        }
-                    });
+                        None => {}
+                    }
                 }
                 State::Accepted(k) => {
                     ui.horizontal(|ui| {
@@ -228,24 +185,7 @@ impl App {
     }
 }
 
-/// A few words either side of a change, for orientation.
-fn context(text: &str, start: usize, end: usize) -> (String, String) {
-    let before_words: Vec<&str> = text[..start].split_whitespace().collect();
-    let after_words: Vec<&str> = text[end..].split_whitespace().collect();
-    let mut before = before_words[before_words.len().saturating_sub(3)..].join(" ");
-    if before_words.len() > 3 {
-        before.insert(0, '\u{2026}');
-    }
-    let mut after = after_words[..after_words.len().min(3)].join(" ");
-    if after_words.len() > 3 {
-        after.push('\u{2026}');
-    }
-    (before, after)
-}
 
-fn strip_markdown(s: &str) -> String {
-    s.replace('`', "").replace("**", "")
-}
 
 impl eframe::App for App {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
@@ -309,7 +249,7 @@ impl eframe::App for App {
                     ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 }
                 if let Some(err) = &self.input.result.model_error {
-                    ui.label(RichText::new(format!("Rules only: {err}")).weak().size(12.0));
+                    ui.label(RichText::new(format!("The model could not run: {err}")).weak().size(12.0));
                 }
 
                 let footer_h = if self.show_rewrite { 190.0 } else { 44.0 };
@@ -417,6 +357,21 @@ impl App {
             *cur = state;
         }
     }
+}
+
+/// Fonts and spacing shared by the review panel and the hover card.
+pub fn install_style(ctx: &egui::Context) {
+    install_fonts(ctx);
+    let mut style = (*ctx.global_style()).clone();
+    style.spacing.item_spacing = Vec2::new(8.0, 8.0);
+    style.spacing.button_padding = Vec2::new(12.0, 5.0);
+    style.visuals.widgets.inactive.corner_radius = CornerRadius::same(7);
+    style.visuals.widgets.hovered.corner_radius = CornerRadius::same(7);
+    style.visuals.widgets.active.corner_radius = CornerRadius::same(7);
+    style.visuals.selection.bg_fill = ACCENT;
+    // The windows are transparent; only the drawn frames show.
+    style.visuals.panel_fill = Color32::TRANSPARENT;
+    ctx.set_global_style(style);
 }
 
 /// Uses Segoe UI when available so the panel matches Windows.

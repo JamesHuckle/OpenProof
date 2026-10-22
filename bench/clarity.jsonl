@@ -1,0 +1,28 @@
+{"input": "The report it is that needs we to finish by the Friday it.", "expected": [], "tags": ["nonsense"]}
+{"input": "Can you the thing send me which was talked yesterday about?", "expected": [], "tags": ["nonsense"]}
+{"input": "Meeting moved because the because client not and so we Thursday instead.", "expected": [], "tags": ["nonsense"]}
+{"input": "Her said that the project which no one know it when finish.", "expected": [], "tags": ["nonsense"]}
+{"input": "If you can't not come then don't tell me not to not wait.", "expected": [], "tags": ["nonsense"]}
+{"input": "The dog the cat the mouse chased bit ran away.", "expected": [], "tags": ["nonsense"]}
+{"input": "Booking confirmed for table four people restaurant at seven but no, eight.", "expected": [], "tags": ["nonsense"]}
+{"input": "We should of went their early but traffic was being the reason why late.", "expected": [], "tags": ["nonsense"]}
+{"input": "I am wanting for knowing if the delivery has been arrive already to the office or not yet.", "expected": [], "tags": ["nonsense"]}
+{"input": "Thanks for help me yesterday with the computer it now is working again good.", "expected": [], "tags": ["nonsense"]}
+{"input": "The launch went good but the users they was not finding where is the button for signing.", "expected": [], "tags": ["nonsense"]}
+{"input": "Is it possible for you to me call back when free you are?", "expected": [], "tags": ["nonsense"]}
+{"input": "My laptop which I bought it last year from the shop near the station which closed now is broken the screen.", "expected": [], "tags": ["nonsense"]}
+{"input": "Can we push the deadline because the data which is from the client late is and we no time.", "expected": [], "tags": ["nonsense"]}
+{"input": "I don't know nothing about what nobody said in that meeting never.", "expected": [], "tags": ["nonsense"]}
+{"input": "The thing with the stuff about the other thing is done now mostly except the bits.", "expected": [], "tags": ["nonsense"]}
+{"input": "Price going up next month so buy now or later more expensive it will.", "expected": [], "tags": ["nonsense"]}
+{"input": "Robot arm calibrate needs before the demo or the ball it drop.", "expected": [], "tags": ["nonsense"]}
+{"input": "Could you send me the slides before the call so I can review them?", "expected": ["Could you send me the slides before the call so I can review them?"], "tags": ["clean"]}
+{"input": "We decided to postpone the launch until the payment issue is fixed.", "expected": ["We decided to postpone the launch until the payment issue is fixed."], "tags": ["clean"]}
+{"input": "I'll be working from home tomorrow because the trains are on strike.", "expected": ["I'll be working from home tomorrow because the trains are on strike."], "tags": ["clean"]}
+{"input": "The client liked the demo but asked for a cheaper option.", "expected": ["The client liked the demo but asked for a cheaper option."], "tags": ["clean"]}
+{"input": "If the build passes, please merge the branch and tag the release.", "expected": ["If the build passes, please merge the branch and tag the release."], "tags": ["clean"]}
+{"input": "Thanks for your help yesterday; the laptop is working again.", "expected": ["Thanks for your help yesterday; the laptop is working again."], "tags": ["clean"]}
+{"input": "Let me know if Thursday afternoon works for a quick catch-up.", "expected": ["Let me know if Thursday afternoon works for a quick catch-up."], "tags": ["clean"]}
+{"input": "The robot picked up the ball and placed it gently in the basket.", "expected": ["The robot picked up the ball and placed it gently in the basket."], "tags": ["clean"]}
+{"input": "Our new café opens next Wednesday, and you're all invited.", "expected": ["Our new café opens next Wednesday, and you're all invited."], "tags": ["clean"]}
+{"input": "I'm not sure the numbers add up, so can we check them together?", "expected": ["I'm not sure the numbers add up, so can we check them together?"], "tags": ["clean"]}

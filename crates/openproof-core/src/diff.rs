@@ -114,7 +114,76 @@ pub fn word_edits(original: &str, corrected: &str) -> Vec<Edit> {
         trim_shared_whitespace(original, &mut edit);
         edits.push(edit);
     }
-    edits
+    join_restructured(original, split_word_by_word(original, edits))
+}
+
+/// A capitalisation or spelling fix stands on its own.
+fn is_minor(old: &str, new: &str) -> bool {
+    old.to_lowercase() == new.to_lowercase() || !crate::words::is_word(old)
+}
+
+/// Splits a run of changed words into one edit per word when the shape
+/// matches word for word ("i recieved you're" -> "I" / "received" /
+/// "your"), keeping neighbouring grammar changes together ("has went" ->
+/// "had gone").
+fn split_word_by_word(original: &str, edits: Vec<Edit>) -> Vec<Edit> {
+    let mut out = Vec::new();
+    for e in edits {
+        let old = &original[e.range.clone()];
+        let (ta, tb) = (tokenize(old), tokenize(&e.replacement));
+        let same_shape = ta.len() > 1 && ta.len() == tb.len() && ta.iter().zip(&tb).all(|(x, y)| x.kind == y.kind);
+        if !same_shape {
+            out.push(e);
+            continue;
+        }
+        // (index of last token, edit, minor)
+        let mut cur: Option<(usize, Edit, bool)> = None;
+        for (i, (x, y)) in ta.iter().zip(&tb).enumerate() {
+            if x.text == y.text {
+                continue;
+            }
+            let minor = is_minor(x.text, y.text);
+            let start = e.range.start + x.start;
+            let piece = Edit { range: start..start + x.text.len(), replacement: y.text.to_string() };
+            match cur.take() {
+                Some((last, mut joined, false)) if !minor && i == last + 2 && ta[i - 1].kind == Kind::Space => {
+                    joined.replacement = format!("{}{}{}", joined.replacement, tb[i - 1].text, y.text);
+                    joined.range.end = piece.range.end;
+                    cur = Some((i, joined, false));
+                }
+                Some((_, prev, _)) => {
+                    out.push(prev);
+                    cur = Some((i, piece, minor));
+                }
+                None => cur = Some((i, piece, minor)),
+            }
+        }
+        if let Some((_, last, _)) = cur {
+            out.push(last);
+        }
+    }
+    out
+}
+
+/// Joins edits a word apart when they restructure the phrase (the number
+/// of words changes): "Me and the team was" -> "The team and I were" is
+/// one change, not two odd fragments.
+fn join_restructured(original: &str, edits: Vec<Edit>) -> Vec<Edit> {
+    let count_changes = |o: &str, n: &str| o.split_whitespace().count() != n.split_whitespace().count();
+    let mut out: Vec<Edit> = Vec::new();
+    for e in edits {
+        if let Some(last) = out.last_mut() {
+            let gap = &original[last.range.end..e.range.start];
+            let restructured = count_changes(&original[last.range.clone()], &last.replacement) || count_changes(&original[e.range.clone()], &e.replacement);
+            if restructured && gap.split_whitespace().count() <= 1 && !gap.contains(['.', '!', '?', ',', ';', ':', '\n']) {
+                last.replacement = format!("{}{}{}", last.replacement, gap, e.replacement);
+                last.range.end = e.range.end;
+                continue;
+            }
+        }
+        out.push(e);
+    }
+    out
 }
 
 /// An insertion or a deletion is widened to include the previous word so
@@ -215,11 +284,23 @@ mod tests {
         assert_eq!(
             show("i has went to teh shop yesterday", "I had gone to the shop yesterday."),
             vec![
-                ("i has went".into(), "I had gone".into()),
+                ("i".into(), "I".into()),
+                ("has went".into(), "had gone".into()),
                 ("teh".into(), "the".into()),
                 ("yesterday".into(), "yesterday.".into()),
             ]
         );
+    }
+
+    #[test]
+    fn one_edit_per_word_and_one_per_restructured_phrase() {
+        assert_eq!(
+            show("hey, i recieved you're message.", "Hey, I received your message."),
+            vec![("hey".into(), "Hey".into()), ("i".into(), "I".into()), ("recieved".into(), "received".into()), ("you're".into(), "your".into())]
+        );
+        let (o, c) = ("Me and the team was hoping to come.", "The team and I were hoping to come.");
+        assert_eq!(show(o, c), vec![("Me and the team was".into(), "The team and I were".into())]);
+        assert_eq!(apply_edits(o, &word_edits(o, c)), c);
     }
 
     #[test]

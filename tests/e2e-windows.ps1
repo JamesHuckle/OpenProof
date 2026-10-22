@@ -4,7 +4,7 @@ End-to-end test of the Windows desktop app against a throwaway text box.
   1. Opens a small WinForms window with a text box (never touches your own apps).
   2. Starts openproof.exe, types a sentence with mistakes, waits for the
      check-as-you-type badge to report issues.
-  3. Presses the shortcut (Ctrl+Alt+G), accepts everything with Enter.
+  3. Presses the shortcut (Ctrl+Alt+Q), accepts everything with Enter.
   4. Asserts the text box now holds the corrected sentence and the clipboard
      was restored, then closes everything it started.
 
@@ -84,7 +84,7 @@ $model = (Join-Path $realHome 'models\gemma-4-E2B-it-Q4_K_M.gguf').Replace('\', 
 $server = (Join-Path $realHome 'runtime\cpu\llama-server.exe').Replace('\', '/')
 @"
 auto_check = true
-hotkey = "Ctrl+Alt+G"
+hotkey = "Ctrl+Alt+Shift+F9"
 app = []
 
 [llm]
@@ -123,8 +123,14 @@ try {
     $sentinel = 'openproof-e2e-clipboard-' + (Get-Random)
     [Windows.Forms.Clipboard]::SetText($sentinel)
 
+    Add-Type -Namespace OpenProofE2E -Name W -MemberDefinition '[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);'
+    function Assert-TargetInFront {
+        $fgPid = 0; [OpenProofE2E.W]::GetWindowThreadProcessId([OpenProofE2E.W]::GetForegroundWindow(), [ref]$fgPid) | Out-Null
+        if ($fgPid -ne $target.Id) { throw 'the test window is not in front (something else took focus); stopping before sending keys' }
+    }
     [Microsoft.VisualBasic.Interaction]::AppActivate($target.Id) | Out-Null
     Start-Sleep -Milliseconds 400
+    Assert-TargetInFront
     [Windows.Forms.SendKeys]::SendWait($Text)
 
     # Check-as-you-type: the badge should report issues after the pause.
@@ -138,14 +144,23 @@ try {
     Write-Host "badge after typing: $badge"
     if ($badge -notlike 'Issues*') { throw "auto-check did not flag issues (badge=$badge)" }
 
-    # Shortcut -> review window -> Enter accepts all.
-    [Windows.Forms.SendKeys]::SendWait('^%g')
+    # Shortcut -> review window -> Enter accepts all. Only if our window is in front.
+    Assert-TargetInFront
+    [Windows.Forms.SendKeys]::SendWait('^%+{F9}')
     $deadline = (Get-Date).AddSeconds($TimeoutSec)
-    while (-not (Get-Process openproof -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $app.Id })) {
+    # The review panel is an `openproof review ...` process in the foreground.
+    Add-Type -Namespace OpenProofFg -Name W -MemberDefinition '[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);'
+    function Test-ReviewInFront {
+        $fgPid = 0; [OpenProofFg.W]::GetWindowThreadProcessId([OpenProofFg.W]::GetForegroundWindow(), [ref]$fgPid) | Out-Null
+        $cl = (Get-CimInstance Win32_Process -Filter "ProcessId=$fgPid" -ErrorAction SilentlyContinue).CommandLine
+        return [bool]($cl -and $cl -like '*openproof*review*')
+    }
+    while (-not (Test-ReviewInFront)) {
         if ((Get-Date) -gt $deadline) { throw 'review window did not open' }
         Start-Sleep -Milliseconds 100
     }
     Start-Sleep -Milliseconds 1200
+    if (-not (Test-ReviewInFront)) { throw 'the review window is not in front; not pressing Enter' }
     [Windows.Forms.SendKeys]::SendWait('{ENTER}')
 
     $deadline = (Get-Date).AddSeconds(15)

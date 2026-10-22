@@ -15,6 +15,8 @@ pub struct Config {
     pub hotkey: String,
     /// Default instruction for how text should read.
     pub default_style: String,
+    /// Offer a rewrite when a whole sentence is hard to follow.
+    pub clarity: bool,
     pub llm: LlmConfig,
     /// Per-application overrides, matched in order.
     #[serde(rename = "app")]
@@ -69,8 +71,9 @@ impl Default for Config {
         Self {
             dialect: "british".into(),
             auto_check: true,
-            hotkey: "Ctrl+Alt+G".into(),
-            default_style: "Keep my voice. Fix mistakes only.".into(),
+            hotkey: "Ctrl+Alt+Q".into(),
+            default_style: "Polite, direct and easy to understand. Keep my voice.".into(),
+            clarity: true,
             llm: LlmConfig::default(),
             apps: default_apps(),
         }

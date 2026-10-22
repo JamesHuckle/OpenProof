@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use openproof_core::config::{Config, Paths};
-use openproof_core::{CheckRequest, CheckResult, Engine, diff, text};
+use openproof_core::{CheckRequest, CheckResult, Engine, Suggestion, diff, text};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIconBuilder};
 use windows::Win32::Foundation::{HWND, RECT};
@@ -22,7 +22,9 @@ use windows::core::w;
 
 use super::badge::{self, BadgeState};
 use super::input;
+use super::underline::{self, Mark};
 use super::uia::{Focused, Uia, Unreadable};
+use crate::card::{CardData, Event};
 use crate::review::{ReviewInput, ReviewOutput};
 use crate::server;
 
@@ -33,6 +35,8 @@ enum Job {
     Review,
     SetAuto(bool),
     ReloadConfig,
+    /// Accept / Ignore / Add to dictionary clicked in a hover card.
+    Card(Event),
 }
 
 /// Where checked text came from, so fixes go back to the same place.
@@ -55,14 +59,18 @@ pub fn run() -> Result<(), String> {
 }
 
 fn run_inner() -> Result<(), String> {
+    let paths = Paths::discover();
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let _mutex = CreateMutexW(None, true, w!("Local\\OpenProofSingleInstance"));
+        // One instance per settings folder (tests run their own beside yours).
+        let mut h = std::hash::DefaultHasher::new();
+        std::hash::Hash::hash(&paths.root, &mut h);
+        let name = windows::core::HSTRING::from(format!("Local\\OpenProofSingleInstance-{:x}", std::hash::Hasher::finish(&h)));
+        let _mutex = CreateMutexW(None, true, &name);
         if windows::Win32::Foundation::GetLastError() == windows::Win32::Foundation::ERROR_ALREADY_EXISTS {
             return Err("OpenProof is already running (see the tray)".into());
         }
     }
-    let paths = Paths::discover();
     let config = Config::load(&paths.config()).unwrap_or_default();
     if !paths.config().exists() {
         let _ = config.save(&paths.config());
@@ -93,8 +101,15 @@ fn run_inner() -> Result<(), String> {
 
     // UI thread: badge window, tray icon and shortcut.
     badge::create().map_err(|e| e.to_string())?;
+    underline::create().map_err(|e| e.to_string())?;
+    {
+        let tx = tx.clone();
+        super::cardhost::on_event(move |ev| {
+            let _ = tx.send(Job::Card(ev));
+        });
+    }
     let hotkeys = GlobalHotKeyManager::new().map_err(|e| e.to_string())?;
-    let hotkey: HotKey = config.hotkey.parse().unwrap_or_else(|_| "Ctrl+Alt+G".parse().unwrap());
+    let hotkey: HotKey = config.hotkey.parse().unwrap_or_else(|_| "Ctrl+Alt+Q".parse().unwrap());
     let hotkey_ok = hotkeys.register(hotkey).is_ok();
 
     let check_now = MenuItem::new(format!("Check now\t{}", config.hotkey), true, None);
@@ -133,6 +148,7 @@ fn run_inner() -> Result<(), String> {
             if msg.message != WM_TIMER {
                 continue;
             }
+            underline::poll_hover();
             while let Ok(ev) = GlobalHotKeyEvent::receiver().try_recv() {
                 if ev.id == hotkey.id() && ev.state == HotKeyState::Pressed {
                     let _ = tx.send(Job::Manual);
@@ -161,6 +177,7 @@ fn run_inner() -> Result<(), String> {
                     if let Some(llm) = engine.llm() {
                         llm.unload();
                     }
+                    super::cardhost::stop();
                     PostQuitMessage(0);
                 }
             }
@@ -233,10 +250,12 @@ impl Worker {
             match rx.recv_timeout(Duration::from_millis(150)) {
                 Ok(Job::Manual) => self.manual(),
                 Ok(Job::Review) => self.review_last(),
+                Ok(Job::Card(ev)) => self.card_event(ev),
                 Ok(Job::SetAuto(on)) => {
                     self.auto = on;
                     if !on {
                         badge::hide();
+                        underline::hide();
                     }
                 }
                 Ok(Job::ReloadConfig) => {
@@ -291,13 +310,15 @@ impl Worker {
             return;
         }
         let rect = typed_anchor(hwnd);
-        if self.engine.llm().is_some_and(|l| !l.is_loaded()) {
+        let req = CheckRequest { text: text.clone(), app, title, only_complete: true, ..Default::default() };
+        if self.engine.needs_model(&req) {
             badge::show(BadgeState::Checking, rect);
         }
-        let result = self.engine.check(&CheckRequest { text: text.clone(), app, title, only_complete: true, ..Default::default() });
+        let result = self.engine.check(&req);
         if super::uia::foreground_process().0 == hwnd {
             badge::show(state_for(&result), typed_anchor(hwnd));
         }
+        underline::hide();
         self.last = Some((Source::Typed { hwnd, text }, result));
     }
 
@@ -308,19 +329,139 @@ impl Worker {
             return;
         }
         let req = CheckRequest { text: f.text.clone(), app: f.process.clone(), title: f.title.clone(), only_complete: true, ..Default::default() };
-        let rect = f.rect;
-        let slow = self.engine.llm().is_some_and(|l| !l.is_loaded());
-        if slow {
+        self.check_and_draw(f, req);
+    }
+
+    fn still_in(&self, element: &windows::Win32::UI::Accessibility::IUIAutomationElement) -> bool {
+        self.uia.focused_element().is_some_and(|now| self.uia.same_element(&now, element))
+    }
+
+    /// Checks in two passes: word fixes first, so underlines appear as soon
+    /// as possible, then the slower whole-sentence clarity check.
+    fn check_and_draw(&mut self, f: Focused, req: CheckRequest) {
+        let (rect, element) = (f.rect, f.element.clone());
+        if self.engine.needs_model(&req) {
             badge::show(BadgeState::Checking, rect);
         }
-        let result = self.engine.check(&req);
-        // Only show the badge if the user is still in the same field.
-        if let Some(now) = self.uia.focused_element()
-            && self.uia.same_element(&now, &f.element)
-        {
+        let result = self.engine.check(&CheckRequest { clarity: false, ..req.clone() });
+        if self.still_in(&element) {
             badge::show(state_for(&result), rect);
         }
         self.last = Some((Source::Field(f), result));
+        self.draw_marks(None);
+        if self.engine.needs_model(&req) {
+            let full = self.engine.check(&req);
+            if let Some((Source::Field(_), r)) = &mut self.last
+                && r.text == full.text
+            {
+                *r = full;
+                if self.still_in(&element) {
+                    let n = match &self.last {
+                        Some((_, r)) => state_for(r),
+                        None => BadgeState::Hidden,
+                    };
+                    badge::show(n, rect);
+                    self.draw_marks(None);
+                }
+            }
+        }
+    }
+
+    /// Underlines every suggestion in the current field. With `now`, the
+    /// field's current text: suggestions whose text has moved (typing
+    /// earlier in the field) are left out until the next check.
+    fn draw_marks(&self, now: Option<&str>) {
+        let Some((Source::Field(f), result)) = &self.last else {
+            underline::hide();
+            return;
+        };
+        if !f.text_pattern || result.suggestions.is_empty() {
+            underline::hide();
+            return;
+        }
+        let marks: Vec<Mark> = result
+            .suggestions
+            .iter()
+            .filter(|s| now.is_none_or(|t| t.get(..s.end) == result.text.get(..s.end)))
+            .filter_map(|s| {
+                let rects = self.uia.text_rects(&f.element, s.start_utf16, s.end_utf16, &s.original);
+                (!rects.is_empty()).then(|| Mark { rects, card: CardData::from_suggestion(&result.text, s) })
+            })
+            .collect();
+        underline::set(marks);
+    }
+
+    /// Re-checks the focused field (cached sentences are instant) and
+    /// redraws the badge and underlines.
+    fn recheck_field(&mut self) {
+        let Some((Source::Field(f), _)) = &self.last else { return };
+        let Some(now) = self.uia.read_focused().filter(|n| self.uia.same_element(&n.element, &f.element)) else { return };
+        let req = CheckRequest { text: now.text.clone(), app: now.process.clone(), title: now.title.clone(), only_complete: true, ..Default::default() };
+        self.check_and_draw(now, req);
+    }
+
+    fn card_event(&mut self, ev: Event) {
+        underline::close_card();
+        let id = match &ev {
+            Event::Accept { id } | Event::Ignore { id } | Event::Word { id, .. } => id.clone(),
+            Event::Size { .. } => return,
+        };
+        let Some((Source::Field(_), result)) = &self.last else { return };
+        let Some(s) = result.suggestions.iter().find(|s| s.id == id).cloned() else { return };
+        match ev {
+            Event::Accept { .. } => self.accept_one(&s),
+            Event::Ignore { .. } => {
+                let _ = self.engine.ignore(&id);
+            }
+            Event::Word { word, .. } => {
+                let _ = self.engine.add_word(&word);
+            }
+            Event::Size { .. } => {}
+        }
+        self.recheck_field();
+    }
+
+    /// Applies one suggestion in place: replaces just its sentence, then
+    /// puts the caret back where the user left it.
+    fn accept_one(&mut self, s: &Suggestion) {
+        let Some((Source::Field(f), result)) = &self.last else { return };
+        let text = result.text.clone();
+        let sentence = text::split_sentences(&text)
+            .into_iter()
+            .find(|x| x.range.start <= s.start && s.end <= x.range.end)
+            .map_or(s.start..s.end, |x| x.range);
+        let old = text[sentence.clone()].to_string();
+        let new = format!("{}{}{}", &text[sentence.start..s.start], s.replacements[0], &text[s.end..sentence.end]);
+        input::restore_focus(f.hwnd);
+        if !f.text_pattern {
+            let whole = format!("{}{}{}", &text[..s.start], s.replacements[0], &text[s.end..]);
+            if let Err(e) = self.uia.set_value(&f.element, &whole) {
+                log(&format!("SetValue failed in {}: {e}", f.process));
+            }
+            return;
+        }
+        let caret = self.uia.caret_offset(&f.element);
+        let current = self.uia.read_focused().filter(|n| self.uia.same_element(&n.element, &f.element)).map_or(text.clone(), |n| n.text);
+        match self.uia.select_text(&f.element, &old, &current) {
+            Ok(()) => {
+                let _ = input::paste_text(&new);
+                std::thread::sleep(Duration::from_millis(60));
+                if let Some(c) = caret {
+                    let (start16, end16) = (text::utf16_offset(&text, sentence.start), text::utf16_offset(&text, sentence.end));
+                    let new16 = new.encode_utf16().count();
+                    let target = if c >= end16 {
+                        c + new16 - (end16 - start16).min(c + new16)
+                    } else if c <= start16 {
+                        c
+                    } else {
+                        start16 + new16
+                    };
+                    self.uia.set_caret(&f.element, target);
+                }
+                log(&format!("accepted one {:?} fix in {}", s.category, f.process));
+            }
+            Err(e) => log(&format!("select failed in {}: {e}", f.process)),
+        }
     }
 
     fn follow_focus(&mut self) {
@@ -329,6 +470,17 @@ impl Worker {
                 badge::hide();
             }
             return;
+        }
+        let Some((Source::Field(f) | Source::Selection(f), _)) = &self.last else { return };
+        let same = self.uia.focused_element().filter(|now| self.uia.same_element(now, &f.element));
+        if same.is_some() && super::uia::foreground_process().0 == f.hwnd {
+            // Keep underlines on their words as the user scrolls or types.
+            if matches!(&self.last, Some((Source::Field(_), r)) if !r.suggestions.is_empty()) {
+                let now = self.uia.read_focused().map(|n| n.text);
+                self.draw_marks(now.as_deref());
+            }
+        } else if underline::is_shown() {
+            underline::hide();
         }
         let Some((Source::Field(f) | Source::Selection(f), _)) = &self.last else { return };
         match self.uia.focused_element() {
@@ -429,6 +581,7 @@ impl Worker {
         if std::fs::write(&in_path, serde_json::to_string(&input).unwrap()).is_err() {
             return;
         }
+        underline::hide();
         unsafe {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
         }
@@ -451,6 +604,7 @@ impl Worker {
             let r = self.engine.check(&CheckRequest { text: now.text.clone(), app: now.process.clone(), title: now.title.clone(), only_complete: true, ..Default::default() });
             badge::show(state_for(&r), now.rect);
             self.last = Some((Source::Field(now), r));
+            self.draw_marks(None);
         }
         if let Source::Typed { hwnd, .. } = &source
             && let Some(text) = input::typed_text(*hwnd)

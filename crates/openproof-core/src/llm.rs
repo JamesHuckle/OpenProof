@@ -13,6 +13,11 @@ use serde_json::{Value, json};
 pub trait Llm: Send + Sync {
     /// Runs one chat completion and returns the assistant text.
     fn complete(&self, system: &str, user: &str, max_tokens: u32) -> Result<String, String>;
+    /// Like `complete`, on a given server slot. Each slot keeps its own
+    /// prompt cache, so alternating between two prompts stays fast.
+    fn complete_in(&self, _slot: u32, system: &str, user: &str, max_tokens: u32) -> Result<String, String> {
+        self.complete(system, user, max_tokens)
+    }
     fn describe(&self) -> String;
     /// Frees resources (unloads a local model). Default: nothing to do.
     fn unload(&self) {}
@@ -159,7 +164,8 @@ impl LocalLlm {
         let mut cmd = Command::new(&s.server);
         cmd.arg("-m").arg(&s.model)
             .args(["--host", "127.0.0.1", "--port", &port.to_string()])
-            .args(["-c", &s.ctx.to_string(), "-np", "1", "-t", &s.threads.to_string()])
+            // Two slots: corrections and clarity checks each keep their own cache.
+            .args(["-c", &(s.ctx * 2).to_string(), "-np", "2", "-t", &s.threads.to_string()])
             .args(["-ngl", if s.gpu { "99" } else { "0" }])
             // Small batches keep the logits buffer small (Qwen3.5 has a 248k
             // vocabulary); a sentence prompt is only a few hundred tokens.
@@ -228,6 +234,10 @@ impl LocalLlm {
 
 impl Llm for LocalLlm {
     fn complete(&self, system: &str, user: &str, max_tokens: u32) -> Result<String, String> {
+        self.complete_in(0, system, user, max_tokens)
+    }
+
+    fn complete_in(&self, slot: u32, system: &str, user: &str, max_tokens: u32) -> Result<String, String> {
         *self.last_used.lock().unwrap() = Instant::now();
         let port = self.ensure_running()?;
         let body = json!({
@@ -236,6 +246,7 @@ impl Llm for LocalLlm {
             "temperature": 0.0,
             "top_k": 1,
             "cache_prompt": true,
+            "id_slot": slot,
             "chat_template_kwargs": {"enable_thinking": false},
         });
         let out = chat(&self.agent, &format!("http://127.0.0.1:{port}/v1/chat/completions"), None, &body);

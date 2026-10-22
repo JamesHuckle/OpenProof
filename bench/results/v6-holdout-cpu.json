@@ -1,0 +1,43 @@
+{
+  "cases": "bench/holdout.jsonl",
+  "models": [
+    {
+      "backend": "cpu",
+      "gen_tok_per_s": 17.490480247373217,
+      "load_ms": 2686,
+      "mean_ms": 1289.719482421875,
+      "misses": [
+        [
+          "Can you borrow me your charger?",
+          "Can you borrow your charger?"
+        ],
+        [
+          "The amount of people at the event was surprising.",
+          "The amount of people at the event was surprising."
+        ]
+      ],
+      "model": "gemma-4-E2B-it-Q4_K_M.gguf",
+      "p95_ms": 2263,
+      "private_mb": 375,
+      "prompt_tok_per_s": 36.291921130411495,
+      "score": {
+        "clarity_false": 0,
+        "clarity_flagged": 0,
+        "clean": 25,
+        "errors": 57,
+        "false_positives": 0,
+        "fixed": 55,
+        "nonsense": 0
+      },
+      "size_mb": 3106,
+      "usage": {
+        "generated_ms": 48769.386999999995,
+        "generated_tokens": 853,
+        "prompt_ms": 55218.90099999998,
+        "prompt_tokens": 2004,
+        "requests": 89
+      },
+      "working_set_mb": 1682
+    }
+  ]
+}

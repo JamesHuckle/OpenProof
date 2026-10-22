@@ -1,0 +1,350 @@
+//! The suggestion card that appears when you hover an underlined mistake,
+//! like Grammarly's: the change, then Accept, Ignore or Add to dictionary.
+//!
+//! It runs as a long-lived helper process (`openproof card`) so the
+//! always-on app never loads a GUI toolkit. The app sends JSON lines on
+//! stdin ("show" with a screen position, "hide") and reads the user's
+//! choice from stdout. The window never takes focus, so the caret stays in
+//! the app you are typing in.
+
+use std::collections::VecDeque;
+use std::io::{BufRead, Write};
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Stroke, Vec2};
+use openproof_core::Category;
+use serde::{Deserialize, Serialize};
+
+/// What a card shows. Built by the app from a suggestion.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CardData {
+    pub id: String,
+    pub category: Category,
+    /// The flagged text and its replacement.
+    pub original: String,
+    pub replacement: String,
+    /// The sentence around the change, split at the change.
+    pub before: String,
+    pub after: String,
+}
+
+impl CardData {
+    /// A card for `s`, a suggestion in `text`.
+    pub fn from_suggestion(text: &str, s: &openproof_core::Suggestion) -> Self {
+        let sentence = openproof_core::text::split_sentences(text)
+            .into_iter()
+            .find(|x| x.range.start <= s.start && s.end <= x.range.end)
+            .map_or(s.start..s.end, |x| x.range);
+        Self {
+            id: s.id.clone(),
+            category: s.category,
+            original: s.original.clone(),
+            replacement: s.replacements.first().cloned().unwrap_or_default(),
+            before: text[sentence.start..s.start].to_string(),
+            after: text[s.end..sentence.end].to_string(),
+        }
+    }
+
+    /// Phrase-level changes show the whole sentence; single words don't need to.
+    fn is_phrase(&self) -> bool {
+        self.original.split_whitespace().count() > 1 || self.replacement.split_whitespace().count() > 1
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "lowercase")]
+pub enum Command {
+    /// Show the card with its top-left corner at physical pixel `x`, `y`.
+    Show { x: i32, y: i32, card: CardData },
+    Hide,
+    Quit,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "lowercase")]
+pub enum Event {
+    Accept { id: String },
+    Ignore { id: String },
+    Word { id: String, word: String },
+    /// The card's outer size in physical pixels (for hover tracking).
+    Size { w: i32, h: i32 },
+}
+
+pub const TITLE: &str = "OpenProof suggestion";
+/// Room around the card for its shadow, in points.
+pub const MARGIN: f32 = 10.0;
+const WIDTH: f32 = 330.0;
+
+pub fn category_colour(c: Category) -> Color32 {
+    match c {
+        Category::Spelling => Color32::from_rgb(235, 64, 52),
+        Category::Grammar => Color32::from_rgb(10, 132, 255),
+        Category::Punctuation => Color32::from_rgb(175, 82, 222),
+        Category::Capitalisation => Color32::from_rgb(255, 149, 0),
+        Category::Style => Color32::from_rgb(48, 176, 99),
+        Category::Clarity => Color32::from_rgb(0, 166, 153),
+    }
+}
+
+pub fn headline(c: Category, phrase: bool) -> &'static str {
+    match c {
+        Category::Spelling => "Correct the spelling",
+        Category::Grammar if phrase => "Rephrase for correct grammar",
+        Category::Grammar => "Fix the grammar",
+        Category::Punctuation => "Fix the punctuation",
+        Category::Capitalisation => "Fix the capitalisation",
+        Category::Style => "Improve the wording",
+        Category::Clarity => "Rewrite for clarity",
+    }
+}
+
+/// What the user clicked in a card.
+pub enum Choice {
+    Accept,
+    Ignore,
+    AddWord,
+}
+
+/// Draws one suggestion card body. Shared by the hover card and the review panel.
+pub fn card_body(ui: &mut egui::Ui, card: &CardData, dark: bool) -> Option<Choice> {
+    let mut choice = None;
+    let weak = if dark { Color32::from_gray(150) } else { Color32::from_gray(110) };
+    let strong = if dark { Color32::from_gray(235) } else { Color32::from_gray(25) };
+    let green = Color32::from_rgb(30, 160, 90);
+    let phrase = card.is_phrase();
+    ui.horizontal(|ui| {
+        let (dot, _) = ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+        ui.painter().circle_filled(dot.center(), 4.0, category_colour(card.category));
+        ui.label(RichText::new(headline(card.category, phrase)).color(weak).size(13.0));
+    });
+    ui.add_space(2.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let size = 16.0;
+        if card.category == Category::Clarity {
+            // The whole sentence, rewritten.
+            ui.vertical(|ui| {
+                ui.label(RichText::new("This sentence may be hard to follow. Try:").color(weak).size(13.0));
+                ui.add_space(2.0);
+                ui.label(RichText::new(card.replacement.trim()).color(strong).size(size));
+            });
+        } else if phrase {
+            // The sentence with the change marked in place.
+            if !card.before.trim().is_empty() {
+                ui.label(RichText::new(&card.before).color(weak).size(size));
+            }
+            ui.label(RichText::new(&card.original).strikethrough().color(Color32::from_rgb(235, 64, 52)).size(size));
+            ui.label(RichText::new(" ").size(size));
+            ui.label(RichText::new(&card.replacement).color(green).strong().size(size));
+            if !card.after.trim().is_empty() {
+                ui.label(RichText::new(&card.after).color(weak).size(size));
+            }
+        } else {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if !card.original.trim().is_empty() {
+                ui.label(RichText::new(card.original.trim()).strikethrough().color(weak).size(size));
+                ui.label(RichText::new("\u{2192}").color(weak).size(size));
+            }
+            let shown = if card.replacement.trim().is_empty() { "(remove)" } else { card.replacement.trim() };
+            ui.label(RichText::new(shown).color(strong).strong().size(size + 1.0));
+        }
+    });
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        let accept = egui::Button::new(RichText::new("Accept").color(Color32::WHITE).strong().size(13.0))
+            .fill(Color32::from_rgb(10, 132, 255))
+            .corner_radius(CornerRadius::same(6));
+        let accept = ui.add(accept);
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("openproof-accept"), accept.rect));
+        if accept.clicked() {
+            choice = Some(Choice::Accept);
+        }
+        if ui.add(egui::Button::new(RichText::new("Ignore").color(strong).size(13.0)).frame(false)).clicked() {
+            choice = Some(Choice::Ignore);
+        }
+        let word = card.original.trim();
+        if card.category == Category::Spelling
+            && !word.is_empty()
+            && !word.contains(char::is_whitespace)
+            && ui.add(egui::Button::new(RichText::new("Add to dictionary").color(strong).size(13.0)).frame(false)).clicked()
+        {
+            choice = Some(Choice::AddWord);
+        }
+    });
+    choice
+}
+
+struct App {
+    commands: Arc<Mutex<VecDeque<Command>>>,
+    card: Option<CardData>,
+    hwnd: Arc<AtomicIsize>,
+    reported: (i32, i32),
+}
+
+fn emit(event: &Event) {
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{}", serde_json::to_string(event).unwrap());
+    let _ = out.flush();
+}
+
+#[cfg(windows)]
+mod native {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    use windows::core::HSTRING;
+
+    /// Finds our window and makes it a non-activating tool window.
+    pub fn setup() -> isize {
+        unsafe {
+            let Ok(hwnd) = FindWindowW(None, &HSTRING::from(super::TITLE)) else { return 0 };
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | (WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0) as isize);
+            hwnd.0 as isize
+        }
+    }
+
+    /// Top-left corner of the window on screen, in physical pixels.
+    pub fn origin(hwnd: isize) -> (i32, i32) {
+        let mut r = windows::Win32::Foundation::RECT::default();
+        unsafe {
+            let _ = GetWindowRect(HWND(hwnd as *mut _), &mut r);
+        }
+        (r.left, r.top)
+    }
+
+    pub fn place(hwnd: isize, x: i32, y: i32) {
+        unsafe {
+            let _ = SetWindowPos(HWND(hwnd as *mut _), Some(HWND_TOPMOST), x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod native {
+    pub fn setup() -> isize {
+        0
+    }
+    pub fn place(_: isize, _: i32, _: i32) {}
+    pub fn origin(_: isize) -> (i32, i32) {
+        (0, 0)
+    }
+}
+
+const OFFSCREEN: i32 = -32000;
+
+impl eframe::App for App {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let commands: Vec<Command> = self.commands.lock().unwrap().drain(..).collect();
+        for c in commands {
+            // The stdin thread has already moved the window.
+            match c {
+                Command::Show { card, .. } => self.card = Some(card),
+                Command::Hide => self.card = None,
+                Command::Quit => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
+                }
+            }
+        }
+        let Some(card) = self.card.clone() else { return };
+        let dark = ctx.global_style().visuals.dark_mode;
+        let bg = if dark { Color32::from_gray(38) } else { Color32::WHITE };
+        let outline = if dark { Color32::from_gray(64) } else { Color32::from_gray(222) };
+        let shown = Frame::new()
+            .fill(bg)
+            .stroke(Stroke::new(1.0, outline))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(14, 12))
+            .outer_margin(Margin::same(MARGIN as i8))
+            .shadow(egui::epaint::Shadow { offset: [0, 3], blur: 10, spread: 0, color: Color32::from_black_alpha(if dark { 90 } else { 40 }) })
+            .show(ui, |ui| {
+                ui.set_width(WIDTH);
+                card_body(ui, &card, dark)
+            });
+        if let Some(choice) = shown.inner {
+            emit(&match choice {
+                Choice::Accept => Event::Accept { id: card.id.clone() },
+                Choice::Ignore => Event::Ignore { id: card.id.clone() },
+                Choice::AddWord => Event::Word { id: card.id.clone(), word: card.original.trim().to_string() },
+            });
+            self.card = None;
+            native::place(self.hwnd.load(Ordering::Relaxed), OFFSCREEN, OFFSCREEN);
+        }
+        // Tests: where the Accept button is on screen, so they can click it.
+        if let Some(path) = std::env::var_os("OPENPROOF_CARD_DEBUG_FILE")
+            && let Some(r) = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("openproof-accept")))
+        {
+            let (ox, oy) = native::origin(self.hwnd.load(Ordering::Relaxed));
+            let ppp = ctx.pixels_per_point();
+            let c = r.center();
+            let _ = std::fs::write(path, format!("{{\"id\":\"{}\",\"category\":\"{:?}\",\"accept\":[{},{}]}}", card.id, card.category, ox + (c.x * ppp) as i32, oy + (c.y * ppp) as i32));
+        }
+        // Fit the window to the card and tell the app how big it is.
+        let size = shown.response.rect.size();
+        let ppp = ctx.pixels_per_point();
+        let px = ((size.x * ppp).round() as i32, (size.y * ppp).round() as i32);
+        if px != self.reported {
+            self.reported = px;
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+            emit(&Event::Size { w: px.0, h: px.1 });
+        }
+    }
+}
+
+/// Entry point for `openproof card`.
+pub fn run() -> Result<(), String> {
+    let commands = Arc::new(Mutex::new(VecDeque::new()));
+    let viewport = egui::ViewportBuilder::default()
+        .with_title(TITLE)
+        .with_inner_size([WIDTH + 2.0 * MARGIN + 28.0, 150.0])
+        .with_position([OFFSCREEN as f32, OFFSCREEN as f32])
+        .with_decorations(false)
+        .with_transparent(true)
+        .with_always_on_top()
+        .with_resizable(false)
+        .with_active(false)
+        .with_taskbar(false);
+    let options = eframe::NativeOptions { viewport, ..Default::default() };
+    let cmds = commands.clone();
+    eframe::run_native(
+        TITLE,
+        options,
+        Box::new(move |cc| {
+            crate::review::install_style(&cc.egui_ctx);
+            let ctx = cc.egui_ctx.clone();
+            let queue = cmds.clone();
+            let hwnd = Arc::new(AtomicIsize::new(0));
+            let hwnd2 = hwnd.clone();
+            std::thread::spawn(move || {
+                for line in std::io::stdin().lock().lines() {
+                    let Ok(line) = line else { break };
+                    let Ok(c) = serde_json::from_str::<Command>(&line) else { continue };
+                    // Move the window from here: an off-screen window may not
+                    // get the repaint that would otherwise process the command.
+                    if hwnd2.load(Ordering::Relaxed) == 0 {
+                        hwnd2.store(native::setup(), Ordering::Relaxed);
+                    }
+                    let h = hwnd2.load(Ordering::Relaxed);
+                    match &c {
+                        Command::Show { x, y, .. } => native::place(h, *x, *y),
+                        Command::Hide => native::place(h, OFFSCREEN, OFFSCREEN),
+                        Command::Quit => {}
+                    }
+                    queue.lock().unwrap().push_back(c);
+                    ctx.request_repaint();
+                }
+                // The app went away.
+                queue.lock().unwrap().push_back(Command::Quit);
+                ctx.request_repaint();
+            });
+            Ok(Box::new(App { commands: cmds, card: None, hwnd, reported: (0, 0) }))
+        }),
+    )
+    .map_err(|e| e.to_string())
+}

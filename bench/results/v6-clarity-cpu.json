@@ -1,0 +1,107 @@
+{
+  "cases": "bench/clarity.jsonl",
+  "models": [
+    {
+      "backend": "cpu",
+      "gen_tok_per_s": 17.71923106008556,
+      "load_ms": 3229,
+      "mean_ms": 2811.5,
+      "misses": [
+        [
+          "The report it is that needs we to finish by the Friday it.",
+          "[clarity] The report needs to be finished by Friday."
+        ],
+        [
+          "Can you the thing send me which was talked yesterday about?",
+          "[clarity] Can you send me the thing we talked about yesterday?"
+        ],
+        [
+          "Meeting moved because the because client not and so we Thursday instead.",
+          "[clarity] The meeting has been moved to Thursday because the client is unavailable."
+        ],
+        [
+          "Her said that the project which no one know it when finish.",
+          "[clarity] She said that no one knew when the project finished."
+        ],
+        [
+          "If you can't not come then don't tell me not to not wait.",
+          "[clarity] (no rewrite)"
+        ],
+        [
+          "The dog the cat the mouse chased bit ran away.",
+          "[clarity] The dog chased the cat, and the mouse ran away."
+        ],
+        [
+          "Booking confirmed for table four people restaurant at seven but no, eight.",
+          "[clarity] (no rewrite)"
+        ],
+        [
+          "We should of went their early but traffic was being the reason why late.",
+          "[clarity] (no rewrite)"
+        ],
+        [
+          "I am wanting for knowing if the delivery has been arrive already to the office or not yet.",
+          "[clarity] I want to know if the delivery has arrived at the office yet."
+        ],
+        [
+          "Thanks for help me yesterday with the computer it now is working again good.",
+          "[clarity] Thanks for helping me with the computer yesterday; it is working again now."
+        ],
+        [
+          "The launch went good but the users they was not finding where is the button for signing.",
+          "[clarity] The launch went well, but users could not find the sign-up button."
+        ],
+        [
+          "Is it possible for you to me call back when free you are?",
+          "[clarity] Could you call me back when you are free?"
+        ],
+        [
+          "My laptop which I bought it last year from the shop near the station which closed now is broken the screen.",
+          "[clarity] (no rewrite)"
+        ],
+        [
+          "Can we push the deadline because the data which is from the client late is and we no time.",
+          "[clarity] (no rewrite)"
+        ],
+        [
+          "I don't know nothing about what nobody said in that meeting never.",
+          "[clarity] (no rewrite)"
+        ],
+        [
+          "The thing with the stuff about the other thing is done now mostly except the bits.",
+          "[clarity] Most of the work on the other thing is done now, except for a few bits."
+        ],
+        [
+          "Price going up next month so buy now or later more expensive it will.",
+          "[clarity] Buy now, or it will be more expensive next month."
+        ],
+        [
+          "Robot arm calibrate needs before the demo or the ball it drop.",
+          "[clarity] The robot arm needs to be calibrated before the demo or the ball will drop."
+        ]
+      ],
+      "model": "gemma-4-E2B-it-Q4_K_M.gguf",
+      "p95_ms": 4839,
+      "private_mb": 377,
+      "prompt_tok_per_s": 40.40562803213392,
+      "score": {
+        "clarity_false": 0,
+        "clarity_flagged": 12,
+        "clean": 10,
+        "errors": 0,
+        "false_positives": 0,
+        "fixed": 0,
+        "nonsense": 18
+      },
+      "size_mb": 3106,
+      "usage": {
+        "generated_ms": 39617.972,
+        "generated_tokens": 702,
+        "prompt_ms": 36876.051,
+        "prompt_tokens": 1490,
+        "requests": 44
+      },
+      "working_set_mb": 1682
+    }
+  ]
+}

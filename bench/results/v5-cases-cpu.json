@@ -1,0 +1,55 @@
+{
+  "cases": "bench/cases.jsonl",
+  "models": [
+    {
+      "backend": "cpu",
+      "gen_tok_per_s": 14.576859186312575,
+      "load_ms": 3015,
+      "mean_ms": 2660.719970703125,
+      "misses": [
+        [
+          "I has went to the shop yesterday.",
+          "[clarity] I went to the shop yesterday."
+        ],
+        [
+          "Please find attached the the report.",
+          "[clarity] Please find the report attached."
+        ],
+        [
+          "i think we should meet on tuesday.",
+          "[clarity] We should meet on Tuesday."
+        ],
+        [
+          "Honestly I think the second option is better.",
+          "[clarity] I think the second option is better."
+        ],
+        [
+          "Do you want to join us for dinner on Saturday?",
+          "[clarity] Would you like to join us for dinner on Saturday?"
+        ]
+      ],
+      "model": "gemma-4-E2B-it-Q4_K_M.gguf",
+      "p95_ms": 3975,
+      "private_mb": 375,
+      "prompt_tok_per_s": 33.74708910529604,
+      "score": {
+        "clarity_false": 5,
+        "clarity_flagged": 0,
+        "clean": 20,
+        "errors": 30,
+        "false_positives": 0,
+        "fixed": 29,
+        "nonsense": 0
+      },
+      "size_mb": 3106,
+      "usage": {
+        "generated_ms": 64348.56699999999,
+        "generated_tokens": 938,
+        "prompt_ms": 66020.50900000002,
+        "prompt_tokens": 2228,
+        "requests": 98
+      },
+      "working_set_mb": 1680
+    }
+  ]
+}

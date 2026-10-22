@@ -1,0 +1,286 @@
+//! Grammarly-style wavy underlines under each mistake, drawn in a
+//! transparent, click-through window over the field, and the hover logic
+//! that opens the suggestion card when the mouse rests on one.
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::GetDpiForMonitor;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::w;
+
+use super::cardhost;
+use crate::card::{CardData, category_colour};
+use openproof_core::Category;
+
+/// One underlined mistake: where it is on screen (a rectangle per line)
+/// and what its card says.
+#[derive(Clone, PartialEq)]
+pub struct Mark {
+    pub rects: Vec<RECT>,
+    pub card: CardData,
+}
+
+const WM_APP_LINES: u32 = WM_APP + 2;
+static HWND_LINES: AtomicIsize = AtomicIsize::new(0);
+static PENDING: Mutex<Option<Vec<Mark>>> = Mutex::new(None);
+/// What is drawn now; read by the hover check on the UI thread.
+static MARKS: Mutex<Vec<Mark>> = Mutex::new(Vec::new());
+
+struct Hover {
+    /// Mark under the mouse and since when.
+    candidate: Option<(String, Instant)>,
+    /// Card on screen: mark id and the card's rectangle.
+    shown: Option<(String, RECT)>,
+    outside_since: Option<Instant>,
+}
+static HOVER: Mutex<Hover> = Mutex::new(Hover { candidate: None, shown: None, outside_since: None });
+
+const SHOW_AFTER: Duration = Duration::from_millis(220);
+const HIDE_AFTER: Duration = Duration::from_millis(450);
+
+/// Creates the (hidden) overlay window. Call on the UI thread.
+pub fn create() -> windows::core::Result<()> {
+    unsafe {
+        let instance = GetModuleHandleW(None)?;
+        let class = WNDCLASSW { lpfnWndProc: Some(wnd_proc), hInstance: instance.into(), lpszClassName: w!("OpenProofUnderlines"), ..Default::default() };
+        RegisterClassW(&class);
+        // Layered + transparent: drawn on top, but every click and key goes to the app below.
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            w!("OpenProofUnderlines"),
+            w!("OpenProof underlines"),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )?;
+        HWND_LINES.store(hwnd.0 as isize, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+/// Replaces the underlines. Safe to call from any thread.
+pub fn set(marks: Vec<Mark>) {
+    *PENDING.lock().unwrap() = Some(marks);
+    let hwnd = HWND(HWND_LINES.load(Ordering::Relaxed) as *mut _);
+    if !hwnd.0.is_null() {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_APP_LINES, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+pub fn hide() {
+    set(Vec::new());
+}
+
+pub fn is_shown() -> bool {
+    !MARKS.lock().unwrap().is_empty()
+}
+
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_APP_LINES {
+        if let Some(marks) = PENDING.lock().unwrap().take() {
+            if *MARKS.lock().unwrap() == marks {
+                return LRESULT(0); // nothing moved
+            }
+            render(hwnd, &marks);
+            // Close the card if its mistake is gone.
+            let mut hover = HOVER.lock().unwrap();
+            if let Some((id, _)) = &hover.shown
+                && !marks.iter().any(|m| &m.card.id == id)
+            {
+                cardhost::hide();
+                hover.shown = None;
+            }
+            *MARKS.lock().unwrap() = marks;
+        }
+        return LRESULT(0);
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn scale_at(r: &RECT) -> f32 {
+    unsafe {
+        let mon = MonitorFromRect(r, MONITOR_DEFAULTTONEAREST);
+        let (mut dx, mut dy) = (96u32, 96u32);
+        let _ = GetDpiForMonitor(mon, windows::Win32::UI::HiDpi::MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+        dx as f32 / 96.0
+    }
+}
+
+/// Draws a wavy line under every rectangle into one per-pixel-alpha bitmap
+/// covering them all.
+fn render(hwnd: HWND, marks: &[Mark]) {
+    // (line, colour, straight): clarity marks are a thin straight line under
+    // the whole sentence; mistakes get the wavy line.
+    let lines: Vec<(RECT, (u8, u8, u8), bool)> = marks
+        .iter()
+        .flat_map(|m| {
+            let c = category_colour(m.card.category);
+            let straight = m.card.category == Category::Clarity;
+            m.rects.iter().map(move |r| (*r, (c.r(), c.g(), c.b()), straight))
+        })
+        .collect();
+    unsafe {
+        if lines.is_empty() {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            return;
+        }
+        let s = scale_at(&lines[0].0);
+        let (amp, period, thick) = (1.1 * s, 4.0 * s, 1.3 * s);
+        let pad = (3.0 * s).ceil() as i32;
+        let mut b = RECT { left: i32::MAX, top: i32::MAX, right: i32::MIN, bottom: i32::MIN };
+        for (r, _, _) in &lines {
+            b.left = b.left.min(r.left - pad);
+            b.right = b.right.max(r.right + pad);
+            b.top = b.top.min(r.bottom - pad);
+            b.bottom = b.bottom.max(r.bottom + 2 * pad);
+        }
+        let (w, h) = (b.right - b.left, b.bottom - b.top);
+        if w <= 0 || h <= 0 || w > 16_000 || h > 16_000 {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            return;
+        }
+        let mut px = vec![0u32; (w * h) as usize];
+        for (r, (cr, cg, cb), straight) in &lines {
+            let base = (r.bottom - b.top) as f32 + 0.5 * s;
+            for x in (r.left - b.left).max(0)..(r.right - b.left).min(w) {
+                let phase = (x + b.left - r.left) as f32 / period * std::f32::consts::TAU;
+                let yc = if *straight { base + 1.6 * s } else { base + amp * phase.sin() };
+                let y0 = (yc - thick - 1.0).floor().max(0.0) as i32;
+                let y1 = (yc + thick + 1.0).ceil().min((h - 1) as f32) as i32;
+                for y in y0..=y1 {
+                    let cov = (thick / 2.0 + 0.5 - (y as f32 + 0.5 - yc).abs()).clamp(0.0, 1.0);
+                    if cov <= 0.0 {
+                        continue;
+                    }
+                    let i = (y * w + x) as usize;
+                    let a_old = (px[i] >> 24) as f32 / 255.0;
+                    let a = a_old.max(cov);
+                    let pm = |c: u8| ((c as f32) * a) as u32;
+                    px[i] = ((a * 255.0) as u32) << 24 | pm(*cr) << 16 | pm(*cg) << 8 | pm(*cb);
+                }
+            }
+        }
+        let screen = GetDC(None);
+        let mem = CreateCompatibleDC(Some(screen));
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        if let Ok(dib) = CreateDIBSection(Some(mem), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+            std::ptr::copy_nonoverlapping(px.as_ptr(), bits as *mut u32, px.len());
+            let old = SelectObject(mem, dib.into());
+            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+            let _ = UpdateLayeredWindow(
+                hwnd,
+                Some(screen),
+                Some(&POINT { x: b.left, y: b.top }),
+                Some(&SIZE { cx: w, cy: h }),
+                Some(mem),
+                Some(&POINT { x: 0, y: 0 }),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+            SelectObject(mem, old);
+            let _ = DeleteObject(dib.into());
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+        let _ = DeleteDC(mem);
+        ReleaseDC(None, screen);
+    }
+}
+
+fn contains(r: &RECT, p: POINT) -> bool {
+    p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
+}
+
+/// Called on the UI thread every 50 ms: opens the card when the mouse
+/// rests on an underline, closes it when the mouse has left both.
+pub fn poll_hover() {
+    let mut p = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut p);
+    }
+    let marks = MARKS.lock().unwrap();
+    let mut hover = HOVER.lock().unwrap();
+    if marks.is_empty() {
+        if hover.shown.take().is_some() {
+            cardhost::hide();
+        }
+        hover.candidate = None;
+        return;
+    }
+    if let Some((_, card)) = &hover.shown
+        && contains(card, p)
+    {
+        hover.outside_since = None;
+        return;
+    }
+    // A word's own mistake wins over the sentence-wide clarity mark.
+    let ordered = marks.iter().filter(|m| m.card.category != Category::Clarity).chain(marks.iter().filter(|m| m.card.category == Category::Clarity));
+    let hit = ordered.clone().find_map(|m| {
+        m.rects.iter().find_map(|r| {
+            let s = scale_at(r);
+            let grow = RECT { left: r.left - 1, top: r.top - (2.0 * s) as i32, right: r.right + 1, bottom: r.bottom + (5.0 * s) as i32 };
+            contains(&grow, p).then_some((m, *r))
+        })
+    });
+    match hit {
+        Some((m, r)) => {
+            hover.outside_since = None;
+            if hover.shown.as_ref().is_some_and(|(id, _)| id == &m.card.id) {
+                return;
+            }
+            match &hover.candidate {
+                Some((id, since)) if id == &m.card.id && since.elapsed() >= SHOW_AFTER => {
+                    let card_rect = cardhost::show(&m.card, r);
+                    hover.shown = Some((m.card.id.clone(), card_rect));
+                    hover.candidate = None;
+                }
+                Some((id, _)) if id == &m.card.id => {}
+                _ => hover.candidate = Some((m.card.id.clone(), Instant::now())),
+            }
+        }
+        None => {
+            hover.candidate = None;
+            if hover.shown.is_some() {
+                let since = *hover.outside_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= HIDE_AFTER {
+                    cardhost::hide();
+                    hover.shown = None;
+                    hover.outside_since = None;
+                }
+            }
+        }
+    }
+}
+
+/// Closes the card (e.g. after an action) without waiting for the mouse.
+pub fn close_card() {
+    let mut hover = HOVER.lock().unwrap();
+    if hover.shown.take().is_some() {
+        cardhost::hide();
+    }
+}

@@ -1,6 +1,6 @@
 # OpenProof
 
-An open-source, local-first Grammarly for every app. OpenProof checks each sentence as you finish it with a small language model (Gemma 4 E2B) that runs on your own machine. A small badge in the corner of the field shows how many suggestions it has. Press **Ctrl+Alt+G**, or click the badge, to review them, then press **Enter** to accept them all. Nothing you type leaves your computer.
+An open-source, local-first Grammarly for every app. OpenProof checks each sentence as you finish it with a small language model (Gemma 4 E2B) that runs on your own machine. Mistakes are underlined in place; hover one to see the fix and accept or ignore it, as in Grammarly. Garbled sentences get an optional clearer rewrite. Press **Ctrl+Alt+Q** for the full list, then **Enter** to accept every fix. Nothing you type leaves your computer.
 
 It is built to sit next to [OpenWhisper](https://github.com/JamesHuckle/OpenWhisper): dictate with one, polish with the other. See [docs/openwhisper.md](docs/openwhisper.md).
 
@@ -22,7 +22,7 @@ It is built to sit next to [OpenWhisper](https://github.com/JamesHuckle/OpenWhis
                         │
                         ▼
  badge on the field: grey = checking · green = clean · red n = n suggestions
-                        │  Ctrl+Alt+G or click
+                        │  Ctrl+Alt+Q or click
                         ▼
  review panel (separate short-lived process): Accept · Ignore · Add word · Accept all · Rewrite
                         │
@@ -34,10 +34,10 @@ It is built to sit next to [OpenWhisper](https://github.com/JamesHuckle/OpenWhis
 ```
 
 - **Every finished sentence is checked, but nothing interrupts you.** There are no pop-ups while you type, just the count on the badge. Write freely and review at the end, or whenever you like.
-- **Manual trigger.** Ctrl+Alt+G checks the focused field, or just the selection if you have one. In apps that UI Automation can't read, it falls back to copying the selection or the whole field, then restores your clipboard. The tray menu has "Check now" too.
+- **Manual trigger.** Ctrl+Alt+Q checks the focused field, or just the selection if you have one. In apps that UI Automation can't read, it falls back to copying the selection or the whole field, then restores your clipboard. The tray menu has "Check now" too.
 - **Dictionary and ignore.** "Add word" means a word is never flagged or changed again. "Ignore" hides that suggestion in that sentence for good. Both are plain text files you can edit.
 - **Per-app styles.** Each app can have its own writing style. It shapes the corrections (Slack: lowercase starts are fine) and the **Rewrite** button (Outlook: professional and warm).
-- **Works in every app.** Native Windows apps, Office, browsers and WebView apps expose their text through UI Automation. Chromium and Electron apps (T3 Code, Slack, Teams, Discord, Notion) hide it until a screen reader asks, so OpenProof asks once per window. Anything that still hides its text (games, remote desktops, Java and some Qt apps) is checked from what you typed there, and fixes are pasted back only after OpenProof has selected the text and confirmed it matches. If it doesn't match, nothing changes. Ctrl+Alt+G also works on any selection.
+- **Works in every app.** Native Windows apps, Office, browsers and WebView apps expose their text through UI Automation. Chromium and Electron apps (T3 Code, Slack, Teams, Discord, Notion) hide it until a screen reader asks, so OpenProof asks once per window. Anything that still hides its text (games, remote desktops, Java and some Qt apps) is checked from what you typed there, and fixes are pasted back only after OpenProof has selected the text and confirmed it matches. If it doesn't match, nothing changes. Ctrl+Alt+Q also works on any selection.
 - **Model fallbacks.** If the model can't load, the badge shows `!`. You can point OpenProof at any OpenAI-compatible server instead (Ollama, LM Studio, a home server or OpenAI) with `mode = "remote"`.
 
 ## Install (Windows)
@@ -59,8 +59,9 @@ Other models: `openproof setup --list`, then for example `openproof setup --mode
 ```toml
 dialect = "british"            # american, canadian, australian, indian
 auto_check = true
-hotkey = "Ctrl+Alt+G"
-default_style = "Keep my voice. Fix mistakes only."
+hotkey = "Ctrl+Alt+Q"
+default_style = "Polite, direct and easy to understand. Keep my voice."
+clarity = true                 # offer a rewrite when a whole sentence is hard to follow
 
 [llm]
 mode = "local"                 # local | remote
@@ -85,15 +86,19 @@ disabled = true                # terminals, code editors and password managers a
 ## Using it
 
 1. Start `openproof.exe`. A blue tick appears in the tray. The model loads the first time you type (a few seconds) and unloads after 10 idle minutes.
-2. Type anywhere. When you finish a sentence (`.` `!` `?` or Enter) and pause, a small badge appears at the bottom-right of the field:
-   grey `…` checking, green `✓` no problems (fades), red number = suggestions, orange `!` the model couldn't run.
-3. Click the badge, or press **Ctrl+Alt+G**, to open the review panel next to the field. Each card shows the change in context:
-   - **Accept** applies one fix, **Ignore** hides it for good, **Add word** adds the word to your dictionary.
-   - **Enter** (or "Accept all") applies every remaining fix and closes the panel. **Esc** closes it without changes.
-   - **Rewrite** rewrites the whole text in the app's style (Outlook: professional; Slack: casual). You can edit the result before applying it.
-4. The fixes go straight back into the field. Your clipboard is put back as it was.
+2. Type anywhere. When you finish a sentence (`.` `!` `?` or Enter) and pause for about a second, OpenProof checks it:
+   - **Wavy underlines** appear under mistakes: red for spelling, blue for grammar, orange for capitalisation, purple for punctuation.
+   - A **thin straight teal line** under a whole sentence means it reads as garbled or confusing, and a clearer rewrite is on offer.
+   - A small **badge** at the bottom-right of the field shows the count: grey `…` checking, green `✓` no problems (fades), red number = suggestions, orange `!` the model couldn't run.
+3. **Hover** an underline for a moment and a card appears below it, like Grammarly's:
+   - a single word shows ~~recieved~~ → **received**; a restructured phrase shows the sentence with the change marked; a clarity card shows the whole rewritten sentence;
+   - **Accept** fixes just that, in place, and leaves your cursor where it was; **Ignore** hides it for good; **Add to dictionary** (spelling) means the word is never flagged again.
+   The card never takes focus, so you can carry on typing.
+4. Press **Ctrl+Alt+Q**, or click the badge, for the full list. **Enter** (or "Accept all") applies every word-level fix; sentence rewrites are only applied when you accept them one by one. **Esc** closes the list without changes. **Rewrite…** rewrites the whole text in the app's style.
 
-Select some text first and Ctrl+Alt+G checks only the selection. The tray menu has Check now, Check as I type (on/off), Start with Windows, Settings and app styles, and Dictionary.
+Fixes go straight back into the field and your clipboard is put back as it was. Select some text first and Ctrl+Alt+Q checks only the selection. The tray menu has Check now, Check as I type (on/off), Start with Windows, Settings and app styles, and Dictionary.
+
+Underlines need the app to say where its text is on screen. That covers native Windows apps, Office, browsers and Electron apps such as T3 Code and Slack. In apps that hide their text entirely you still get the badge and Ctrl+Alt+Q.
 
 ## Choosing the model (October 2026)
 
@@ -109,6 +114,8 @@ We benchmarked current small open models on 182 everyday sentences: 117 with rea
 | LFM2.5-2.6B, LFM2.5-8B-A1B | 1.7 / 5.2 GB | ~0% | 0 | 5-7 s | 170 MB | not suitable: they reason at length and the guards reject the output |
 
 Gemma 4 E2B computes like a 2B model, but most of its file is per-layer embedding tables that are only looked up, so it runs at 2B speed with near-4B accuracy. Its false alarms on the first prompt were matters of taste ("standup" to "stand-up", "7pm" to "7 pm"), which the current prompt and protected spans prevent.
+
+**Clarity rewrites.** `bench/clarity.jsonl` has 18 garbled sentences and 10 clear ones. With the current prompt, Gemma 4 E2B offers a rewrite for 12 of the 18 garbled sentences ("Is it possible for you to me call back when free you are?" becomes "Could you call me back when you are free?"). It offers one for only 1 of the other 192 sentences, because the clarity question is only asked when a sentence has two or more mistakes or the fixer wanted to change it heavily. Word-level results with clarity on: 113/117 fixed, 0/75 false alarms, about 1.3-1.5 s per sentence on the laptop CPU. A few rewrites change the meaning, which is why they are only ever offered, never applied with Accept all. Results are in `bench/results/v6-*`.
 
 **Phone projection.** The S26 Ultra uses the Snapdragon 8 Elite Gen 5 for Galaxy. Qualcomm publishes llama.cpp (q4_0) speeds for these models on that chip (Qualcomm AI Hub cards on Hugging Face: `qualcomm/Gemma-4-E2B-it`, `qualcomm/Qwen3.5-2B` and others; Qwen3-4B stands in for Qwen3.5-4B). `bench/phone_projection.py` combines those with the tokens each sentence actually needed in our benchmark (about 24 new prompt tokens, because the instructions are cached, and 10-30 generated). The phone generates Gemma 4 E2B at about 32 tokens/s, faster than this laptop's CPU (about 18 tokens/s). These are projections, not measurements on the phone.
 

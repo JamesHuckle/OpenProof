@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use openproof_core::config::{Config, Paths};
 use openproof_core::llm::{LocalLlm, LocalLlmSettings, Llm, Usage};
-use openproof_core::{CheckRequest, Engine, models};
+use openproof_core::{Category, CheckRequest, Engine, models};
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize)]
@@ -21,10 +21,21 @@ struct Score {
     errors: usize,
     false_positives: usize,
     clean: usize,
+    /// Garbled sentences that got a clarity rewrite, out of `nonsense`.
+    clarity_flagged: usize,
+    nonsense: usize,
+    /// Every other sentence that got a clarity rewrite.
+    clarity_false: usize,
 }
 
 impl Score {
-    fn add(&mut self, case: &Case, output: &str) {
+    fn add(&mut self, case: &Case, output: &str, clarity: bool) {
+        if case.tags.iter().any(|t| t == "nonsense") {
+            self.nonsense += 1;
+            self.clarity_flagged += usize::from(clarity);
+            return;
+        }
+        self.clarity_false += usize::from(clarity);
         let ok = case.expected.iter().any(|e| e.trim() == output.trim());
         if case.tags.iter().any(|t| t == "clean") {
             self.clean += 1;
@@ -40,13 +51,16 @@ impl Score {
     }
     fn line(&self) -> String {
         format!(
-            "fixed {:>2}/{:<2} ({:>3.0}%)  false alarms {:>2}/{:<2} ({:>3.0}%)",
+            "fixed {:>2}/{:<2} ({:>3.0}%)  false alarms {:>2}/{:<2} ({:>3.0}%)  clarity: {}/{} garbled rewritten, {} other sentences flagged",
             self.fixed,
             self.errors,
             100.0 * self.fixed as f32 / self.errors.max(1) as f32,
             self.false_positives,
             self.clean,
-            100.0 * self.false_positives as f32 / self.clean.max(1) as f32
+            100.0 * self.false_positives as f32 / self.clean.max(1) as f32,
+            self.clarity_flagged,
+            self.nonsense,
+            self.clarity_false
         )
     }
 }
@@ -135,8 +149,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
             if let Some(e) = &r.model_error {
                 return Err(format!("{file}: {e}"));
             }
-            score.add(c, &r.corrected);
-            if !c.expected.iter().any(|e| e == &r.corrected) {
+            let rewrite = r.suggestions.iter().find(|s| s.category == Category::Clarity).map(|s| s.replacements[0].clone());
+            score.add(c, &r.corrected, rewrite.is_some());
+            if let Some(rw) = &rewrite {
+                misses.push((c.input.clone(), format!("[clarity] {rw}")));
+            } else if c.tags.iter().any(|t| t == "nonsense") {
+                misses.push((c.input.clone(), "[clarity] (no rewrite)".into()));
+            } else if !c.expected.iter().any(|e| e == &r.corrected) {
                 misses.push((c.input.clone(), r.corrected.clone()));
             }
         }

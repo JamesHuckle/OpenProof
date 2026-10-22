@@ -3,6 +3,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod bench;
+mod card;
 mod png;
 mod review;
 mod server;
@@ -51,7 +52,7 @@ fn main() {
     // Release builds are GUI-subsystem (no console window for the tray app);
     // reconnect to the terminal for command-line use.
     #[cfg(windows)]
-    if !args.is_empty() && args[0] != "review" {
+    if !args.is_empty() && args[0] != "review" && args[0] != "card" {
         unsafe {
             let _ = windows::Win32::System::Console::AttachConsole(windows::Win32::System::Console::ATTACH_PARENT_PROCESS);
         }
@@ -62,6 +63,7 @@ fn main() {
         Some("add-word") => engine().add_word(args.get(1).map(String::as_str).unwrap_or("")),
         Some("bench") => bench::run(&args[1..]),
         Some("review") => review::run(&args[1..]),
+        Some("card") => card::run(),
         Some("setup") => setup::run(&args[1..]),
         Some("serve") => {
             let port = args.get(1).and_then(|p| p.parse().ok()).unwrap_or(server::DEFAULT_PORT);

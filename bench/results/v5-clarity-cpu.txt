@@ -1,0 +1,3 @@
+gemma-4-E2B-it-Q4_K_M.gguf         fixed  0/0  (  0%)  false alarms  0/10 (  0%)  clarity: 13/18 garbled rewritten, 2 other sentences flagged
+                                   3344 ms/sentence (p95 4489 ms), load 4610 ms, RAM 1682 MB ws / 377 MB private | 32 prompt + 15 generated tok/sentence at 40 / 17.9 tok/s
+wrote bench/results/v5-clarity-cpu.json

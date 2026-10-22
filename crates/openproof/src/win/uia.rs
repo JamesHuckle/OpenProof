@@ -176,7 +176,21 @@ impl Uia {
         }
     }
 
+    /// Chromium applies selections asynchronously, so give it a moment.
     fn selection_is(&self, tp: &IUIAutomationTextPattern, needle: &str) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(400);
+        loop {
+            if self.selection_now_is(tp, needle) {
+                return true;
+            }
+            if std::time::Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+    }
+
+    fn selection_now_is(&self, tp: &IUIAutomationTextPattern, needle: &str) -> bool {
         unsafe {
             tp.GetSelection()
                 .ok()
@@ -184,6 +198,74 @@ impl Uia {
                 .and_then(|a| a.GetElement(0).ok())
                 .and_then(|r| r.GetText(MAX_CHARS).ok())
                 .is_some_and(|t| t.to_string().replace("\r\n", "\n").trim() == needle.replace("\r\n", "\n").trim())
+        }
+    }
+
+    /// A text range covering UTF-16 offsets `start..end` of the field,
+    /// checked to hold `expect`.
+    fn range_at(&self, element: &IUIAutomationElement, start: usize, end: usize, expect: &str) -> Option<IUIAutomationTextRange> {
+        unsafe {
+            let tp = element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).ok()?;
+            let range = tp.DocumentRange().ok()?;
+            range.MoveEndpointByRange(TextPatternRangeEndpoint_End, &range, TextPatternRangeEndpoint_Start).ok()?;
+            range.MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Character, end as i32).ok()?;
+            range.MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, start as i32).ok()?;
+            let got = range.GetText(MAX_CHARS).ok()?.to_string();
+            if got.trim() == expect.trim() {
+                return Some(range);
+            }
+            // Offsets can drift (embedded objects, line breaks); search instead.
+            let doc = tp.DocumentRange().ok()?;
+            doc.FindText(&BSTR::from(expect), false, false).ok()
+        }
+    }
+
+    /// Screen rectangles (one per line) of the text at UTF-16 offsets
+    /// `start..end`, for drawing underlines.
+    pub fn text_rects(&self, element: &IUIAutomationElement, start: usize, end: usize, expect: &str) -> Vec<RECT> {
+        use windows::Win32::System::Ole::{SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetUBound, SafeArrayUnaccessData};
+        let Some(range) = self.range_at(element, start, end, expect) else { return Vec::new() };
+        let mut out = Vec::new();
+        unsafe {
+            let Ok(arr) = range.GetBoundingRectangles() else { return out };
+            if arr.is_null() {
+                return out;
+            }
+            let n = SafeArrayGetUBound(arr, 1).map(|u| u + 1).unwrap_or(0).max(0) as usize;
+            let mut data: *mut core::ffi::c_void = std::ptr::null_mut();
+            if n >= 4 && SafeArrayAccessData(arr, &mut data).is_ok() {
+                let v = std::slice::from_raw_parts(data as *const f64, n);
+                for q in v.chunks_exact(4) {
+                    if q[2] >= 1.0 && q[3] >= 1.0 {
+                        out.push(RECT { left: q[0] as i32, top: q[1] as i32, right: (q[0] + q[2]) as i32, bottom: (q[1] + q[3]) as i32 });
+                    }
+                }
+                let _ = SafeArrayUnaccessData(arr);
+            }
+            let _ = SafeArrayDestroy(arr);
+        }
+        out
+    }
+
+    /// The caret position as a UTF-16 offset from the start of the field.
+    pub fn caret_offset(&self, element: &IUIAutomationElement) -> Option<usize> {
+        unsafe {
+            let tp = element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).ok()?;
+            let sel = tp.GetSelection().ok()?.GetElement(0).ok()?;
+            let before = tp.DocumentRange().ok()?;
+            before.MoveEndpointByRange(TextPatternRangeEndpoint_End, &sel, TextPatternRangeEndpoint_Start).ok()?;
+            Some(before.GetText(-1).ok()?.to_string().encode_utf16().count())
+        }
+    }
+
+    /// Puts the caret at a UTF-16 offset.
+    pub fn set_caret(&self, element: &IUIAutomationElement, offset: usize) {
+        unsafe {
+            let Ok(tp) = element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) else { return };
+            let Ok(range) = tp.DocumentRange() else { return };
+            let _ = range.MoveEndpointByRange(TextPatternRangeEndpoint_End, &range, TextPatternRangeEndpoint_Start);
+            let _ = range.Move(TextUnit_Character, offset as i32);
+            let _ = range.Select();
         }
     }
 
