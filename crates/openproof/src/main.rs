@@ -27,6 +27,8 @@ Usage:
         --rules                   Rules only (no model)
         --app NAME                Use the style profile for an app, e.g. slack
   openproof rewrite [TEXT|-]      Rewrite text in an app's style (--app, --style)
+  openproof proofread [TEXT|-]    Proofread in passages of about 100 words (--app, --json,
+        --instruction 'friendlier, keep my sign-off')
   openproof add-word WORD         Add a word to your dictionary
   openproof bench [--models a,b] [--cpu] [--out FILE]
   openproof serve [PORT]          Run only the local HTTP API (default port 38111)
@@ -58,8 +60,9 @@ fn main() {
         }
     }
     let result = match args.first().map(String::as_str) {
-        Some("check") => cmd_check(&args[1..], false),
-        Some("rewrite") => cmd_check(&args[1..], true),
+        Some("check") => cmd_check(&args[1..], "check"),
+        Some("rewrite") => cmd_check(&args[1..], "rewrite"),
+        Some("proofread") => cmd_check(&args[1..], "proofread"),
         Some("add-word") => engine().add_word(args.get(1).map(String::as_str).unwrap_or("")),
         Some("bench") => bench::run(&args[1..]),
         Some("review") => review::run(&args[1..]),
@@ -105,9 +108,10 @@ fn engine() -> Engine {
     Engine::from_config(load_config(&paths), paths)
 }
 
-fn cmd_check(args: &[String], rewrite: bool) -> Result<(), String> {
+fn cmd_check(args: &[String], mode: &str) -> Result<(), String> {
     let mut req = CheckRequest::default();
     let mut json = false;
+    let mut instruction = String::new();
     let mut text: Option<String> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -115,6 +119,7 @@ fn cmd_check(args: &[String], rewrite: bool) -> Result<(), String> {
             "--json" => json = true,
             "--app" => req.app = it.next().cloned().unwrap_or_default(),
             "--style" => req.style = it.next().cloned(),
+            "--instruction" => instruction = it.next().cloned().unwrap_or_default(),
             "-" => text = None,
             t => text = Some(t.to_string()),
         }
@@ -128,7 +133,24 @@ fn cmd_check(args: &[String], rewrite: bool) -> Result<(), String> {
         }
     };
     let engine = engine();
-    if rewrite {
+    if mode == "proofread" {
+        let r = engine.proofread(&req, &instruction);
+        if json {
+            println!("{}", serde_json::to_string_pretty(&r).unwrap());
+            return Ok(());
+        }
+        for c in &r.chunks {
+            let how = if c.holistic { "as a whole" } else { "sentence by sentence" };
+            let note = c.note.as_ref().map(|n| format!(" ({n})")).unwrap_or_default();
+            println!("--- {how}{note}\n{}\n+++\n{}\n", c.original, c.proposed);
+        }
+        if let Some(e) = &r.model_error {
+            eprintln!("model unavailable: {e}");
+        }
+        println!("({} ms, {} ms of it sentence by sentence)", r.millis, r.check_millis);
+        return Ok(());
+    }
+    if mode == "rewrite" {
         let r = engine.rewrite(&req)?;
         if json {
             println!("{}", serde_json::to_string_pretty(&r).unwrap());

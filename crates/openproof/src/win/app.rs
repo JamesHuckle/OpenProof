@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use openproof_core::config::{Config, Paths};
-use openproof_core::{CheckRequest, CheckResult, Engine, Suggestion, diff, text};
+use openproof_core::{CheckRequest, CheckResult, Engine, ProofreadResult, Suggestion, diff, text};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIconBuilder};
 use windows::Win32::Foundation::{HWND, RECT};
@@ -38,6 +38,8 @@ enum Job {
     Review,
     /// The review panel was closed.
     ReviewClosed,
+    /// A background whole-passage proofread finished.
+    Passages(ProofreadResult),
     SetAuto(bool),
     ReloadConfig,
     /// Accept / Ignore / Add to dictionary clicked in a hover card.
@@ -169,9 +171,11 @@ fn run_inner() -> Result<(), String> {
 
     let check_now = MenuItem::new(format!("Check now\t{}", config.hotkey), true, None);
     let auto_item = CheckMenuItem::new("Check as I type", true, config.auto_check, None);
+    let chunk_item = CheckMenuItem::new("Chunk-level highlighting", true, config.chunk_mode(), None);
     let startup_item = CheckMenuItem::new("Start with Windows", true, autostart_enabled(), None);
     let settings = MenuItem::new("Settings and app styles\u{2026}", true, None);
     let dictionary = MenuItem::new("Dictionary\u{2026}", true, None);
+    let memory = MenuItem::new("Style memory\u{2026}", true, None);
     let quit = MenuItem::new("Quit OpenProof", true, None);
     let menu = Menu::new();
     let model_line = MenuItem::new(
@@ -179,7 +183,19 @@ fn run_inner() -> Result<(), String> {
         false,
         None,
     );
-    menu.append_items(&[&check_now, &auto_item, &startup_item, &PredefinedMenuItem::separator(), &settings, &dictionary, &model_line, &PredefinedMenuItem::separator(), &quit])
+    menu.append_items(&[
+        &check_now,
+        &auto_item,
+        &chunk_item,
+        &startup_item,
+        &PredefinedMenuItem::separator(),
+        &settings,
+        &dictionary,
+        &memory,
+        &model_line,
+        &PredefinedMenuItem::separator(),
+        &quit,
+    ])
         .map_err(|e| e.to_string())?;
     let tooltip = if hotkey_ok {
         format!("OpenProof \u{2013} {} to check", config.hotkey)
@@ -194,6 +210,7 @@ fn run_inner() -> Result<(), String> {
         .map_err(|e| e.to_string())?;
 
     let mut config_mtime = std::fs::metadata(paths.config()).and_then(|m| m.modified()).ok();
+    let mut lists_mtime = [paths.dictionary(), paths.notes()].map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
     let mut monitor = watchdog::Monitor::new();
     let mut last_watch = Instant::now();
     let mut restart: Option<String> = None;
@@ -231,6 +248,20 @@ fn run_inner() -> Result<(), String> {
                     cfg.auto_check = on;
                     let _ = cfg.save(&paths.config());
                     config_mtime = std::fs::metadata(paths.config()).and_then(|m| m.modified()).ok();
+                } else if ev.id == chunk_item.id() {
+                    let mut cfg = engine.config();
+                    cfg.highlighting = if chunk_item.is_checked() { "chunk" } else { "word" }.into();
+                    let _ = cfg.save(&paths.config());
+                    config_mtime = std::fs::metadata(paths.config()).and_then(|m| m.modified()).ok();
+                    let _ = tx.send(Job::ReloadConfig);
+                } else if ev.id == memory.id() {
+                    if !paths.notes().exists() {
+                        let _ = std::fs::write(
+                            paths.notes(),
+                            "# How you like your writing, one note per line, e.g. \"Sign off with Kind regards\".\n# OpenProof follows these when it proofreads, rewrites or suggests clearer wording.\n",
+                        );
+                    }
+                    open_file(&paths.notes());
                 } else if ev.id == startup_item.id() {
                     set_autostart(startup_item.is_checked());
                 } else if ev.id == settings.id() {
@@ -252,11 +283,17 @@ fn run_inner() -> Result<(), String> {
             if badge::CLICKED.swap(false, Ordering::Relaxed) {
                 let _ = tx.send(Job::Review);
             }
-            // Pick up edits to config.toml (styles, dialect) without a restart.
+            // Pick up edits to config.toml (styles, dialect), the dictionary
+            // and the style memory without a restart.
             let mtime = std::fs::metadata(paths.config()).and_then(|m| m.modified()).ok();
             if mtime != config_mtime {
                 config_mtime = mtime;
                 let _ = tx.send(Job::ReloadConfig);
+            }
+            let lists = [paths.dictionary(), paths.notes()].map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+            if lists != lists_mtime {
+                lists_mtime = lists;
+                engine.reload_lists();
             }
         }
     }
@@ -325,6 +362,10 @@ struct Worker {
     review: Option<OpenReview>,
     /// Field text whose check panicked; not checked again until it changes.
     skip: Option<String>,
+    /// The field's passages proofread as a whole (chunk-level highlighting).
+    passages: Option<ProofreadResult>,
+    /// Passage cards the user ignored.
+    dismissed: std::collections::HashSet<String>,
 }
 
 /// A review panel waiting for the user; the worker keeps checking meanwhile.
@@ -362,6 +403,8 @@ impl Worker {
             tx,
             review: None,
             skip: None,
+            passages: None,
+            dismissed: Default::default(),
         }
     }
 
@@ -420,6 +463,7 @@ impl Worker {
             Job::Review if self.review.is_some() => {} // one panel at a time
             Job::Review => self.review_last(),
             Job::ReviewClosed => self.review_closed(),
+            Job::Passages(r) => self.passages_done(r),
             Job::Card(ev) => self.card_event(ev),
             Job::SetAuto(on) => {
                 self.auto = on;
@@ -433,6 +477,7 @@ impl Worker {
                 if let Ok(cfg) = Config::load(&paths.config()) {
                     self.auto = cfg.auto_check;
                     self.engine.set_config(cfg);
+                    self.draw_marks(None); // word or chunk-level highlighting
                 }
             }
         }
@@ -487,6 +532,7 @@ impl Worker {
             self.field = Some(f.element.clone());
             self.seen = Some((f.text.clone(), Instant::now()));
             self.checked = None;
+            self.passages = None;
             self.preload();
             if !f.text.trim().is_empty() {
                 let req = field_request(&f, false);
@@ -496,6 +542,11 @@ impl Worker {
         }
         if self.seen.as_ref().is_none_or(|(t, _)| *t != f.text) {
             self.seen = Some((f.text.clone(), Instant::now()));
+            // A tick for text that has changed since would be a promise
+            // the next check may not keep.
+            if badge::current() == BadgeState::Clean {
+                badge::hide();
+            }
         }
         if f.text.trim().is_empty() {
             return;
@@ -559,7 +610,9 @@ impl Worker {
     /// Checks one sentence at a time, redrawing the count and underlines
     /// after each, so results appear as they come and a badge click or
     /// shortcut never waits for a long text. Word fixes come first, then
-    /// the slower whole-sentence clarity check.
+    /// the slower whole-sentence clarity check. The green tick only shows
+    /// once nothing is left to check: not between the two passes, and not
+    /// while the sentence still being typed waits for its own check.
     fn check_and_draw(&mut self, mut f: Focused, mut req: CheckRequest) {
         let element = f.element.clone();
         let whole = !req.only_complete;
@@ -574,8 +627,14 @@ impl Worker {
                     return;
                 }
                 let more = self.engine.needs_model(&pass);
+                let everything = CheckRequest { clarity: true, only_complete: false, model_budget: None, ..req.clone() };
                 let state = match state_for(&result) {
-                    BadgeState::Clean if more => BadgeState::Checking,
+                    BadgeState::Clean if more || self.engine.needs_model(&everything) => BadgeState::Checking,
+                    // Chunk mode: passages that only change as a whole still count.
+                    BadgeState::Clean if self.engine.config().chunk_mode() => match self.chunk_marks(&result).len() {
+                        0 => BadgeState::Clean,
+                        n => BadgeState::Issues(n),
+                    },
                     s => s,
                 };
                 self.badge_on(state, &f);
@@ -605,6 +664,9 @@ impl Worker {
             }
         }
         self.checked = Some((req.text, whole));
+        if whole {
+            self.proofread_later();
+        }
     }
 
     /// The visible part of a field (see `Uia::visible_rect`), remembering
@@ -634,34 +696,158 @@ impl Worker {
             underline::hide();
             return;
         };
-        if !f.text_pattern || result.suggestions.is_empty() {
+        if !f.text_pattern {
             underline::hide();
             return;
         }
-        let spots: Vec<Spot> = result
-            .suggestions
-            .iter()
-            .filter(|s| now.is_none_or(|t| t.get(..s.end) == result.text.get(..s.end)))
-            .map(|s| Spot { start_utf16: s.start_utf16, end_utf16: s.end_utf16, original: s.original.clone(), card: CardData::from_suggestion(&result.text, s) })
-            .collect();
+        let unmoved = |end: usize| now.is_none_or(|t| t.get(..end) == result.text.get(..end));
+        let cfg = self.engine.config();
+        let spots: Vec<Spot> = if cfg.chunk_mode() {
+            // One mark per passage that changes, from its first changed
+            // sentence to its last; the card shows the passage as a diff.
+            self.chunk_marks(result)
+                .iter()
+                .filter(|c| unmoved(c.end))
+                .map(|c| Spot {
+                    start_utf16: text::utf16_offset(&result.text, c.start),
+                    end_utf16: text::utf16_offset(&result.text, c.end),
+                    original: c.original.clone(),
+                    card: CardData::from_chunk(c),
+                })
+                .collect()
+        } else {
+            result
+                .suggestions
+                .iter()
+                .filter(|s| unmoved(s.end))
+                .map(|s| Spot { start_utf16: s.start_utf16, end_utf16: s.end_utf16, original: s.original.clone(), card: CardData::from_suggestion(&result.text, s) })
+                .collect()
+        };
         underline::track(self.uia.runtime_id(&f.element), spots);
     }
 
+    /// The passages to mark in chunk-level highlighting. Where the whole
+    /// passage has been proofread (in the background, once the text
+    /// settled) that version is used, so changes can span sentences; the
+    /// rest of the text shows its sentence-by-sentence changes meanwhile.
+    fn chunk_marks(&self, result: &CheckResult) -> Vec<openproof_core::Chunk> {
+        let text = &result.text;
+        let mut covered: Vec<std::ops::Range<usize>> = Vec::new();
+        let mut marks = Vec::new();
+        if let Some(p) = &self.passages {
+            for c in p.chunks.iter().filter(|c| c.holistic) {
+                // Typing elsewhere moves a passage; find it again by its text.
+                let start = if text.get(c.start..c.end) == Some(c.original.as_str()) { Some(c.start) } else { text.find(c.original.as_str()) };
+                let Some(start) = start else { continue };
+                let moved = openproof_core::Chunk { start, end: start + c.original.len(), ..c.clone() };
+                covered.push(moved.start..moved.end);
+                marks.extend(moved.narrowed());
+            }
+        }
+        let sentence_level = openproof_core::chunks(result, self.engine.config().chunk_words, true);
+        marks.extend(sentence_level.into_iter().filter(|c| !covered.iter().any(|r| r.start < c.end && c.start < r.end)));
+        marks.retain(|c| !self.dismissed.contains(&CardData::from_chunk(c).id));
+        marks.sort_by_key(|c| c.start);
+        marks
+    }
+
+    /// The passage behind a chunk card, and the suggestions inside it.
+    fn chunk_for(&self, card_id: &str) -> Option<(openproof_core::Chunk, Vec<Suggestion>)> {
+        let Some((Source::Field(_), result)) = &self.last else { return None };
+        let c = self.chunk_marks(result).into_iter().find(|c| CardData::from_chunk(c).id == card_id)?;
+        let inside = result.suggestions.iter().filter(|s| c.start <= s.start && s.end <= c.end).cloned().collect();
+        Some((c, inside))
+    }
+
+    /// Proofreads the field's passages as a whole on another thread, once
+    /// its text has settled (chunk-level highlighting), so the marks and
+    /// the review panel can show changes that span sentences. One at a
+    /// time; when it finishes on outdated text it starts again.
+    fn proofread_later(&self) {
+        static RUNNING: AtomicBool = AtomicBool::new(false);
+        let Some((Source::Field(f), result)) = &self.last else { return };
+        if !self.engine.config().chunk_mode() || result.model_error.is_some() || self.passages.as_ref().is_some_and(|p| p.text == result.text) {
+            return;
+        }
+        if RUNNING.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let (engine, tx) = (self.engine.clone(), self.tx.clone());
+        let req = CheckRequest { text: result.text.clone(), app: f.process.clone(), title: f.title.clone(), ..Default::default() };
+        let spawned = std::thread::Builder::new().name("openproof-passages".into()).spawn(move || {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.proofread(&req, "")));
+            RUNNING.store(false, Ordering::Relaxed);
+            if let Ok(r) = r {
+                let _ = tx.send(Job::Passages(r));
+            }
+        });
+        if spawned.is_err() {
+            RUNNING.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// A background proofread finished: mark its passages, or start again
+    /// if the text has moved on meanwhile.
+    fn passages_done(&mut self, r: ProofreadResult) {
+        let Some((Source::Field(_), result)) = &self.last else { return };
+        let current = r.text == result.text;
+        if current || self.passages.as_ref().is_none_or(|p| p.text != result.text) {
+            self.passages = Some(r);
+        }
+        if current {
+            self.draw_marks(None);
+            // Passages that only change as a whole: no tick next to their marks.
+            if let Some((Source::Field(f), result)) = &self.last
+                && result.suggestions.is_empty()
+                && matches!(badge::current(), BadgeState::Clean | BadgeState::Hidden)
+                && self.still_in(&f.element)
+            {
+                let n = self.chunk_marks(result).len();
+                if n > 0 {
+                    self.badge_on(BadgeState::Issues(n), f);
+                }
+            }
+        } else if self.checked.as_ref().is_some_and(|(t, whole)| *whole && *t == result.text) {
+            self.proofread_later();
+        }
+    }
+
     /// Re-checks the focused field (cached sentences are instant) and
-    /// redraws the badge and underlines.
+    /// redraws the badge and underlines. The whole text, the unfinished
+    /// last sentence included: it was checked
+    /// before (or its suggestions could not have been accepted), so leaving
+    /// it out would only make its underlines vanish and come back.
     fn recheck_field(&mut self) {
         let Some((Source::Field(f), _)) = &self.last else { return };
         let Some(now) = self.uia.read_focused().filter(|n| self.uia.same_element(&n.element, &f.element)) else { return };
-        let req = CheckRequest { text: now.text.clone(), app: now.process.clone(), title: now.title.clone(), only_complete: true, ..Default::default() };
+        self.seen = Some((now.text.clone(), Instant::now()));
+        let req = CheckRequest { text: now.text.clone(), app: now.process.clone(), title: now.title.clone(), only_complete: false, ..Default::default() };
         self.check_and_draw(now, req);
     }
 
     fn card_event(&mut self, ev: Event) {
         underline::close_card();
         let id = match &ev {
-            Event::Accept { id } | Event::Ignore { id } | Event::Word { id, .. } => id.clone(),
+            Event::Accept { id } | Event::Ignore { id } | Event::Word { id, .. } | Event::Review { id } => id.clone(),
             Event::Size { .. } => return,
         };
+        if matches!(ev, Event::Review { .. }) {
+            self.review_last();
+            return;
+        }
+        if let Some((chunk, inside)) = self.chunk_for(&id) {
+            match ev {
+                Event::Accept { .. } => self.accept_chunk(&chunk, &inside),
+                _ => {
+                    for s in &inside {
+                        let _ = self.engine.ignore(&s.id);
+                    }
+                    self.dismissed.insert(id);
+                }
+            }
+            self.recheck_field();
+            return;
+        }
         let Some((Source::Field(_), result)) = &self.last else { return };
         let Some(s) = result.suggestions.iter().find(|s| s.id == id).cloned() else { return };
         match ev {
@@ -672,9 +858,26 @@ impl Worker {
             Event::Word { word, .. } => {
                 let _ = self.engine.add_word(&word);
             }
-            Event::Size { .. } => {}
+            Event::Size { .. } | Event::Review { .. } => {}
         }
         self.recheck_field();
+    }
+
+    /// Accepts every change in a passage (chunk-level highlighting).
+    fn accept_chunk(&mut self, chunk: &openproof_core::Chunk, inside: &[Suggestion]) {
+        let Some((Source::Field(f), result)) = &self.last else { return };
+        let req = CheckRequest { app: f.process.clone(), title: f.title.clone(), ..Default::default() };
+        let final_text = if chunk.holistic {
+            // Proofread as a whole: the model's passage, its sentences taken as checked.
+            self.engine.seed_clean(&req, &chunk.proposed);
+            format!("{}{}{}", &result.text[..chunk.start], chunk.proposed, &result.text[chunk.end..])
+        } else {
+            self.engine.accept(&req, result, inside)
+        };
+        let (f, original) = (f.clone(), result.text.clone());
+        input::restore_focus(f.hwnd);
+        self.apply(&Source::Field(f.clone()), &original, &final_text);
+        log(&format!("accepted a passage of {} change(s) in {} ({} bytes)", inside.len(), f.process, chunk.original.len()));
     }
 
     /// Applies one suggestion in place: replaces just its sentence, then
@@ -688,6 +891,10 @@ impl Worker {
             .map_or(s.start..s.end, |x| x.range);
         let old = text[sentence.clone()].to_string();
         let new = format!("{}{}{}", &text[sentence.start..s.start], s.replacements[0], &text[s.end..sentence.end]);
+        // Cache the changed sentence with its other suggestions, so the
+        // re-check after this is instant and nothing on screen reloads.
+        let req = CheckRequest { app: f.process.clone(), title: f.title.clone(), ..Default::default() };
+        let _ = self.engine.accept(&req, result, std::slice::from_ref(s));
         input::restore_focus(f.hwnd);
         if !f.text_pattern {
             let whole = format!("{}{}{}", &text[..s.start], s.replacements[0], &text[s.end..]);
@@ -817,15 +1024,28 @@ impl Worker {
             Source::Field(f) | Source::Selection(f) => f.hwnd,
             Source::Clipboard { hwnd, .. } | Source::Typed { hwnd, .. } => *hwnd,
         };
-        let style = self.engine.config().style_for(&app, &title);
+        let cfg = self.engine.config();
+        let style = cfg.style_for(&app, &title);
         let dir = std::env::temp_dir();
         let stamp = input::now_ms();
         let in_path = dir.join(format!("openproof-review-{stamp}.json"));
         let out_path = dir.join(format!("openproof-review-{stamp}.out.json"));
-        let height = crate::review::panel_height(result.suggestions.len()) + 20.0;
         // Next to the badge that was clicked, when it is showing.
         let anchor = badge::screen_rect().unwrap_or(anchor);
-        let input = ReviewInput { result: result.clone(), app, title, style, pos: review_position(anchor, 460.0, height), target_hwnd: hwnd.0 as isize, port: self.port };
+        let mut input = ReviewInput {
+            result: result.clone(),
+            app,
+            title,
+            style,
+            pos: None,
+            target_hwnd: hwnd.0 as isize,
+            port: self.port,
+            proofread_first: cfg.chunk_mode(),
+            chunk_words: cfg.chunk_words,
+            passages: self.passages.clone().filter(|p| p.text == result.text),
+        };
+        let [width, height] = crate::review::panel_size(&input);
+        input.pos = review_position(anchor, width + 20.0, height + 20.0);
         if std::fs::write(&in_path, serde_json::to_string(&input).unwrap()).is_err() {
             return;
         }
@@ -858,6 +1078,14 @@ impl Worker {
         self.field = None; // check the field afresh when focus is back
         if let Some(final_text) = output.final_text {
             self.apply(&source, &original, &final_text);
+            // The new sentences are the model's own proofreading, or what the
+            // user chose from it: don't check them again (and reload) at once.
+            let fresh: Vec<&str> = text::split_sentences(&final_text).into_iter().map(|s| &final_text[s.range]).filter(|s| !original.contains(s)).collect();
+            let (app, title) = match &source {
+                Source::Field(f) | Source::Selection(f) => (f.process.clone(), f.title.clone()),
+                Source::Clipboard { hwnd, .. } | Source::Typed { hwnd, .. } => (app_of(*hwnd), super::uia::window_title(*hwnd)),
+            };
+            self.engine.seed_clean(&CheckRequest { app, title, ..Default::default() }, &fresh.join("\n"));
         }
         // Refresh the badge for the field we just edited.
         if let Source::Field(f) | Source::Selection(f) = &source
@@ -885,6 +1113,7 @@ impl Worker {
                 self.uia.focus(&f.element);
                 if f.text_pattern {
                     let blocks = changed_blocks(original, final_text);
+                    let caret = self.uia.caret_offset(&f.element);
                     let mut done = 0;
                     for (old, new) in &blocks {
                         // Re-read: earlier replacements shift the text.
@@ -902,6 +1131,10 @@ impl Worker {
                         }
                     }
                     if done == blocks.len() {
+                        // Put the caret back where the user left it, not after the last paste.
+                        if let Some(c) = caret {
+                            self.uia.set_caret(&f.element, moved_caret(original, final_text, c));
+                        }
                         log(&format!("applied {done} sentence(s) in {} via selection", f.process));
                         return;
                     }
@@ -1024,6 +1257,22 @@ pub fn changed_blocks(original: &str, final_text: &str) -> Vec<(String, String)>
         .collect()
 }
 
+/// Where a caret at UTF-16 offset `caret` in `original` belongs in
+/// `final_text`: the same place before the changes, shifted after them,
+/// and at the end of the changed stretch when it was inside it.
+fn moved_caret(original: &str, final_text: &str, caret: usize) -> usize {
+    let (a, b): (Vec<u16>, Vec<u16>) = (original.encode_utf16().collect(), final_text.encode_utf16().collect());
+    let prefix = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let suffix = a[prefix..].iter().rev().zip(b[prefix..].iter().rev()).take_while(|(x, y)| x == y).count();
+    if caret <= prefix {
+        caret
+    } else if caret >= a.len() - suffix {
+        (caret + b.len()).saturating_sub(a.len()).min(b.len())
+    } else {
+        b.len() - suffix
+    }
+}
+
 /// Byte offset where the sentence containing the first change starts.
 /// `original` and `final_text` are identical before it.
 fn changed_tail_start(original: &str, final_text: &str) -> usize {
@@ -1140,6 +1389,15 @@ mod tests {
         assert_eq!(&o[start..], "i has a apple");
         assert_eq!(&f[start..], "I have an apple.");
         assert_eq!(changed_tail_start("caf\u{e9} ok", "caf\u{e9} OK"), 0);
+    }
+
+    #[test]
+    fn caret_follows_the_text_around_changes() {
+        use super::moved_caret;
+        let (o, f) = ("Hi teh cat. Bye", "Hi the big cat. Bye");
+        assert_eq!(moved_caret(o, f, 2), 2); // before the change
+        assert_eq!(moved_caret(o, f, 15), 19); // at the end, after it
+        assert_eq!(moved_caret(o, f, 5), 10); // inside: the end of the change
     }
 
     #[test]

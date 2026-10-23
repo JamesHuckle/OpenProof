@@ -64,6 +64,32 @@ pub fn split_sentences(text: &str) -> Vec<Sentence> {
     out
 }
 
+/// Groups whole sentences into passages of about `words` words, for
+/// chunk-level highlighting and the proofreader. A blank line ends a
+/// passage early once it has half its words, so paragraphs stay together.
+pub fn chunks(text: &str, words: usize) -> Vec<Range<usize>> {
+    let words = words.max(10);
+    let mut out: Vec<Range<usize>> = Vec::new();
+    let mut current: Option<(Range<usize>, usize)> = None;
+    for s in split_sentences(text) {
+        let n = text[s.range.clone()].split_whitespace().count();
+        current = match current.take() {
+            Some((r, count)) => {
+                let paragraph = text[r.end..s.range.start].matches('\n').count() >= 2;
+                if count >= words || (paragraph && count * 2 >= words) {
+                    out.push(r);
+                    Some((s.range.clone(), n))
+                } else {
+                    Some((r.start..s.range.end, count + n))
+                }
+            }
+            None => Some((s.range.clone(), n)),
+        };
+    }
+    out.extend(current.map(|(r, _)| r));
+    out
+}
+
 fn push_sentence(text: &str, start: usize, end: usize, complete: bool, out: &mut Vec<Sentence>) {
     let slice = &text[start..end];
     let lead = slice.len() - slice.trim_start().len();
@@ -162,6 +188,18 @@ mod tests {
         // RichEdit line breaks: bare '\r', and Windows "\r\n".
         assert_eq!(texts("5\ri recieved it.\r7"), vec![("5", true), ("i recieved it.", true), ("7", false)]);
         assert_eq!(texts("One line\r\nTwo"), vec![("One line", true), ("Two", false)]);
+    }
+
+    #[test]
+    fn chunks_group_whole_sentences() {
+        let t = "One two three four. Five six seven eight. Nine ten eleven twelve.\n\nNew para here now. And more.";
+        let parts: Vec<&str> = chunks(t, 10).into_iter().map(|r| &t[r]).collect();
+        assert_eq!(parts, ["One two three four. Five six seven eight. Nine ten eleven twelve.", "New para here now. And more."]);
+        // A blank line ends a passage that already has half its words.
+        let parts: Vec<&str> = chunks(t, 16).into_iter().map(|r| &t[r]).collect();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(chunks("", 100), Vec::<Range<usize>>::new());
+        assert_eq!(chunks("just one", 100), vec![0..8]);
     }
 
     #[test]

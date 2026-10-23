@@ -189,7 +189,7 @@ fn render(hwnd: HWND, marks: &[Mark]) {
         .iter()
         .flat_map(|m| {
             let c = category_colour(m.card.category);
-            let straight = m.card.category == Category::Clarity;
+            let straight = m.card.category == Category::Clarity || m.card.chunk;
             m.rects.iter().map(move |r| (*r, (c.r(), c.g(), c.b()), straight))
         })
         .collect();

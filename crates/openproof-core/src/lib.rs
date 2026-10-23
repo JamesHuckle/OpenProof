@@ -154,11 +154,128 @@ pub struct RewriteResult {
     pub millis: u64,
 }
 
-/// User dictionary and ignored suggestions, persisted as plain text files.
+/// A passage of whole sentences and how the proofreader would have it read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Chunk {
+    /// Byte offsets into the checked text.
+    pub start: usize,
+    pub end: usize,
+    pub original: String,
+    pub proposed: String,
+    /// The sentence-by-sentence suggestions inside the passage.
+    pub ids: Vec<String>,
+    /// Proofread as a whole passage, not only sentence by sentence.
+    pub holistic: bool,
+    /// Why the whole-passage pass was not used, when it failed.
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProofreadResult {
+    pub text: String,
+    pub chunks: Vec<Chunk>,
+    pub model_error: Option<String>,
+    pub millis: u64,
+    /// Of `millis`, the time spent on the sentence-by-sentence check.
+    #[serde(default)]
+    pub check_millis: u64,
+}
+
+/// The edits that turn `result.text` into the proofreader's draft, each
+/// with its suggestion id: every word fix, except inside a sentence that
+/// has a rewrite, which wins.
+pub fn draft_edits(result: &CheckResult) -> Vec<(Edit, String)> {
+    let rewrites: Vec<&Suggestion> = result.suggestions.iter().filter(|s| s.category == Category::Clarity).collect();
+    result
+        .suggestions
+        .iter()
+        .filter(|s| s.category == Category::Clarity || !rewrites.iter().any(|r| r.start <= s.start && s.end <= r.end))
+        .map(|s| (Edit { range: s.range(), replacement: s.replacements[0].clone() }, s.id.clone()))
+        .collect()
+}
+
+/// `result.text` in passages of about `words` words, each with its
+/// sentence-by-sentence draft. With `changed_only`, just the passages that
+/// change, each narrowed to the sentences that do (chunk-level highlighting).
+pub fn chunks(result: &CheckResult, words: usize, changed_only: bool) -> Vec<Chunk> {
+    let text = &result.text;
+    let edits = draft_edits(result);
+    let sentences = text::split_sentences(text);
+    let around = |at: usize| sentences.iter().find(|s| s.range.start <= at && at <= s.range.end).map(|s| s.range.clone());
+    text::chunks(text, words)
+        .into_iter()
+        .filter_map(|c| {
+            let inside: Vec<&(Edit, String)> = edits.iter().filter(|(e, _)| c.start <= e.range.start && e.range.end <= c.end).collect();
+            if changed_only && inside.is_empty() {
+                return None;
+            }
+            let range = match (inside.iter().map(|(e, _)| e.range.start).min(), inside.iter().map(|(e, _)| e.range.end).max()) {
+                (Some(first), Some(last)) if changed_only => {
+                    around(first).map_or(first, |s| s.start).max(c.start)..around(last).map_or(last, |s| s.end).min(c.end)
+                }
+                _ => c,
+            };
+            let rebased: Vec<Edit> =
+                inside.iter().map(|(e, _)| Edit { range: e.range.start - range.start..e.range.end - range.start, replacement: e.replacement.clone() }).collect();
+            let original = text[range.clone()].to_string();
+            Some(Chunk {
+                start: range.start,
+                end: range.end,
+                proposed: diff::apply_edits(&original, &rebased),
+                original,
+                ids: inside.iter().map(|(_, id)| id.clone()).collect(),
+                holistic: false,
+                note: None,
+            })
+        })
+        .collect()
+}
+
+impl Chunk {
+    /// Just the part of the passage that changes: from the sentence with
+    /// its first change to the sentence with its last. `None` if nothing
+    /// changes.
+    pub fn narrowed(&self) -> Option<Chunk> {
+        let edits = diff::word_edits(&self.original, &self.proposed);
+        let (first, last) = (edits.first()?.range.start, edits.last()?.range.end);
+        let sentences = text::split_sentences(&self.original);
+        let around = |at: usize| sentences.iter().find(|s| s.range.start <= at && at <= s.range.end).map(|s| s.range.clone());
+        let range = around(first).map_or(first, |s| s.start)..around(last).map_or(last, |s| s.end);
+        let range = range.start.min(first)..range.end.max(last);
+        let inside: Vec<Edit> = edits
+            .iter()
+            .map(|e| Edit { range: e.range.start - range.start..e.range.end - range.start, replacement: e.replacement.clone() })
+            .collect();
+        let original = self.original[range.clone()].to_string();
+        Some(Chunk {
+            start: self.start + range.start,
+            end: self.start + range.end,
+            proposed: diff::apply_edits(&original, &inside),
+            original,
+            ids: self.ids.clone(),
+            holistic: self.holistic,
+            note: None,
+        })
+    }
+}
+
+/// User dictionary, ignored suggestions, turned-down changes and style
+/// notes, persisted as plain text files.
 #[derive(Default)]
 struct WordLists {
     words: Vec<String>,
     ignored: HashSet<String>,
+    /// (original, replacement) pairs never to suggest again.
+    rejected: HashSet<(String, String)>,
+    /// How the user likes their writing, in their words.
+    notes: Vec<String>,
+}
+
+impl WordLists {
+    fn rejects(&self, original: &str, replacement: &str) -> bool {
+        self.rejected.contains(&(original.trim().to_string(), replacement.trim().to_string()))
+    }
 }
 
 pub struct Engine {
@@ -168,6 +285,7 @@ pub struct Engine {
     lists: Mutex<WordLists>,
     cache: Mutex<HashMap<u64, Option<Vec<Edit>>>>,
     clarity_cache: Mutex<HashMap<u64, Option<String>>>,
+    passage_cache: Mutex<HashMap<u64, String>>,
 }
 
 const CACHE_LIMIT: usize = 4000;
@@ -217,6 +335,7 @@ impl Engine {
             lists: Mutex::new(lists),
             cache: Mutex::new(HashMap::new()),
             clarity_cache: Mutex::new(HashMap::new()),
+            passage_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -229,10 +348,11 @@ impl Engine {
     }
 
     /// Swaps in a new configuration (dialect, styles). The model backend is
-    /// kept; restart to change it.
+    /// kept; restart to change it. The caches stay: they are keyed by
+    /// dialect and style, so only sentences whose context changed are
+    /// checked again.
     pub fn set_config(&self, config: Config) {
         *self.config.lock().unwrap() = config;
-        self.clear_caches();
     }
 
     pub fn llm(&self) -> Option<&Arc<dyn Llm>> {
@@ -257,9 +377,9 @@ impl Engine {
             }
             lists.words.push(word.clone());
         }
-        append_line(&self.paths.dictionary(), &word)?;
-        self.clear_caches();
-        Ok(())
+        // No cache to clear: the dictionary words in a sentence are part of
+        // its cache key, so only sentences with this word are checked again.
+        append_line(&self.paths.dictionary(), &word)
     }
 
     pub fn remove_word(&self, word: &str) -> Result<(), String> {
@@ -268,9 +388,7 @@ impl Engine {
             lists.words.retain(|w| w != word);
             lists.words.clone()
         };
-        write_lines(&self.paths.dictionary(), &words)?;
-        self.clear_caches();
-        Ok(())
+        write_lines(&self.paths.dictionary(), &words)
     }
 
     /// Hides a suggestion (by id) from now on.
@@ -281,8 +399,54 @@ impl Engine {
         Ok(())
     }
 
+    /// Never suggests changing `original` to `replacement` again (the user
+    /// turned it down and asked OpenProof to remember).
+    pub fn reject(&self, original: &str, replacement: &str) -> Result<(), String> {
+        let pair = (original.trim().to_string(), replacement.trim().to_string());
+        let bad = |s: &str| s.contains(['\t', '\n', '\r']);
+        if pair.0.is_empty() || bad(&pair.0) || bad(&pair.1) {
+            return Err("not a single change".into());
+        }
+        if self.lists.lock().unwrap().rejected.insert(pair.clone()) {
+            append_line(&self.paths.rejected(), &format!("{}\t{}", pair.0, pair.1))?;
+        }
+        Ok(())
+    }
+
+    /// Reads the dictionary, ignore list, turned-down changes and style
+    /// notes again (after the user edited one of the files).
+    pub fn reload_lists(&self) {
+        *self.lists.lock().unwrap() = load_lists(&self.paths);
+    }
+
+    /// Style memory: notes on how the user likes their writing.
+    pub fn notes(&self) -> Vec<String> {
+        self.lists.lock().unwrap().notes.clone()
+    }
+
+    /// Remembers a note ("Keep my sign-off as Kind regards") for every
+    /// later proofread, rewrite and wording suggestion.
+    pub fn add_note(&self, note: &str) -> Result<(), String> {
+        let note = note.split_whitespace().collect::<Vec<_>>().join(" ");
+        if note.is_empty() {
+            return Err("empty note".into());
+        }
+        {
+            let mut lists = self.lists.lock().unwrap();
+            if lists.notes.contains(&note) {
+                return Ok(());
+            }
+            lists.notes.push(note.clone());
+        }
+        append_line(&self.paths.notes(), &note)
+    }
+
+    /// The writing style for wording suggestions, proofreading and
+    /// rewrites: the app's (or the given) style plus the user's notes.
     fn style_for(&self, req: &CheckRequest) -> String {
-        req.style.clone().unwrap_or_else(|| self.config.lock().unwrap().style_for(&req.app, &req.title))
+        let style = req.style.clone().unwrap_or_else(|| self.config.lock().unwrap().style_for(&req.app, &req.title));
+        let notes = self.notes();
+        if notes.is_empty() { style } else { format!("{} The author's preferences: {}.", style.trim(), notes.join("; ")) }
     }
 
     /// Context for word-level fixes: an explicit style or the app's own
@@ -322,6 +486,7 @@ impl Engine {
                 model_name = Some(llm.describe());
                 let protected = text::protected_spans(text);
                 let ignored = self.lists.lock().unwrap().ignored.clone();
+                let rejects = |original: &str, replacement: &str| self.lists.lock().unwrap().rejects(original, replacement);
                 let clarity = req.clarity && self.config.lock().unwrap().clarity;
                 let helpful = self.helpful_suggestions();
                 let mut budget = req.model_budget.unwrap_or(usize::MAX);
@@ -358,7 +523,7 @@ impl Engine {
                                     {
                                         let message = if looks_garbled(&fixes) { message_for(Category::Clarity) } else { "Clearer wording" };
                                         let s = Suggestion::new(text, sentence.range.clone(), vec![rewrite], message.into(), Category::Clarity, Source::Model);
-                                        if !ignored.contains(&s.id) {
+                                        if !ignored.contains(&s.id) && !rejects(&s.original, &s.replacements[0]) {
                                             clarity_suggestions.push(s);
                                         }
                                     }
@@ -377,7 +542,7 @@ impl Engine {
                                 }
                                 let category = classify(original, &e.replacement, words::is_word);
                                 let s = Suggestion::new(text, range, vec![e.replacement.clone()], message_for(category).into(), category, Source::Model);
-                                if !ignored.contains(&s.id) {
+                                if !ignored.contains(&s.id) && !rejects(&s.original, &s.replacements[0]) {
                                     suggestions.push(s);
                                 }
                             }
@@ -486,9 +651,207 @@ impl Engine {
         Ok(rewrite)
     }
 
-    fn clear_caches(&self) {
-        self.cache.lock().unwrap().clear();
-        self.clarity_cache.lock().unwrap().clear();
+    /// Applies `picked` (suggestions from `result`) and returns the new text.
+    /// The sentences they change are cached as checked, with the other
+    /// suggestions in them carried over, so checking the new text costs no
+    /// model call and the rest of the underlines stay where they are.
+    pub fn accept(&self, req: &CheckRequest, result: &CheckResult, picked: &[Suggestion]) -> String {
+        let text = &result.text;
+        let chosen: Vec<&Suggestion> = result.suggestions.iter().filter(|s| picked.contains(s)).collect();
+        let (style, fix_style) = (self.style_for(req), self.fix_style(req));
+        let dialect = self.config.lock().unwrap().dialect_name();
+        let helpful = self.helpful_suggestions();
+        let mut all = Vec::new();
+        for sentence in text::split_sentences(text) {
+            let r = sentence.range.clone();
+            let mine: Vec<&Suggestion> = chosen.iter().copied().filter(|s| r.start <= s.start && s.end <= r.end).collect();
+            if mine.is_empty() {
+                continue;
+            }
+            let old = &text[r.clone()];
+            if let Some(rewrite) = mine.iter().find(|s| s.category == Category::Clarity) {
+                // The model's own rewrite: nothing left to fix in it.
+                all.push(Edit { range: r.clone(), replacement: rewrite.replacements[0].clone() });
+                self.seed_clean(req, &rewrite.replacements[0]);
+                continue;
+            }
+            let accepted: Vec<Edit> = mine.iter().map(|s| Edit { range: s.start - r.start..s.end - r.start, replacement: s.replacements[0].clone() }).collect();
+            all.extend(accepted.iter().map(|e| Edit { range: e.range.start + r.start..e.range.end + r.start, replacement: e.replacement.clone() }));
+            let new = diff::apply_edits(old, &accepted);
+            if text::split_sentences(&new).len() != 1 {
+                continue; // the fix split the sentence: the next check sees it fresh
+            }
+            let cached = self.cache.lock().unwrap().get(&self.correction_key(old, dialect, &fix_style)).cloned().flatten();
+            if let Some(left) = cached.and_then(|edits| remaining_edits(&edits, &accepted)) {
+                let key = self.correction_key(&new, dialect, &fix_style);
+                self.cache.lock().unwrap().insert(key, Some(left));
+                let clarity = self.clarity_cache.lock().unwrap().get(&clarity_key(old, dialect, &style, helpful)).cloned();
+                if let Some(rewrite) = clarity {
+                    self.clarity_cache.lock().unwrap().insert(clarity_key(&new, dialect, &style, helpful), rewrite.filter(|w| *w != new));
+                }
+            }
+        }
+        diff::apply_edits(text, &all)
+    }
+
+    /// Records every sentence of `text` that isn't cached yet as correct:
+    /// text the user just accepted from the model needs no second look.
+    pub fn seed_clean(&self, req: &CheckRequest, text: &str) {
+        let (style, fix_style) = (self.style_for(req), self.fix_style(req));
+        let dialect = self.config.lock().unwrap().dialect_name();
+        let helpful = self.helpful_suggestions();
+        for sentence in text::split_sentences(text) {
+            let s = &text[sentence.range];
+            let key = self.correction_key(s, dialect, &fix_style);
+            self.cache.lock().unwrap().entry(key).or_insert_with(|| Some(Vec::new()));
+            self.clarity_cache.lock().unwrap().entry(clarity_key(s, dialect, &style, helpful)).or_insert(None);
+        }
+    }
+
+    /// Proofreads `req.text` passage by passage (`chunk_words` words each):
+    /// the sentence-by-sentence check first (cached, so usually instant),
+    /// then each passage of two or more sentences as a whole, in parallel,
+    /// so its sentences read well together. With an `instruction` ("more
+    /// casual", "keep the sign-off") every passage follows it.
+    pub fn proofread(&self, req: &CheckRequest, instruction: &str) -> ProofreadResult {
+        let started = Instant::now();
+        self.prefetch(req);
+        let result = self.check(&CheckRequest { only_complete: false, model_budget: None, clarity: true, ..req.clone() });
+        let check_millis = started.elapsed().as_millis() as u64;
+        let words = self.config.lock().unwrap().chunk_words;
+        let mut chunks = chunks(&result, words, false);
+        if let Some(llm) = &self.llm
+            && result.model_error.is_none()
+        {
+            std::thread::scope(|scope| {
+                let jobs: Vec<_> = chunks
+                    .iter()
+                    .map(|c| {
+                        let worth = !instruction.trim().is_empty() || text::split_sentences(&c.original).len() >= 2;
+                        let (original, draft) = (c.original.clone(), c.proposed.clone());
+                        worth.then(|| scope.spawn(move || self.proofread_passage(llm.as_ref(), req, &original, &draft, instruction)))
+                    })
+                    .collect();
+                for (c, job) in chunks.iter_mut().zip(jobs) {
+                    match job.map(|j| j.join()) {
+                        Some(Ok(Ok(passage))) => {
+                            c.proposed = passage;
+                            c.holistic = true;
+                        }
+                        Some(Ok(Err(e))) => c.note = Some(e),
+                        Some(Err(_)) => c.note = Some("the passage check failed".into()),
+                        None => {}
+                    }
+                }
+            });
+        }
+        ProofreadResult { text: result.text, chunks, model_error: result.model_error, millis: started.elapsed().as_millis() as u64, check_millis }
+    }
+
+    /// Asks the model about every sentence that isn't cached yet, several
+    /// at a time (corrections first, then wording), so a fresh text takes
+    /// about as long as its slowest sentence rather than all of them.
+    fn prefetch(&self, req: &CheckRequest) {
+        const AT_ONCE: usize = 8;
+        let Some(llm) = &self.llm else { return };
+        let text = req.text.as_str();
+        let (style, fix_style) = (self.style_for(req), self.fix_style(req));
+        let (dialect, clarity) = {
+            let c = self.config.lock().unwrap();
+            (c.dialect_name(), c.clarity)
+        };
+        let helpful = self.helpful_suggestions();
+        let sentences: Vec<(&str, bool)> = text::split_sentences(text)
+            .into_iter()
+            .map(|s| (&text[s.range], s.complete))
+            .filter(|(s, _)| s.split_whitespace().count() >= 2 && s.chars().any(char::is_alphabetic))
+            .collect();
+        let uncached: Vec<&str> = sentences.iter().map(|(s, _)| *s).filter(|s| !self.cache.lock().unwrap().contains_key(&self.correction_key(s, dialect, &fix_style))).collect();
+        for batch in uncached.chunks(AT_ONCE) {
+            std::thread::scope(|scope| {
+                for s in batch {
+                    let fix_style = &fix_style;
+                    scope.spawn(move || self.correct_sentence(llm.as_ref(), s, dialect, fix_style));
+                }
+            });
+        }
+        if !clarity {
+            return;
+        }
+        let wording: Vec<(&str, String)> = sentences
+            .iter()
+            .filter(|(s, complete)| *complete && s.split_whitespace().count() >= 5)
+            .filter(|(s, _)| !self.clarity_cache.lock().unwrap().contains_key(&clarity_key(s, dialect, &style, helpful)))
+            .filter_map(|(s, _)| {
+                let fixes = self.cache.lock().unwrap().get(&self.correction_key(s, dialect, &fix_style)).cloned()?;
+                (helpful || looks_garbled(&fixes)).then(|| (*s, diff::apply_edits(s, &fixes.unwrap_or_default())))
+            })
+            .collect();
+        for batch in wording.chunks(AT_ONCE) {
+            std::thread::scope(|scope| {
+                for (s, corrected) in batch {
+                    let style = &style;
+                    scope.spawn(move || self.clarify_sentence(llm.as_ref(), s, corrected, dialect, style, helpful));
+                }
+            });
+        }
+    }
+
+    /// One passage proofread as a whole, cached by content and context.
+    fn proofread_passage(&self, llm: &dyn Llm, req: &CheckRequest, original: &str, draft: &str, instruction: &str) -> Result<String, String> {
+        let style = self.style_for(req);
+        let dialect = self.config.lock().unwrap().dialect_name();
+        let keep = self.keep_words(original);
+        let mut h = DefaultHasher::new();
+        ("passage", original, draft, instruction.trim(), dialect, &style, &keep).hash(&mut h);
+        let key = h.finish();
+        if let Some(cached) = self.passage_cache.lock().unwrap().get(&key) {
+            return Ok(cached.clone());
+        }
+        let system = prompt::proofread_system(dialect, &style, &keep, instruction);
+        let raw = llm.complete_in(1, &system, &prompt::proofread_user(original, draft), (original.len() + 256) as u32)?;
+        let passage = self.accept_passage(original, &prompt::clean_passage(&raw), &keep, !instruction.trim().is_empty())?;
+        let mut cache = self.passage_cache.lock().unwrap();
+        if cache.len() > CACHE_LIMIT {
+            cache.clear();
+        }
+        cache.insert(key, passage.clone());
+        Ok(passage)
+    }
+
+    /// Keeps a whole-passage answer only if it is still the same passage,
+    /// then drops single changes the user turned down for good, changes to
+    /// names, numbers, URLs and code (unless an instruction asked for
+    /// bigger changes) and changes that lose a dictionary word.
+    fn accept_passage(&self, original: &str, passage: &str, keep: &[String], instructed: bool) -> Result<String, String> {
+        if passage.is_empty() {
+            return Err("the model returned nothing".into());
+        }
+        let (lo, lp) = (original.chars().count() as f32, passage.chars().count() as f32);
+        let (min, max) = if instructed { (0.2, 4.0) } else { (0.5, 1.8) };
+        if lp < lo * min || lp > lo * max + 20.0 {
+            return Err("the model changed the length too much".into());
+        }
+        if !instructed {
+            let content: Vec<String> =
+                original.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| w.chars().count() >= 4).map(str::to_lowercase).collect();
+            let lower = passage.to_lowercase();
+            if content.len() >= 3 && (content.iter().filter(|w| lower.contains(w.as_str())).count() as f32) < content.len() as f32 * 0.5 {
+                return Err("the model rewrote the passage instead of proofreading it".into());
+            }
+        }
+        let protected = text::protected_spans(original);
+        let lists = self.lists.lock().unwrap();
+        let edits: Vec<Edit> = diff::word_edits(original, passage)
+            .into_iter()
+            .filter(|e| {
+                let was = &original[e.range.clone()];
+                !lists.rejects(was, &e.replacement)
+                    && (instructed || !protected.iter().any(|p| text::overlaps(&e.range, p)))
+                    && !keep.iter().any(|w| was.contains(w.as_str()) && !e.replacement.contains(w.as_str()))
+            })
+            .collect();
+        Ok(diff::apply_edits(original, &edits))
     }
 
     /// Rewrites the whole text in the app's (or the given) style.
@@ -587,6 +950,25 @@ fn accept_clarity(original: &str, corrected: &str, rewrite: &str, helpful: bool)
     Some(rewrite.to_string())
 }
 
+/// A sentence's other edits once `accepted` are applied, moved to where
+/// they now sit. `None` when they don't line up (an accepted change that
+/// isn't one of the model's edits), so nothing wrong is cached.
+fn remaining_edits(edits: &[Edit], accepted: &[Edit]) -> Option<Vec<Edit>> {
+    let mut left = Vec::new();
+    for e in edits {
+        if accepted.contains(e) {
+            continue;
+        }
+        if accepted.iter().any(|a| text::overlaps(&a.range, &e.range)) {
+            return None;
+        }
+        let shift: isize = accepted.iter().filter(|a| a.range.end <= e.range.start).map(|a| a.replacement.len() as isize - a.range.len() as isize).sum();
+        let at = |i: usize| (i as isize + shift) as usize;
+        left.push(Edit { range: at(e.range.start)..at(e.range.end), replacement: e.replacement.clone() });
+    }
+    (left.len() + accepted.len() == edits.len()).then_some(left)
+}
+
 fn edit_distance(a: &str, b: &str) -> usize {
     let b: Vec<char> = b.chars().collect();
     let mut prev: Vec<usize> = (0..=b.len()).collect();
@@ -638,7 +1020,11 @@ fn load_lists(paths: &Paths) -> WordLists {
             .map(str::to_string)
             .collect()
     };
-    WordLists { words: read(paths.dictionary()), ignored: read(paths.ignored()).into_iter().collect() }
+    let rejected = read(paths.rejected())
+        .into_iter()
+        .filter_map(|l| l.split_once('\t').map(|(a, b)| (a.trim().to_string(), b.trim().to_string())))
+        .collect();
+    WordLists { words: read(paths.dictionary()), ignored: read(paths.ignored()).into_iter().collect(), rejected, notes: read(paths.notes()) }
 }
 
 fn append_line(path: &std::path::Path, line: &str) -> Result<(), String> {
@@ -707,6 +1093,81 @@ mod tests {
         let cached_only = CheckRequest { text: format!("{text} And teh end."), model_budget: Some(0), ..Default::default() };
         assert_eq!(engine.check(&cached_only).suggestions.len(), 3, "cache only: the new sentence waits");
         assert_eq!(llm.0.load(std::sync::atomic::Ordering::Relaxed), 3);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn accepting_a_fix_needs_no_new_model_call() {
+        use super::*;
+        let llm = Arc::new(FakeLlm(Default::default()));
+        let dir = std::env::temp_dir().join(format!("openproof-accept-{}", std::process::id()));
+        let engine = Engine::with_llm(Config { clarity: false, ..Config::default() }, Paths { root: dir.clone() }, Some(llm.clone()));
+        let req = CheckRequest::new("I saw teh cat with the big hat and teh dog. Fine here.");
+        let first = engine.check(&req);
+        assert_eq!(first.suggestions.len(), 2);
+        let calls = llm.0.load(std::sync::atomic::Ordering::Relaxed);
+        let text = engine.accept(&req, &first, &first.suggestions[..1]);
+        assert_eq!(text, "I saw the cat with the big hat and teh dog. Fine here.");
+        let again = engine.check(&CheckRequest::new(text.clone()));
+        assert_eq!(again.suggestions.iter().map(|s| (s.original.as_str(), s.replacements[0].as_str())).collect::<Vec<_>>(), [("teh", "the")]);
+        assert_eq!(&text[again.suggestions[0].range()], "teh");
+        assert_eq!(llm.0.load(std::sync::atomic::Ordering::Relaxed), calls, "the changed sentence came from the cache");
+        // Turned down for good: never suggested again.
+        engine.reject("teh", "the").unwrap();
+        assert!(engine.check(&CheckRequest::new(text)).suggestions.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Fixes "teh" sentence by sentence; proofreading a passage it joins
+    /// "Thanks. Speak soon." into one sentence.
+    struct PassageLlm;
+
+    impl super::Llm for PassageLlm {
+        fn complete(&self, system: &str, user: &str, _max_tokens: u32) -> Result<String, String> {
+            if system.starts_with("You are a careful proofreader") {
+                let draft = user.rsplit("<<<\n").next().unwrap().trim_end_matches(">>>").trim();
+                return Ok(format!("<<<\n{}\n>>>", draft.replace("Thanks. Speak soon.", "Thanks, speak soon.")));
+            }
+            Ok(user.replace("teh", "the"))
+        }
+        fn describe(&self) -> String {
+            "passage".into()
+        }
+    }
+
+    #[test]
+    fn proofreads_in_passages() {
+        use super::*;
+        let dir = std::env::temp_dir().join(format!("openproof-passage-{}", std::process::id()));
+        let config = Config { clarity: false, chunk_words: 10, ..Config::default() };
+        let engine = Engine::with_llm(config, Paths { root: dir.clone() }, Some(Arc::new(PassageLlm)));
+        // Short paragraphs join the next passage; a full one ends it.
+        let text = "Hi James, I read teh report today. It looks good to me.\n\nThanks. Speak soon.\n\nOne more thing here now.";
+        let r = engine.proofread(&CheckRequest::new(text), "");
+        let got: Vec<(&str, &str, bool)> = r.chunks.iter().map(|c| (c.original.as_str(), c.proposed.as_str(), c.holistic)).collect();
+        assert_eq!(
+            got,
+            [
+                ("Hi James, I read teh report today. It looks good to me.", "Hi James, I read the report today. It looks good to me.", true),
+                ("Thanks. Speak soon.\n\nOne more thing here now.", "Thanks, speak soon.\n\nOne more thing here now.", true),
+            ]
+        );
+        let single = engine.proofread(&CheckRequest::new("I read teh report."), "");
+        assert_eq!((single.chunks[0].proposed.as_str(), single.chunks[0].holistic), ("I read the report.", false));
+        // Chunk-level marks: only the passages that change, narrowed to their sentences.
+        let check = engine.check(&CheckRequest::new(text));
+        let marks = chunks(&check, 10, true);
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks[0].original, "Hi James, I read teh report today.");
+        assert_eq!(&text[marks[0].start..marks[0].end], marks[0].original);
+        // A passage narrowed to the sentences that change.
+        let joined = r.chunks[1].narrowed().unwrap();
+        assert_eq!((joined.original.as_str(), joined.proposed.as_str()), ("Thanks. Speak soon.", "Thanks, speak soon."));
+        assert_eq!(&text[joined.start..joined.end], joined.original);
+        assert!(single.chunks[0].narrowed().is_some() && Chunk { proposed: "x".into(), original: "x".into(), ..single.chunks[0].clone() }.narrowed().is_none());
+        // Remembered notes become part of the style.
+        engine.add_note("Keep my sign-off").unwrap();
+        assert!(engine.style_for(&CheckRequest::new("x")).ends_with("The author's preferences: Keep my sign-off."));
         let _ = std::fs::remove_dir_all(dir);
     }
 

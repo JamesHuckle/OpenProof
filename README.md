@@ -40,6 +40,9 @@ It is built to sit next to [OpenWhisper](https://github.com/JamesHuckle/OpenWhis
 - **Every sentence is checked, but nothing interrupts you.** Click into a draft and it is checked straight away; edit it anywhere and it is checked again once you pause. There are no pop-ups while you type, just the count on the badge inside the box. Click the count for every suggestion found so far.
 - **Manual trigger.** Ctrl+Alt+Q checks the focused field, or just the selection if you have one. In apps that UI Automation can't read, it falls back to copying the selection or the whole field, then restores your clipboard. The tray menu has "Check now" too.
 - **Dictionary and ignore.** "Add word" means a word is never flagged or changed again. "Ignore" hides that suggestion in that sentence for good. Both are plain text files you can edit.
+- **Chunk-level highlighting (a proofreader, not just a spell checker).** Switch it on in the tray. Instead of a mark per word, each passage of about 100 words that would change gets one mark; hover it to see the passage as a diff (struck-through red, new wording in green) and accept it in one go. Once the text settles, each passage of two or more sentences is also proofread as a whole in the background, so changes can join, reorder or tidy sentences, not only fix them one at a time.
+- **Proofread tab.** The review panel (badge or Ctrl+Alt+Q) opens on a Proofread tab in chunk mode: the whole text as diffs, passage by passage. Click any change to keep your own wording there, keep a passage as it was, or type how you want it changed ("friendlier", "keep my sign-off") and press Redo. The Suggestions tab still lists every single fix.
+- **Style memory.** Tick "Remember this for next time" and the instruction is saved to `style-notes.txt` and followed in every later proofread, rewrite and wording suggestion. When you keep your own wording, "Remember" makes OpenProof never suggest that change again (`rejected.txt`). Both are plain text files (tray: Style memory…).
 - **Per-app styles.** Each app can have its own writing style. It shapes the corrections (Slack: lowercase starts are fine) and the **Rewrite** button (Outlook: professional and warm).
 - **Works in every app.** Native Windows apps, Office, browsers and WebView apps expose their text through UI Automation. Chromium and Electron apps (T3 Code, Slack, Teams, Discord, Notion) hide it until a screen reader asks, so OpenProof asks (and asks again if Chrome switches it off). Anything that still hides its text (games, remote desktops, Java and some Qt apps) is checked from what you typed there, and fixes are pasted back only after OpenProof has selected the text and confirmed it matches. If it doesn't match, nothing changes. Ctrl+Alt+Q also works on any selection.
 - **Model fallbacks.** If the model can't load, the badge shows `!`. You can point OpenProof at any OpenAI-compatible server instead (Gemini, OpenAI, Ollama, LM Studio, a home server) with `mode = "remote"`. While that server can't be reached (offline, or a bad key), the local model answers instead and the remote is tried again a minute later.
@@ -52,7 +55,7 @@ cargo build --release                       # needs Rust; rust-toolchain.toml pi
 .\target\release\openproof.exe              # starts the tray app
 ```
 
-Tray menu: Check now · Check as I type · Start with Windows · Settings and app styles… · Dictionary… · Quit.
+Tray menu: Check now · Check as I type · Chunk-level highlighting · Start with Windows · Settings and app styles… · Dictionary… · Style memory… · Quit.
 
 Other models: `openproof setup --list`, then for example `openproof setup --model qwen3.5-2b` (smaller download, 1.2 GB). Add `--gpu` to also install the Vulkan build.
 
@@ -67,6 +70,8 @@ hotkey = "Ctrl+Alt+Q"
 default_style = "Polite, direct and easy to understand. Keep my voice."
 clarity = true                 # offer a rewrite when a whole sentence is hard to follow
 suggestions = "garbled"        # "helpful": also offer clearer, more precise wording for any sentence (a second model call; best with a hosted model)
+highlighting = "word"          # "chunk": one mark per passage, shown as a diff and accepted whole (tray: Chunk-level highlighting)
+chunk_words = 100              # words per passage in chunk mode and on the Proofread tab
 
 [llm]
 mode = "local"                 # local | remote
@@ -101,7 +106,7 @@ disabled = true                # terminals, code editors and password managers a
 2. Type anywhere. When you finish a sentence (`.` `!` `?` or Enter) and pause for about a second, OpenProof checks it:
    - **Wavy underlines** appear under mistakes: red for spelling, blue for grammar, orange for capitalisation, purple for punctuation.
    - A **thin straight teal line** under a whole sentence means it reads as garbled or confusing, and a clearer rewrite is on offer.
-   - A small **badge** at the bottom-right of the field shows the count: grey `…` checking, green `✓` no problems (fades), red number = suggestions, orange `!` the model couldn't run.
+   - A small **badge** at the bottom-right of the field shows the count: grey `…` checking, green `✓` no problems (fades), red number = suggestions, orange `!` the model couldn't run. The tick only appears once everything is checked, including the sentence you are still typing (checked after a 2.5 s pause) and the wording pass.
 3. **Hover** an underline for a moment and a card appears below it, like Grammarly's:
    - a single word shows ~~recieved~~ → **received**; a restructured phrase shows the sentence with the change marked; a clarity card shows the whole rewritten sentence;
    - **Accept** fixes just that, in place, and leaves your cursor where it was; **Ignore** hides it for good; **Add to dictionary** (spelling) means the word is never flagged again.
@@ -169,12 +174,13 @@ Harper (a rule-based checker) was used alongside the model in the first version.
 openproof check "i has a apple"            # suggestions + corrected text
 openproof check --app slack --json -       # stdin, JSON out
 openproof rewrite --style "formal" "hey can u send it"
+openproof proofread --app outlook --instruction "keep it short" -   # passages, sentence by sentence then as a whole
 openproof add-word Zoon
 openproof serve                            # API only (Linux, servers, OpenWhisper sidecar)
 openproof bench --cpu --models qwen3.5-2b,qwen3.5-0.8b
 ```
 
-The desktop app and `serve` expose `POST /v1/check`, `/v1/rewrite`, `/v1/words`, `/v1/ignore`, `GET /v1/status` and `GET /v1/underlines` on `127.0.0.1`. See [docs/openwhisper.md](docs/openwhisper.md).
+The desktop app and `serve` expose `POST /v1/check`, `/v1/rewrite`, `/v1/proofread` (passages, with an optional `instruction`), `/v1/words`, `/v1/ignore`, `/v1/notes`, `/v1/reject`, `GET /v1/status` and `GET /v1/underlines` on `127.0.0.1`. See [docs/openwhisper.md](docs/openwhisper.md).
 
 ## Platforms
 
@@ -196,7 +202,8 @@ tests/demo-chrome.ps1   visible demo in a throwaway Chrome window, optionally re
 
 - Unit tests: `cargo test`
 - End-to-end (sends real keystrokes to its own test window; waits until you're idle):
-  `powershell -File tests\e2e-windows.ps1 [-Control TextBox|RichTextBox|Wpf] [-ForceTyped]`
+  `powershell -File tests\e2e-windows.ps1 [-Control TextBox|RichTextBox|Wpf] [-ForceTyped] [-Chunk] [-Helpful]`
+  (`-Chunk -Control Wpf`: one passage mark and the Proofread tab; `-Helpful`: no tick until checking is over)
 - Snapshot of the review panel without showing it: set `OPENPROOF_REVIEW_SNAPSHOT=out.png` and run `openproof review in.json out.json`.
 
 Licence: Apache-2.0. llama.cpp (MIT), Gemma 4 and Qwen3.5 (Apache-2.0) keep their own licences. The word list in `crates/openproof-core/data` is from SCOWL/ESDB by Kevin Atkinson; see `WORDS-LICENSE.txt`.

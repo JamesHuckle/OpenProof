@@ -27,6 +27,10 @@ pub struct CardData {
     /// The sentence around the change, split at the change.
     pub before: String,
     pub after: String,
+    /// A whole passage (chunk-level highlighting): `original` and
+    /// `replacement` are the passage before and after, shown as a diff.
+    #[serde(default)]
+    pub chunk: bool,
 }
 
 impl CardData {
@@ -43,6 +47,22 @@ impl CardData {
             replacement: s.replacements.first().cloned().unwrap_or_default(),
             before: text[sentence.start..s.start].to_string(),
             after: text[s.end..sentence.end].to_string(),
+            chunk: false,
+        }
+    }
+
+    /// A card for a whole passage of changes (chunk-level highlighting).
+    pub fn from_chunk(c: &openproof_core::Chunk) -> Self {
+        let mut h = std::hash::DefaultHasher::new();
+        std::hash::Hash::hash(&(&c.original, &c.proposed), &mut h);
+        Self {
+            id: format!("chunk-{:016x}", std::hash::Hasher::finish(&h)),
+            category: Category::Style,
+            original: c.original.clone(),
+            replacement: c.proposed.clone(),
+            before: String::new(),
+            after: String::new(),
+            chunk: true,
         }
     }
 
@@ -67,6 +87,8 @@ pub enum Event {
     Accept { id: String },
     Ignore { id: String },
     Word { id: String, word: String },
+    /// "Review…" in a passage card: open the proofreader.
+    Review { id: String },
     /// The card's outer size in physical pixels (for hover tracking).
     Size { w: i32, h: i32 },
 }
@@ -75,6 +97,8 @@ pub const TITLE: &str = "OpenProof suggestion";
 /// Room around the card for its shadow, in points.
 pub const MARGIN: f32 = 10.0;
 const WIDTH: f32 = 330.0;
+/// Passage cards are wider: they show whole sentences.
+const CHUNK_WIDTH: f32 = 440.0;
 
 pub fn category_colour(c: Category) -> Color32 {
     match c {
@@ -82,7 +106,7 @@ pub fn category_colour(c: Category) -> Color32 {
         Category::Grammar => Color32::from_rgb(10, 132, 255),
         Category::Punctuation => Color32::from_rgb(175, 82, 222),
         Category::Capitalisation => Color32::from_rgb(255, 149, 0),
-        Category::Style => Color32::from_rgb(48, 176, 99),
+        Category::Style => Color32::from_rgb(88, 86, 214),
         Category::Clarity => Color32::from_rgb(0, 166, 153),
     }
 }
@@ -94,7 +118,7 @@ pub fn headline(c: Category, phrase: bool) -> &'static str {
         Category::Grammar => "Fix the grammar",
         Category::Punctuation => "Fix the punctuation",
         Category::Capitalisation => "Fix the capitalisation",
-        Category::Style => "Improve the wording",
+        Category::Style => "Proofread this passage",
         Category::Clarity => "Rewrite for clarity",
     }
 }
@@ -104,10 +128,129 @@ pub enum Choice {
     Accept,
     Ignore,
     AddWord,
+    Review,
+}
+
+/// Colours for a diff: (removed text, its tint, added text, its tint).
+fn diff_colours(dark: bool) -> (Color32, Color32, Color32, Color32) {
+    if dark {
+        (Color32::from_rgb(255, 120, 110), Color32::from_rgba_unmultiplied(255, 69, 58, 40), Color32::from_rgb(110, 220, 140), Color32::from_rgba_unmultiplied(52, 199, 89, 40))
+    } else {
+        (Color32::from_rgb(200, 40, 30), Color32::from_rgb(253, 232, 230), Color32::from_rgb(20, 130, 60), Color32::from_rgb(222, 245, 228))
+    }
+}
+
+/// Shows `original` with `edits` inline, word by word: removed text struck
+/// through in red, added text in green, the rest as it is. With `keep`
+/// (one flag per edit), each change can be clicked to switch between the
+/// new wording and the original; returns the one clicked.
+pub fn diff_view(ui: &mut egui::Ui, original: &str, edits: &[openproof_core::diff::Edit], keep: Option<&[bool]>, size: f32, dark: bool) -> Option<usize> {
+    let (red, red_bg, green, green_bg) = diff_colours(dark);
+    let plain = if dark { Color32::from_gray(225) } else { Color32::from_gray(30) };
+    let mut clicked = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let mut pos = 0;
+        for (i, e) in edits.iter().enumerate() {
+            if e.range.start < pos {
+                continue;
+            }
+            if e.range.start > pos {
+                ui.label(RichText::new(&original[pos..e.range.start]).color(plain).size(size));
+            }
+            let was = &original[e.range.clone()];
+            let on = keep.is_none_or(|k| k.get(i).copied().unwrap_or(true));
+            let sense = if keep.is_some() { egui::Sense::click() } else { egui::Sense::hover() };
+            let mut responses = Vec::new();
+            if on {
+                if !was.trim().is_empty() {
+                    responses.push(ui.add(egui::Label::new(RichText::new(was).strikethrough().color(red).background_color(red_bg).size(size)).sense(sense)));
+                }
+                if !e.replacement.is_empty() {
+                    if !was.trim().is_empty() && !was.ends_with(' ') && !e.replacement.starts_with(' ') {
+                        ui.label(RichText::new(" ").size(size));
+                    }
+                    responses.push(ui.add(egui::Label::new(RichText::new(&e.replacement).color(green).background_color(green_bg).size(size)).sense(sense)));
+                }
+            } else {
+                // Turned down: the original, dotted underneath.
+                let r = ui.add(egui::Label::new(RichText::new(was).color(plain).size(size)).sense(sense));
+                let y = r.rect.bottom() - 1.0;
+                let mut x = r.rect.left();
+                while x < r.rect.right() {
+                    ui.painter().line_segment([egui::pos2(x, y), egui::pos2((x + 2.0).min(r.rect.right()), y)], Stroke::new(1.0, red));
+                    x += 4.0;
+                }
+                responses.push(r);
+            }
+            for r in responses {
+                let r = if keep.is_some() {
+                    let tip = if on {
+                        format!("Click to keep \u{201c}{}\u{201d}", was.trim())
+                    } else {
+                        format!("Click to use \u{201c}{}\u{201d}", e.replacement.trim())
+                    };
+                    r.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand)
+                } else {
+                    r
+                };
+                if r.clicked() {
+                    clicked = Some(i);
+                }
+            }
+            pos = e.range.end;
+        }
+        if pos < original.len() {
+            ui.label(RichText::new(&original[pos..]).color(plain).size(size));
+        }
+    });
+    clicked
+}
+
+/// The body of a passage card: the passage as a diff, then Accept,
+/// Review… (the proofreader, where single changes can be turned down) and
+/// Ignore.
+fn chunk_body(ui: &mut egui::Ui, card: &CardData, dark: bool) -> Option<Choice> {
+    let weak = if dark { Color32::from_gray(150) } else { Color32::from_gray(110) };
+    let strong = if dark { Color32::from_gray(235) } else { Color32::from_gray(25) };
+    let edits = openproof_core::diff::word_edits(&card.original, &card.replacement);
+    let mut choice = None;
+    ui.horizontal(|ui| {
+        let (dot, _) = ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+        ui.painter().circle_filled(dot.center(), 4.0, category_colour(card.category));
+        let n = edits.len();
+        ui.label(RichText::new(format!("{} \u{b7} {n} change{}", headline(card.category, true), if n == 1 { "" } else { "s" })).color(weak).size(13.0));
+    });
+    ui.add_space(2.0);
+    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+        diff_view(ui, &card.original, &edits, None, 15.0, dark);
+    });
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        let accept = egui::Button::new(RichText::new("Accept").color(Color32::WHITE).strong().size(13.0))
+            .fill(Color32::from_rgb(10, 132, 255))
+            .corner_radius(CornerRadius::same(6));
+        let accept = ui.add(accept);
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("openproof-accept"), accept.rect));
+        if accept.clicked() {
+            choice = Some(Choice::Accept);
+        }
+        let review = egui::Button::new(RichText::new("Review\u{2026}").color(strong).size(13.0)).frame(false);
+        if ui.add(review).on_hover_text("Choose which changes to keep, or tell OpenProof how to change it").clicked() {
+            choice = Some(Choice::Review);
+        }
+        if ui.add(egui::Button::new(RichText::new("Ignore").color(strong).size(13.0)).frame(false)).clicked() {
+            choice = Some(Choice::Ignore);
+        }
+    });
+    choice
 }
 
 /// Draws one suggestion card body. Shared by the hover card and the review panel.
 pub fn card_body(ui: &mut egui::Ui, card: &CardData, dark: bool) -> Option<Choice> {
+    if card.chunk {
+        return chunk_body(ui, card, dark);
+    }
     let mut choice = None;
     let weak = if dark { Color32::from_gray(150) } else { Color32::from_gray(110) };
     let strong = if dark { Color32::from_gray(235) } else { Color32::from_gray(25) };
@@ -264,7 +407,7 @@ impl eframe::App for App {
             .outer_margin(Margin::same(MARGIN as i8))
             .shadow(egui::epaint::Shadow { offset: [0, 3], blur: 10, spread: 0, color: Color32::from_black_alpha(if dark { 90 } else { 40 }) })
             .show(ui, |ui| {
-                ui.set_width(WIDTH);
+                ui.set_width(if card.chunk { CHUNK_WIDTH } else { WIDTH });
                 card_body(ui, &card, dark)
             });
         if let Some(choice) = shown.inner {
@@ -272,6 +415,7 @@ impl eframe::App for App {
                 Choice::Accept => Event::Accept { id: card.id.clone() },
                 Choice::Ignore => Event::Ignore { id: card.id.clone() },
                 Choice::AddWord => Event::Word { id: card.id.clone(), word: card.original.trim().to_string() },
+                Choice::Review => Event::Review { id: card.id.clone() },
             });
             self.card = None;
             native::place(self.hwnd.load(Ordering::Relaxed), OFFSCREEN, OFFSCREEN);
@@ -302,7 +446,7 @@ pub fn run() -> Result<(), String> {
     let commands = Arc::new(Mutex::new(VecDeque::new()));
     let viewport = egui::ViewportBuilder::default()
         .with_title(TITLE)
-        .with_inner_size([WIDTH + 2.0 * MARGIN + 28.0, 150.0])
+        .with_inner_size([CHUNK_WIDTH + 2.0 * MARGIN + 28.0, 150.0])
         .with_position([OFFSCREEN as f32, OFFSCREEN as f32])
         .with_decorations(false)
         .with_transparent(true)

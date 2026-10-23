@@ -1,12 +1,20 @@
-//! The review panel: a short-lived window listing suggestions. It runs as
-//! its own process so the always-on app never loads a GUI toolkit.
+//! The review panel: a short-lived window with two tabs. It runs as its
+//! own process so the always-on app never loads a GUI toolkit.
 //!
-//! Enter accepts everything, Esc closes without changing your text.
+//! - Proofread: the whole text in passages of about 100 words, each shown
+//!   as a diff of how the proofreader would have it read. Click a change to
+//!   keep your original wording there, keep a passage as it was, or tell
+//!   OpenProof how to change it ("friendlier", "keep my sign-off") and,
+//!   optionally, remember that for next time.
+//! - Suggestions: every single mistake, accepted or ignored one by one.
+//!
+//! Enter applies, Esc closes without changing your text.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Key, Layout, Margin, RichText, Stroke, Vec2};
-use openproof_core::{CheckResult, Suggestion, diff};
+use openproof_core::{CheckResult, Chunk, ProofreadResult, Suggestion, diff};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -20,6 +28,84 @@ pub struct ReviewInput {
     pub pos: Option<[f32; 2]>,
     pub target_hwnd: isize,
     pub port: u16,
+    /// Open on the Proofread tab (chunk-level highlighting is on).
+    #[serde(default)]
+    pub proofread_first: bool,
+    /// Words per passage on the Proofread tab.
+    #[serde(default = "default_chunk_words")]
+    pub chunk_words: usize,
+    /// The passages already proofread as a whole in the background.
+    #[serde(default)]
+    pub passages: Option<ProofreadResult>,
+}
+
+fn default_chunk_words() -> usize {
+    100
+}
+
+/// Window size (logical points) for the panel: the suggestion list, or
+/// room for the passages when it opens on the Proofread tab.
+pub fn panel_size(input: &ReviewInput) -> [f32; 2] {
+    if !input.proofread_first {
+        return [440.0, panel_height(input.result.suggestions.len()) + TABS_H];
+    }
+    let text = &input.result.text;
+    let passages = openproof_core::text::chunks(text, input.chunk_words).len() as f32;
+    let lines = text.lines().map(|l| (l.chars().count() as f32 / 64.0).ceil().max(1.0)).sum::<f32>();
+    [580.0, (230.0 + TABS_H + passages * 64.0 + lines * 22.0).clamp(360.0, 700.0)]
+}
+
+/// Height of the tab bar.
+const TABS_H: f32 = 34.0;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Proofread,
+    Suggestions,
+}
+
+/// One passage on the Proofread tab and the user's choices in it.
+struct Passage {
+    chunk: Chunk,
+    edits: Vec<diff::Edit>,
+    /// Per change: use the new wording (true) or keep the original.
+    keep: Vec<bool>,
+    /// Keep the whole passage as it was.
+    skip: bool,
+    /// The user changed something here, so a later proofread result
+    /// doesn't replace it under their cursor.
+    touched: bool,
+    /// Turned-down changes that OpenProof was asked to remember.
+    remembered: HashSet<usize>,
+}
+
+impl Passage {
+    fn new(chunk: Chunk) -> Self {
+        let edits = diff::word_edits(&chunk.original, &chunk.proposed);
+        Self { keep: vec![true; edits.len()], edits, chunk, skip: false, touched: false, remembered: HashSet::new() }
+    }
+
+    /// The passage as it will be written back.
+    fn result(&self) -> String {
+        if self.skip {
+            return self.chunk.original.clone();
+        }
+        let chosen: Vec<diff::Edit> = self.edits.iter().zip(&self.keep).filter(|(_, k)| **k).map(|(e, _)| e.clone()).collect();
+        diff::apply_edits(&self.chunk.original, &chosen)
+    }
+
+    fn changes(&self) -> usize {
+        if self.skip { 0 } else { self.keep.iter().filter(|k| **k).count() }
+    }
+}
+
+/// The background proofread request on the Proofread tab.
+#[derive(Default)]
+enum Proofing {
+    #[default]
+    Idle,
+    Running,
+    Done(Result<ProofreadResult, String>),
 }
 
 #[derive(Serialize, Deserialize, Default, Debug)]
@@ -52,7 +138,21 @@ struct App {
     /// Set once the panel has had keyboard focus; losing it then closes the
     /// panel, like a menu, so it never lingers behind the app.
     had_focus: bool,
+    tab: Tab,
+    passages: Vec<Passage>,
+    proofing: Arc<Mutex<Proofing>>,
+    /// Free text guiding the proofreader ("more casual", "keep my sign-off").
+    instruction: String,
+    /// Save the instruction to the style memory when it is used.
+    remember: bool,
+    /// What happened to the last whole-passage proofread, for the footer.
+    proof_note: Option<String>,
+    /// How much taller the passages are than their scroll area (negative:
+    /// shorter), so the window can fit them.
+    overflow: f32,
 }
+
+const INSTRUCTION_ID: &str = "openproof-instruction";
 
 /// Window height (logical points) that shows every suggestion card in full,
 /// up to four before the list scrolls.
@@ -77,8 +177,12 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>, input: ReviewInput, output: Arc<Mutex<ReviewOutput>>) -> Self {
         install_style(&cc.egui_ctx);
         let n = input.result.suggestions.len();
-        Self {
+        let ready = input.passages.clone().filter(|p| p.text == input.result.text);
+        let chunks = ready.as_ref().map_or_else(|| openproof_core::chunks(&input.result, input.chunk_words, false), |p| p.chunks.clone());
+        let passages = chunks.into_iter().map(Passage::new).collect();
+        let mut app = Self {
             style: input.style.clone(),
+            tab: if input.proofread_first { Tab::Proofread } else { Tab::Suggestions },
             input,
             states: vec![State::Pending; n],
             output,
@@ -88,7 +192,200 @@ impl App {
             snapshot: std::env::var_os("OPENPROOF_REVIEW_SNAPSHOT").map(Into::into),
             frames: 0,
             had_focus: false,
+            passages,
+            proofing: Default::default(),
+            instruction: String::new(),
+            remember: false,
+            proof_note: None,
+            overflow: 0.0,
+        };
+        // The sentence-by-sentence draft shows at once; the whole-passage
+        // pass (sentences read well together) replaces it when it's back.
+        if app.snapshot.is_none() && ready.is_none() {
+            app.start_proofread(&cc.egui_ctx);
         }
+        app
+    }
+
+    /// Asks the app's engine to proofread every passage, with the
+    /// instruction if there is one.
+    fn start_proofread(&mut self, ctx: &egui::Context) {
+        let instruction = self.instruction.trim().to_string();
+        if self.remember && !instruction.is_empty() {
+            let _ = crate::server::post(self.input.port, "/v1/notes", &json!({"note": instruction}));
+            self.proof_note = Some("Remembered for next time".into());
+        }
+        if !instruction.is_empty() {
+            for p in &mut self.passages {
+                p.touched = false; // the instruction is for every passage
+            }
+        }
+        *self.proofing.lock().unwrap() = Proofing::Running;
+        let (proofing, ctx, port) = (self.proofing.clone(), ctx.clone(), self.input.port);
+        let body = json!({"text": self.input.result.text, "app": self.input.app, "title": self.input.title, "instruction": instruction});
+        std::thread::spawn(move || {
+            let r = crate::server::post(port, "/v1/proofread", &body).and_then(|v| serde_json::from_value::<ProofreadResult>(v).map_err(|e| e.to_string()));
+            *proofing.lock().unwrap() = Proofing::Done(r);
+            ctx.request_repaint();
+        });
+    }
+
+    /// Takes in a finished proofread: passages the user hasn't touched get
+    /// the new wording.
+    fn receive_proofread(&mut self) {
+        let done = {
+            let mut p = self.proofing.lock().unwrap();
+            if !matches!(*p, Proofing::Done(_)) {
+                return;
+            }
+            std::mem::take(&mut *p)
+        };
+        let Proofing::Done(result) = done else { return };
+        match result {
+            Ok(r) if r.text == self.input.result.text => {
+                for c in r.chunks {
+                    if let Some(p) = self.passages.iter_mut().find(|p| p.chunk.start == c.start && p.chunk.end == c.end && !p.touched) {
+                        *p = Passage::new(c);
+                    }
+                }
+                if let Some(e) = r.model_error {
+                    self.proof_note = Some(format!("The model could not run: {e}"));
+                }
+            }
+            Ok(_) => {}
+            Err(e) => self.proof_note = Some(format!("Couldn't proofread the passages: {e}")),
+        }
+    }
+
+    /// The text with the Proofread tab's choices applied.
+    fn proofread_text(&self) -> String {
+        let text = &self.input.result.text;
+        let mut out = String::with_capacity(text.len());
+        let mut pos = 0;
+        for p in &self.passages {
+            if p.chunk.start < pos || p.chunk.end > text.len() {
+                continue;
+            }
+            out.push_str(&text[pos..p.chunk.start]);
+            out.push_str(&p.result());
+            pos = p.chunk.end;
+        }
+        out.push_str(&text[pos..]);
+        out
+    }
+
+    fn proofread_changes(&self) -> usize {
+        self.passages.iter().map(Passage::changes).sum()
+    }
+
+    /// The Proofread tab: every passage as a diff.
+    fn proofread_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, dark: bool) {
+        let weak = if dark { Color32::from_gray(150) } else { Color32::from_gray(110) };
+        let bg = if dark { Color32::from_gray(44) } else { Color32::from_gray(246) };
+        let running = matches!(*self.proofing.lock().unwrap(), Proofing::Running);
+        let footer_h = 118.0;
+        let scroll = egui::ScrollArea::vertical().max_height((ui.available_height() - footer_h).max(80.0)).auto_shrink([false, true]).show(ui, |ui| {
+            if self.passages.is_empty() {
+                ui.add_space(8.0);
+                ui.label(RichText::new("Nothing to proofread.").weak());
+            }
+            let port = self.input.port;
+            for p in &mut self.passages {
+                Frame::new().fill(bg).corner_radius(CornerRadius::same(10)).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if p.skip || p.edits.is_empty() {
+                        let colour = if p.skip { weak } else if dark { Color32::from_gray(225) } else { Color32::from_gray(30) };
+                        ui.label(RichText::new(&p.chunk.original).color(colour).size(15.0));
+                    } else if let Some(i) = crate::card::diff_view(ui, &p.chunk.original, &p.edits, Some(&p.keep), 15.0, dark) {
+                        p.keep[i] = !p.keep[i];
+                        p.touched = true;
+                    }
+                    ui.horizontal(|ui| {
+                        let status = if p.skip {
+                            "Kept as you wrote it".to_string()
+                        } else if p.edits.is_empty() {
+                            if running && !p.chunk.holistic { "Checking\u{2026}".into() } else { "No changes".into() }
+                        } else {
+                            let n = p.changes();
+                            format!("{n} change{}", if n == 1 { "" } else { "s" })
+                        };
+                        ui.label(RichText::new(status).color(weak).size(12.0));
+                        // Passages of two or more sentences are also read as a whole.
+                        if running && !p.chunk.holistic && !p.touched && openproof_core::text::split_sentences(&p.chunk.original).len() >= 2 {
+                            ui.spinner();
+                        }
+                        if !p.edits.is_empty() {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let label = if p.skip { "Use changes" } else { "Keep original" };
+                                if ui.small_button(label).clicked() {
+                                    p.skip = !p.skip;
+                                    p.touched = true;
+                                }
+                            });
+                        }
+                    });
+                    // Changes turned down here can be remembered for good.
+                    if !p.skip {
+                        for (i, e) in p.edits.iter().enumerate() {
+                            if p.keep[i] {
+                                continue;
+                            }
+                            let was = p.chunk.original[e.range.clone()].trim().to_string();
+                            let to = e.replacement.trim().to_string();
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("Kept \u{201c}{was}\u{201d}")).color(weak).size(12.0));
+                                if p.remembered.contains(&i) {
+                                    ui.label(RichText::new("\u{2713} remembered").color(weak).size(12.0));
+                                } else if ui.small_button("Remember").on_hover_text(format!("Never suggest \u{201c}{to}\u{201d} for this again")).clicked() {
+                                    let _ = crate::server::post(port, "/v1/reject", &json!({"original": was, "replacement": to}));
+                                    p.remembered.insert(i);
+                                }
+                            });
+                        }
+                    }
+                });
+            }
+        });
+        self.overflow = scroll.content_size.y - scroll.inner_rect.height();
+        ui.separator();
+        // Guide the proofreader in your own words.
+        let mut redo = false;
+        ui.horizontal(|ui| {
+            let edit = egui::TextEdit::singleline(&mut self.instruction)
+                .id(egui::Id::unique(INSTRUCTION_ID))
+                .hint_text("Tell OpenProof how to change it, e.g. friendlier, keep my sign-off")
+                .desired_width(ui.available_width() - 70.0);
+            let r = ui.add(edit);
+            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !self.instruction.trim().is_empty() {
+                redo = true;
+            }
+            let can = !running && !self.instruction.trim().is_empty();
+            if ui.add_enabled(can, egui::Button::new("Redo")).on_hover_text("Proofread again following your instruction").clicked() {
+                redo = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.remember, RichText::new("Remember this for next time").size(12.0));
+            if running {
+                ui.spinner();
+                ui.label(RichText::new("Proofreading\u{2026}").color(weak).size(12.0));
+            } else if let Some(note) = &self.proof_note {
+                ui.label(RichText::new(note).color(weak).size(12.0));
+            }
+        });
+        if redo && !running {
+            self.start_proofread(ctx);
+        }
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let n = self.proofread_changes();
+                let primary = if n == 0 { "Done".to_string() } else { format!("Apply {n} change{}", if n == 1 { "" } else { "s" }) };
+                if ui.add(egui::Button::new(RichText::new(primary).color(Color32::WHITE).strong()).fill(ACCENT)).on_hover_text("Enter").clicked() {
+                    let t = self.proofread_text();
+                    self.finish(ctx, Some(t));
+                }
+            });
+        });
     }
 
     fn final_text(&self) -> Option<String> {
@@ -170,7 +467,7 @@ impl App {
                             self.output.lock().unwrap().words.push(word.clone());
                             let _ = crate::server::post(self.input.port, "/v1/words", &json!({"word": word}));
                         }
-                        None => {}
+                        Some(crate::card::Choice::Review) | None => {}
                     }
                 }
                 State::Accepted(k) => {
@@ -206,7 +503,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         if let Some(path) = self.snapshot.clone() {
             self.frames += 1;
-            if self.frames == 4 {
+            if self.frames == 8 {
                 let ctx2 = ctx.clone();
                 ctx.request_screenshot(move |image| {
                     let _ = std::fs::write(&path, crate::png::encode(image.width(), image.height(), image.as_raw()));
@@ -229,17 +526,25 @@ impl eframe::App for App {
             self.finish(&ctx, None);
             return;
         }
-        if ctx.input(|i| i.key_pressed(Key::Enter)) && !self.show_rewrite {
-            if self.accepted() == 0 {
-                self.accept_all();
-            }
-            let t = self.final_text();
+        self.receive_proofread();
+        // Enter in the instruction box proofreads again; anywhere else it applies.
+        let typing = ctx.memory(|m| m.has_focus(egui::Id::unique(INSTRUCTION_ID)));
+        if ctx.input(|i| i.key_pressed(Key::Enter)) && !self.show_rewrite && !typing {
+            let t = match self.tab {
+                Tab::Proofread => Some(self.proofread_text()),
+                Tab::Suggestions => {
+                    if self.accepted() == 0 {
+                        self.accept_all();
+                    }
+                    self.final_text()
+                }
+            };
             self.finish(&ctx, t);
             return;
         }
         let panel_bg = if dark { Color32::from_gray(30) } else { Color32::WHITE };
         let outline = if dark { Color32::from_gray(60) } else { Color32::from_gray(222) };
-        Frame::new()
+        let panel = Frame::new()
             .fill(panel_bg)
             .stroke(Stroke::new(1.0, outline))
             .corner_radius(CornerRadius::same(14))
@@ -250,11 +555,12 @@ impl eframe::App for App {
                 // Header: drag to move, close on the right.
                 let header = ui.horizontal(|ui| {
                     let total = self.input.result.suggestions.len();
-                    let title = match (total, self.pending()) {
-                        (0, _) => "Looks good".to_string(),
-                        (_, 0) => "All done".to_string(),
-                        (_, 1) => "1 suggestion".to_string(),
-                        (_, p) => format!("{p} suggestions"),
+                    let title = match (self.tab, total, self.pending()) {
+                        (Tab::Proofread, _, _) => "Proofread".to_string(),
+                        (_, 0, _) => "Looks good".to_string(),
+                        (_, _, 0) => "All done".to_string(),
+                        (_, _, 1) => "1 suggestion".to_string(),
+                        (_, _, p) => format!("{p} suggestions"),
                     };
                     ui.label(RichText::new(title).strong().size(17.0));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -268,6 +574,16 @@ impl eframe::App for App {
                 }
                 if let Some(err) = &self.input.result.model_error {
                     ui.label(RichText::new(format!("The model could not run: {err}")).weak().size(12.0));
+                }
+                // Tabs: the whole text as a diff, or the single suggestions.
+                ui.horizontal(|ui| {
+                    let n = self.input.result.suggestions.len();
+                    ui.selectable_value(&mut self.tab, Tab::Proofread, "Proofread");
+                    ui.selectable_value(&mut self.tab, Tab::Suggestions, format!("Suggestions ({n})"));
+                });
+                if self.tab == Tab::Proofread {
+                    self.proofread_tab(ui, &ctx, dark);
+                    return;
                 }
 
                 let footer_h = if self.show_rewrite { 190.0 } else { 44.0 };
@@ -310,6 +626,16 @@ impl eframe::App for App {
                     });
                 }
             });
+        // Fit the window to the passages: no empty space under a short
+        // text, more room (up to a limit) before a long one scrolls.
+        if self.tab == Tab::Proofread
+            && let Some(window) = ctx.input(|i| i.viewport().inner_rect)
+        {
+            let want = (panel.response.rect.bottom() + 12.0 + self.overflow.max(0.0)).clamp(300.0, 700.0);
+            if (window.height() - want).abs() > 3.0 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(window.width(), want)));
+            }
+        }
     }
 }
 
@@ -418,10 +744,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let input: ReviewInput =
         serde_json::from_str(&std::fs::read_to_string(input_path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let output = Arc::new(Mutex::new(ReviewOutput::default()));
-    let height = panel_height(input.result.suggestions.len());
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("OpenProof")
-        .with_inner_size([440.0, height])
+        .with_inner_size(panel_size(&input))
         .with_decorations(false)
         .with_transparent(true)
         .with_always_on_top()

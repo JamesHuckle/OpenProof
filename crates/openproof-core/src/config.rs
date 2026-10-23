@@ -21,6 +21,12 @@ pub struct Config {
     /// several mistakes) or "helpful" (any sentence a clearer, more precise
     /// wording would improve; costs a second model call per sentence).
     pub suggestions: String,
+    /// How suggestions are shown: "word" (an underline per mistake, accepted
+    /// one by one) or "chunk" (one mark per passage of about `chunk_words`
+    /// words, shown as a before-and-after diff and accepted as a whole).
+    pub highlighting: String,
+    /// Words per passage in chunk-level highlighting and the proofreader.
+    pub chunk_words: usize,
     pub llm: LlmConfig,
     /// Per-application overrides, matched in order.
     #[serde(rename = "app")]
@@ -85,6 +91,8 @@ impl Default for Config {
             default_style: "Polite, direct and easy to understand. Keep my voice.".into(),
             clarity: true,
             suggestions: "garbled".into(),
+            highlighting: "word".into(),
+            chunk_words: 100,
             llm: LlmConfig::default(),
             apps: default_apps(),
         }
@@ -165,6 +173,11 @@ impl Config {
             .map_or_else(|| self.default_style.clone(), |p| p.style.clone())
     }
 
+    /// Chunk-level highlighting: passages, not single words.
+    pub fn chunk_mode(&self) -> bool {
+        self.highlighting.eq_ignore_ascii_case("chunk")
+    }
+
     pub fn dialect_name(&self) -> &'static str {
         match self.dialect.to_lowercase().as_str() {
             "american" | "us" | "en-us" => "American",
@@ -210,6 +223,14 @@ impl Paths {
     }
     pub fn ignored(&self) -> PathBuf {
         self.root.join("ignored.txt")
+    }
+    /// Style memory: notes on how the user likes their writing, one per line.
+    pub fn notes(&self) -> PathBuf {
+        self.root.join("style-notes.txt")
+    }
+    /// Changes the user turned down for good: "original<TAB>replacement".
+    pub fn rejected(&self) -> PathBuf {
+        self.root.join("rejected.txt")
     }
     pub fn models(&self) -> PathBuf {
         self.root.join("models")

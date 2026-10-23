@@ -3,6 +3,9 @@
 //!
 //! POST /v1/check    CheckRequest  -> CheckResult
 //! POST /v1/rewrite  CheckRequest  -> RewriteResult
+//! POST /v1/proofread  CheckRequest + {"instruction": ".."} -> ProofreadResult
+//! POST /v1/notes    {"note": ".."}  remembers a style note; GET lists them
+//! POST /v1/reject   {"original": "..", "replacement": ".."}  never suggests it again
 //! POST /v1/words    {"word": ".."}  adds to the dictionary
 //! POST /v1/ignore   {"id": ".."}    hides a suggestion
 //! GET  /v1/status   what the desktop app last checked
@@ -90,6 +93,22 @@ fn route(engine: &Engine, method: &Method, url: &str, body: &str) -> (u16, Value
                 Err(e) => (503, json!({"error": e})),
             },
             Err(e) => (400, json!({"error": e.to_string()})),
+        },
+        (Method::Post, "/v1/proofread") => match serde_json::from_str::<CheckRequest>(body) {
+            Ok(req) => {
+                let instruction = parse(body).ok().and_then(|v| v["instruction"].as_str().map(str::to_string)).unwrap_or_default();
+                (200, serde_json::to_value(engine.proofread(&req, &instruction)).unwrap())
+            }
+            Err(e) => (400, json!({"error": e.to_string()})),
+        },
+        (Method::Get, "/v1/notes") => (200, json!({"notes": engine.notes()})),
+        (Method::Post, "/v1/notes") => match parse(body).and_then(|v| engine.add_note(v["note"].as_str().unwrap_or(""))) {
+            Ok(()) => (200, json!({"ok": true})),
+            Err(e) => (400, json!({"error": e})),
+        },
+        (Method::Post, "/v1/reject") => match parse(body).and_then(|v| engine.reject(v["original"].as_str().unwrap_or(""), v["replacement"].as_str().unwrap_or(""))) {
+            Ok(()) => (200, json!({"ok": true})),
+            Err(e) => (400, json!({"error": e})),
         },
         (Method::Post, "/v1/words") => match parse(body).and_then(|v| engine.add_word(v["word"].as_str().unwrap_or(""))) {
             Ok(()) => (200, json!({"ok": true})),

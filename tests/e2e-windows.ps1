@@ -31,8 +31,19 @@ param(
     # A long prefilled WPF text box (TextPattern, so it gets underlines)
     # scrolled line by line by the box itself, with no input: the underline
     # must stay on its word. Skips the review step.
-    [switch]$Scroll
+    [switch]$Scroll,
+    # Chunk-level highlighting: one mark per passage (needs -Control Wpf
+    # for underlines), reviewed and applied from the Proofread tab.
+    [switch]$Chunk,
+    # Clearer-wording suggestions on (a second pass per sentence), typing a
+    # correct text whose last sentence has no full stop: the green tick must
+    # not show until both passes and the unfinished sentence are checked.
+    # Skips the review step.
+    [switch]$Helpful
 )
+if ($Helpful) {
+    $Text = 'The meeting is on Thursday at the office. Please bring the signed contract with you'
+}
 if ($Scroll) {
     $Control = 'Wpf'; $Prefill = [switch]$true
     $Text = ((1..5) + @('i recieved you''re email yesterday.') + (7..30)) -join "`n"
@@ -140,6 +151,8 @@ $server = (Join-Path $realHome 'runtime\cpu\llama-server.exe').Replace('\', '/')
 @"
 auto_check = true
 hotkey = "Ctrl+Alt+Shift+F9"
+highlighting = "$(if ($Chunk) { 'chunk' } else { 'word' })"
+suggestions = "$(if ($Helpful) { 'helpful' } else { 'garbled' })"
 app = []
 
 [llm]
@@ -192,14 +205,37 @@ try {
     $deadline = (Get-Date).AddSeconds($TimeoutSec)
     $badge = ''
     $seen = ''
+    $states = @()
+    $settledSince = $null
     while ((Get-Date) -lt $deadline) {
         $badge = (Invoke-RestMethod "$api/v1/status" -TimeoutSec 5).badge
-        if ($badge -ne $seen) { Write-Host "badge: $badge"; $seen = $badge }
-        if ($badge -like 'Issues*') { break }
-        Start-Sleep -Milliseconds 250
+        if ($badge -ne $seen) { Write-Host "badge: $badge"; $seen = $badge; $states += $badge; $settledSince = Get-Date }
+        # Nothing is typed meanwhile, so a tick followed by more checking was a false promise.
+        if ($states -contains 'Clean' -and $badge -eq 'Checking') { throw "the badge showed a tick, then went on checking ($($states -join ' -> '))" }
+        if ($Helpful) {
+            # Wait until the checking is over and the badge has kept still for 6 s.
+            if ($badge -and $badge -ne 'Checking' -and $states.Count -gt 0 -and ((Get-Date) - $settledSince).TotalSeconds -ge 6) { break }
+        } elseif ($badge -like 'Issues*') { break }
+        Start-Sleep -Milliseconds 100
     }
-    Write-Host "badge after typing: $badge"
+    Write-Host "badge after typing: $badge ($($states -join ' -> '))"
+    if ($Helpful) {
+        if ($badge -eq 'Checking' -or $badge -eq 'Error') { throw "checking did not finish (badge=$badge)" }
+        $result = 'PASS'
+        return
+    }
     if ($badge -notlike 'Issues*') { throw "auto-check did not flag issues (badge=$badge)" }
+    if ($Chunk -and $Control -eq 'Wpf') {
+        # One mark for the whole sentence, not one per word.
+        $deadline = (Get-Date).AddSeconds(10)
+        while ($true) {
+            $marks = @(Invoke-RestMethod "$api/v1/underlines" -TimeoutSec 5)
+            if ($marks.Count -eq 1 -and $marks[0].original.Trim() -eq $Text.Trim()) { break }
+            if ((Get-Date) -gt $deadline) { throw "expected one passage mark over the sentence, got: $(($marks | ForEach-Object { $_.original }) -join ' | ')" }
+            Start-Sleep -Milliseconds 200
+        }
+        Write-Host "one passage mark: '$($marks[0].original)'"
+    }
 
     # The badge sits inside the visible part of the text box.
     Start-Sleep -Milliseconds 300
@@ -292,7 +328,9 @@ try {
         Start-Sleep -Milliseconds 200
     }
     Write-Host "text box now: '$final'"
-    $clip = [Windows.Forms.Clipboard]::GetText()
+    # Pasted fixes put the clipboard back a moment after the paste.
+    $clipDeadline = (Get-Date).AddSeconds(2)
+    do { $clip = [Windows.Forms.Clipboard]::GetText(); if ($clip -eq $sentinel) { break }; Start-Sleep -Milliseconds 100 } while ((Get-Date) -lt $clipDeadline)
     if ($Expected -notcontains $final) { throw "unexpected text: '$final'" }
     if ($clip -ne $sentinel) { throw "clipboard not restored: '$clip'" }
     $result = 'PASS'
