@@ -26,7 +26,19 @@ struct Tok<'a> {
 }
 
 fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '\'' || c == '\u{2019}' || c == '_'
+    c.is_alphanumeric() || matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{02bc}' | '_')
+}
+
+/// Curly and straight quotes are the same mark; the model's preference for
+/// one over the other is never worth a suggestion ("King’s" vs "King's").
+fn fold_quotes(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '\u{2018}' | '\u{2019}' | '\u{02bc}' | '\u{2032}' => '\'',
+            '\u{201c}' | '\u{201d}' | '\u{2033}' => '"',
+            c => c,
+        })
+        .collect()
 }
 
 fn tokenize(s: &str) -> Vec<Tok<'_>> {
@@ -70,8 +82,8 @@ fn next_is_word(s: &str, i: usize) -> bool {
 pub fn word_edits(original: &str, corrected: &str) -> Vec<Edit> {
     let a = tokenize(original);
     let b = tokenize(corrected);
-    let a_txt: Vec<&str> = a.iter().map(|t| t.text).collect();
-    let b_txt: Vec<&str> = b.iter().map(|t| t.text).collect();
+    let a_txt: Vec<String> = a.iter().map(|t| fold_quotes(t.text)).collect();
+    let b_txt: Vec<String> = b.iter().map(|t| fold_quotes(t.text)).collect();
     let ops = capture_diff_slices(Algorithm::Patience, &a_txt, &b_txt);
 
     // Group consecutive non-equal ops, allowing single-space equal tokens
@@ -139,7 +151,7 @@ fn split_word_by_word(original: &str, edits: Vec<Edit>) -> Vec<Edit> {
         // (index of last token, edit, minor)
         let mut cur: Option<(usize, Edit, bool)> = None;
         for (i, (x, y)) in ta.iter().zip(&tb).enumerate() {
-            if x.text == y.text {
+            if fold_quotes(x.text) == fold_quotes(y.text) {
                 continue;
             }
             let minor = is_minor(x.text, y.text);
@@ -315,5 +327,12 @@ mod tests {
         assert_eq!(apply_edits(o, &edits), c);
         assert_eq!((&o[edits[0].range.clone()], edits[0].replacement.as_str()), ("the the", "the"));
         assert!(word_edits("Same text here.", "Same  text here.").is_empty());
+    }
+
+    #[test]
+    fn ignores_curly_versus_straight_quotes() {
+        assert!(word_edits("King’s Cross isn’t far.", "King's Cross isn't far.").is_empty());
+        assert!(word_edits("She said “hi” and ‘bye’.", "She said \"hi\" and 'bye'.").is_empty());
+        assert_eq!(show("i went to King’s Cross", "I went to King's Cross."), vec![("i".into(), "I".into()), ("Cross".into(), "Cross.".into())]);
     }
 }
