@@ -279,7 +279,7 @@ impl Uia {
 
     /// A text range covering UTF-16 offsets `start..end` of the field,
     /// checked to hold `expect`.
-    fn range_at(&self, element: &IUIAutomationElement, start: usize, end: usize, expect: &str) -> Option<IUIAutomationTextRange> {
+    pub fn range_at(&self, element: &IUIAutomationElement, start: usize, end: usize, expect: &str) -> Option<IUIAutomationTextRange> {
         unsafe {
             let tp = element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).ok()?;
             let range = tp.DocumentRange().ok()?;
@@ -296,11 +296,11 @@ impl Uia {
         }
     }
 
-    /// Screen rectangles (one per line) of the text at UTF-16 offsets
-    /// `start..end`, for drawing underlines.
-    pub fn text_rects(&self, element: &IUIAutomationElement, start: usize, end: usize, expect: &str) -> Vec<RECT> {
+    /// Screen rectangles (one per line) of a text range, for drawing
+    /// underlines. Finding the range is the slow part; keep it and ask again
+    /// as the field scrolls.
+    pub fn range_rects(&self, range: &IUIAutomationTextRange) -> Vec<RECT> {
         use windows::Win32::System::Ole::{SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetUBound, SafeArrayUnaccessData};
-        let Some(range) = self.range_at(element, start, end, expect) else { return Vec::new() };
         let mut out = Vec::new();
         unsafe {
             let Ok(arr) = range.GetBoundingRectangles() else { return out };

@@ -1,0 +1,107 @@
+{
+  "cases": "C:\\Users\\james\\Documents\\code\\OpenProof\\bench\\clarity.jsonl",
+  "models": [
+    {
+      "backend": "remote https://generativelanguage.googleapis.com/v1beta/openai reasoning=minimal",
+      "gen_tok_per_s": 0.0,
+      "load_ms": 1,
+      "mean_ms": 1339.2857666015625,
+      "misses": [
+        [
+          "The report it is that needs we to finish by the Friday it.",
+          "[clarity] The report needs to be finished by Friday."
+        ],
+        [
+          "Can you the thing send me which was talked yesterday about?",
+          "[clarity] Could you send me the thing we talked about yesterday?"
+        ],
+        [
+          "Meeting moved because the because client not and so we Thursday instead.",
+          "[clarity] (no rewrite)"
+        ],
+        [
+          "Her said that the project which no one know it when finish.",
+          "[clarity] She said that no one knows when the project will finish."
+        ],
+        [
+          "If you can't not come then don't tell me not to not wait.",
+          "[clarity] (no rewrite)"
+        ],
+        [
+          "The dog the cat the mouse chased bit ran away.",
+          "[clarity] (no rewrite)"
+        ],
+        [
+          "Booking confirmed for table four people restaurant at seven but no, eight.",
+          "[clarity] Booking confirmed for a table for four at seven — actually, make that eight."
+        ],
+        [
+          "We should of went their early but traffic was being the reason why late.",
+          "[clarity] We should have gone there early, but the traffic made us late."
+        ],
+        [
+          "I am wanting for knowing if the delivery has been arrive already to the office or not yet.",
+          "[clarity] I want to know if the delivery has arrived at the office yet."
+        ],
+        [
+          "Thanks for help me yesterday with the computer it now is working again good.",
+          "[clarity] (no rewrite)"
+        ],
+        [
+          "The launch went good but the users they was not finding where is the button for signing.",
+          "[clarity] The launch went well, but users couldn't find the sign-up button."
+        ],
+        [
+          "Is it possible for you to me call back when free you are?",
+          "[clarity] (no rewrite)"
+        ],
+        [
+          "My laptop which I bought it last year from the shop near the station which closed now is broken the screen.",
+          "[clarity] The screen on the laptop I bought last year from the shop near the station, which is now closed, is broken."
+        ],
+        [
+          "Can we push the deadline because the data which is from the client late is and we no time.",
+          "[clarity] (no rewrite)"
+        ],
+        [
+          "I don't know nothing about what nobody said in that meeting never.",
+          "[clarity] (no rewrite)"
+        ],
+        [
+          "The thing with the stuff about the other thing is done now mostly except the bits.",
+          "[clarity] (no rewrite)"
+        ],
+        [
+          "Price going up next month so buy now or later more expensive it will.",
+          "[clarity] Prices are going up next month, so buy now or it will be more expensive later."
+        ],
+        [
+          "Robot arm calibrate needs before the demo or the ball it drop.",
+          "[clarity] The robot arm needs calibrating before the demo or it will drop the ball."
+        ]
+      ],
+      "model": "gemini-3.5-flash",
+      "p95_ms": 2030,
+      "private_mb": null,
+      "prompt_tok_per_s": 0.0,
+      "score": {
+        "clarity_false": 0,
+        "clarity_flagged": 10,
+        "clean": 10,
+        "errors": 0,
+        "false_positives": 0,
+        "fixed": 0,
+        "nonsense": 18
+      },
+      "size_mb": 0,
+      "usage": {
+        "generated_ms": 0.0,
+        "generated_tokens": 0,
+        "prompt_ms": 0.0,
+        "prompt_tokens": 0,
+        "requests": 0
+      },
+      "working_set_mb": null
+    }
+  ]
+}

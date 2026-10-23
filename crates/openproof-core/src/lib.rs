@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use config::{Config, Paths};
 use diff::Edit;
-use llm::{LocalLlm, LocalLlmSettings, Llm, RemoteLlm};
+use llm::{FallbackLlm, LocalLlm, LocalLlmSettings, Llm, RemoteLlm};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -175,26 +175,35 @@ const CACHE_LIMIT: usize = 4000;
 impl Engine {
     /// Builds the engine with the model backend described by `config.llm`.
     pub fn from_config(config: Config, paths: Paths) -> Self {
+        let local = || {
+            let _ = std::fs::create_dir_all(paths.logs());
+            LocalLlm::new(LocalLlmSettings {
+                server: paths.server_path(&config.llm),
+                model: paths.model_path(&config.llm.model),
+                gpu: config.llm.gpu,
+                threads: config.llm.threads,
+                ctx: config.llm.ctx,
+                idle_unload: Duration::from_secs(config.llm.idle_unload_secs.max(10)),
+                log_file: Some(paths.logs().join("llama-server.log")),
+                extra_args: config.llm.extra_args.clone(),
+            })
+        };
         let llm: Option<Arc<dyn Llm>> = match config.llm.mode.as_str() {
             "off" => None,
-            "remote" => Some(Arc::new(RemoteLlm::new(
-                &config.llm.endpoint,
-                &config.llm.remote_model,
-                std::env::var(&config.llm.api_key_env).ok(),
-            ))),
-            _ => {
-                let _ = std::fs::create_dir_all(paths.logs());
-                Some(LocalLlm::new(LocalLlmSettings {
-                    server: paths.server_path(&config.llm),
-                    model: paths.model_path(&config.llm.model),
-                    gpu: config.llm.gpu,
-                    threads: config.llm.threads,
-                    ctx: config.llm.ctx,
-                    idle_unload: Duration::from_secs(config.llm.idle_unload_secs.max(10)),
-                    log_file: Some(paths.logs().join("llama-server.log")),
-                    extra_args: config.llm.extra_args.clone(),
-                }))
+            "remote" => {
+                let remote = RemoteLlm::new(
+                    &config.llm.endpoint,
+                    &config.llm.remote_model,
+                    std::env::var(&config.llm.api_key_env).ok(),
+                    &config.llm.reasoning_effort,
+                );
+                if config.llm.offline_fallback && paths.model_path(&config.llm.model).exists() {
+                    Some(Arc::new(FallbackLlm::new(remote, local())))
+                } else {
+                    Some(Arc::new(remote))
+                }
             }
+            _ => Some(local()),
         };
         Self::with_llm(config, paths, llm)
     }

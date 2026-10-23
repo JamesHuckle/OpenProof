@@ -1,0 +1,45 @@
+{"input": "Look like you are booked in for Wednesday, looking forward to seeing you!", "expected": ["Looks like you are booked in for Wednesday, looking forward to seeing you!", "Looks like you're booked in for Wednesday, looking forward to seeing you!", "Looks like you are booked in for Wednesday; looking forward to seeing you!", "Looks like you are booked in for Wednesday. Looking forward to seeing you!", "It looks like you are booked in for Wednesday, looking forward to seeing you!", "It looks like you are booked in for Wednesday; looking forward to seeing you!"], "tags": ["agreement", "dropped-subject"]}
+{"input": "Sound like a plan, see you on Friday.", "expected": ["Sounds like a plan, see you on Friday.", "Sounds like a plan; see you on Friday.", "Sounds like a plan. See you on Friday."], "tags": ["agreement", "dropped-subject"]}
+{"input": "Seem like the parcel got lost in the post.", "expected": ["Seems like the parcel got lost in the post.", "It seems like the parcel got lost in the post.", "It seems the parcel got lost in the post."], "tags": ["agreement", "dropped-subject"]}
+{"input": "Thank for getting back to me so quickly.", "expected": ["Thanks for getting back to me so quickly.", "Thank you for getting back to me so quickly."], "tags": ["missing-word"]}
+{"input": "Hope your well and had a good weekend.", "expected": ["Hope you're well and had a good weekend.", "Hope you are well and had a good weekend.", "I hope you're well and had a good weekend."], "tags": ["homophone"]}
+{"input": "We should of booked the room earlier.", "expected": ["We should have booked the room earlier.", "We should've booked the room earlier."], "tags": ["grammar"]}
+{"input": "I'll send it over to you buy the end of the day.", "expected": ["I'll send it over to you by the end of the day."], "tags": ["homophone"]}
+{"input": "Can you let me know what time suit you best?", "expected": ["Can you let me know what time suits you best?"], "tags": ["agreement"]}
+{"input": "The invoice were sent to you last week.", "expected": ["The invoice was sent to you last week.", "The invoices were sent to you last week."], "tags": ["agreement"]}
+{"input": "Just wanted to check if you has had a chance to look at it.", "expected": ["Just wanted to check if you have had a chance to look at it.", "Just wanted to check if you've had a chance to look at it.", "I just wanted to check if you have had a chance to look at it."], "tags": ["agreement"]}
+{"input": "Look forward to hear from you.", "expected": ["Look forward to hearing from you.", "Looking forward to hearing from you.", "I look forward to hearing from you."], "tags": ["grammar"]}
+{"input": "Its been a busy week but we are nearly there.", "expected": ["It's been a busy week but we are nearly there.", "It's been a busy week, but we are nearly there.", "It's been a busy week, but we're nearly there."], "tags": ["homophone"]}
+{"input": "Could you sent me the updated version please?", "expected": ["Could you send me the updated version please?", "Could you send me the updated version, please?"], "tags": ["grammar"]}
+{"input": "I've attach the contract for you to sign.", "expected": ["I've attached the contract for you to sign.", "I have attached the contract for you to sign."], "tags": ["grammar"]}
+{"input": "The robots is ready for the demo on Monday.", "expected": ["The robots are ready for the demo on Monday.", "The robot is ready for the demo on Monday."], "tags": ["agreement"]}
+{"input": "Do you knows if the venue has parking?", "expected": ["Do you know if the venue has parking?"], "tags": ["agreement"]}
+{"input": "Speak soon, and thank again for your help.", "expected": ["Speak soon, and thanks again for your help.", "Speak soon and thanks again for your help.", "Speak soon, and thank you again for your help."], "tags": ["missing-word"]}
+{"input": "Happy to jump on a call if that easier.", "expected": ["Happy to jump on a call if that's easier.", "Happy to jump on a call if that is easier.", "Happy to jump on a call if that's easier for you."], "tags": ["missing-word"]}
+{"input": "We was hoping to start the trial next month.", "expected": ["We were hoping to start the trial next month."], "tags": ["agreement"]}
+{"input": "Let me know when your free for a quick chat.", "expected": ["Let me know when you're free for a quick chat.", "Let me know when you are free for a quick chat."], "tags": ["homophone"]}
+{"input": "I didn't realised the meeting had moved.", "expected": ["I didn't realise the meeting had moved.", "I hadn't realised the meeting had moved."], "tags": ["grammar"]}
+{"input": "Shall we say 3pm on Thursday, does that works for you?", "expected": ["Shall we say 3pm on Thursday, does that work for you?", "Shall we say 3pm on Thursday? Does that work for you?", "Shall we say 3pm on Thursday; does that work for you?"], "tags": ["agreement"]}
+{"input": "Looking forward to seeing you their.", "expected": ["Looking forward to seeing you there."], "tags": ["homophone"]}
+{"input": "Sorry for the delay, I been really busy this week.", "expected": ["Sorry for the delay, I've been really busy this week.", "Sorry for the delay, I have been really busy this week.", "Sorry for the delay; I've been really busy this week.", "Sorry for the delay. I've been really busy this week."], "tags": ["missing-word"]}
+{"input": "Hope you has a lovely weekend!", "expected": ["Hope you have a lovely weekend!", "Hope you had a lovely weekend!"], "tags": ["agreement"]}
+{"input": "It were great to meet you yesterday.", "expected": ["It was great to meet you yesterday."], "tags": ["agreement"]}
+{"input": "Apologies, I must of missed your message.", "expected": ["Apologies, I must have missed your message.", "Apologies, I must've missed your message."], "tags": ["grammar"]}
+{"input": "Make sure you brings your ID on the day.", "expected": ["Make sure you bring your ID on the day."], "tags": ["agreement"]}
+{"input": "Let me know if their is anything else you need.", "expected": ["Let me know if there is anything else you need.", "Let me know if there's anything else you need."], "tags": ["homophone"]}
+{"input": "Glad it went well, sound like the team did a great job.", "expected": ["Glad it went well, sounds like the team did a great job.", "Glad it went well; sounds like the team did a great job.", "Glad it went well. Sounds like the team did a great job.", "Glad it went well, it sounds like the team did a great job."], "tags": ["agreement", "dropped-subject"]}
+{"input": "Apologies for the slow reply.", "expected": ["Apologies for the slow reply."], "tags": ["clean"]}
+{"input": "Looks like rain later, so bring a coat.", "expected": ["Looks like rain later, so bring a coat."], "tags": ["clean", "dropped-subject"]}
+{"input": "Sounds good, see you then!", "expected": ["Sounds good, see you then!"], "tags": ["clean", "dropped-subject"]}
+{"input": "Running a bit late, be there in 10.", "expected": ["Running a bit late, be there in 10."], "tags": ["clean", "dropped-subject"]}
+{"input": "Thanks, really appreciate it!", "expected": ["Thanks, really appreciate it!"], "tags": ["clean"]}
+{"input": "Let me know if you need anything else from me, happy to help.", "expected": ["Let me know if you need anything else from me, happy to help."], "tags": ["clean"]}
+{"input": "No worries at all, speak soon.", "expected": ["No worries at all, speak soon."], "tags": ["clean"]}
+{"input": "Happy to jump on a call if that's easier.", "expected": ["Happy to jump on a call if that's easier."], "tags": ["clean"]}
+{"input": "Shall we say 3pm on Thursday?", "expected": ["Shall we say 3pm on Thursday?"], "tags": ["clean"]}
+{"input": "Fingers crossed for tomorrow!", "expected": ["Fingers crossed for tomorrow!"], "tags": ["clean"]}
+{"input": "Will do, cheers.", "expected": ["Will do, cheers."], "tags": ["clean"]}
+{"input": "Just checking in to see how the trial is going.", "expected": ["Just checking in to see how the trial is going."], "tags": ["clean"]}
+{"input": "Great to meet you yesterday, Tony was a hit.", "expected": ["Great to meet you yesterday, Tony was a hit."], "tags": ["clean"]}
+{"input": "Keen to hear what the team thinks.", "expected": ["Keen to hear what the team thinks."], "tags": ["clean"]}
+{"input": "Got it, thanks for the heads up.", "expected": ["Got it, thanks for the heads up."], "tags": ["clean"]}

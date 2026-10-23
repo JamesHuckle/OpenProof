@@ -42,7 +42,7 @@ It is built to sit next to [OpenWhisper](https://github.com/JamesHuckle/OpenWhis
 - **Dictionary and ignore.** "Add word" means a word is never flagged or changed again. "Ignore" hides that suggestion in that sentence for good. Both are plain text files you can edit.
 - **Per-app styles.** Each app can have its own writing style. It shapes the corrections (Slack: lowercase starts are fine) and the **Rewrite** button (Outlook: professional and warm).
 - **Works in every app.** Native Windows apps, Office, browsers and WebView apps expose their text through UI Automation. Chromium and Electron apps (T3 Code, Slack, Teams, Discord, Notion) hide it until a screen reader asks, so OpenProof asks (and asks again if Chrome switches it off). Anything that still hides its text (games, remote desktops, Java and some Qt apps) is checked from what you typed there, and fixes are pasted back only after OpenProof has selected the text and confirmed it matches. If it doesn't match, nothing changes. Ctrl+Alt+Q also works on any selection.
-- **Model fallbacks.** If the model can't load, the badge shows `!`. You can point OpenProof at any OpenAI-compatible server instead (Ollama, LM Studio, a home server or OpenAI) with `mode = "remote"`.
+- **Model fallbacks.** If the model can't load, the badge shows `!`. You can point OpenProof at any OpenAI-compatible server instead (Gemini, OpenAI, Ollama, LM Studio, a home server) with `mode = "remote"`. While that server can't be reached (offline, or a bad key), the local model answers instead and the remote is tried again a minute later.
 
 ## Install (Windows)
 
@@ -72,6 +72,13 @@ mode = "local"                 # local | remote
 model = "gemma-4-E2B-it-Q4_K_M.gguf"
 gpu = false                    # Vulkan: ~25% faster on an iGPU but ~5x the private RAM
 idle_unload_secs = 600         # free the model's RAM after 10 minutes without a check
+# Remote model (see "Choosing the model"); the local model above becomes the offline fallback:
+# mode = "remote"
+# endpoint = "https://generativelanguage.googleapis.com/v1beta/openai"
+# remote_model = "gemini-3.5-flash"
+# api_key_env = "GEMINI_API_KEY"   # environment variable holding the key
+# reasoning_effort = "minimal"     # thinking costs seconds per sentence
+# offline_fallback = true
 
 [[app]]
 process = "slack"
@@ -102,6 +109,8 @@ disabled = true                # terminals, code editors and password managers a
 
 Fixes go straight back into the field and your clipboard is put back as it was. Select some text first and Ctrl+Alt+Q checks only the selection. The tray menu has Check now, Check as I type (on/off), Start with Windows, Settings and app styles, and Dictionary.
 
+Each mistake is found in the field once per check. While you scroll, the underlines move with the text about 30 times a second, without checking or searching again.
+
 Underlines need the app to say where its text is on screen. That covers native Windows apps, Office, browsers and Electron apps such as T3 Code and Slack. In apps that hide their text entirely you still get the badge and Ctrl+Alt+Q.
 
 ## Choosing the model (October 2026)
@@ -121,6 +130,21 @@ Gemma 4 E2B computes like a 2B model, but most of its file is per-layer embeddin
 
 **Clarity rewrites.** `bench/clarity.jsonl` has 18 garbled sentences and 10 clear ones. With the current prompt, Gemma 4 E2B offers a rewrite for 12 of the 18 garbled sentences ("Is it possible for you to me call back when free you are?" becomes "Could you call me back when you are free?"). It offers one for only 1 of the other 192 sentences, because the clarity question is only asked when a sentence has two or more mistakes or the fixer wanted to change it heavily. Word-level results with clarity on: 113/117 fixed, 0/75 false alarms, about 1.3-1.5 s per sentence on the laptop CPU. A few rewrites change the meaning, which is why they are only ever offered, never applied with Accept all. Results are in `bench/results/v6-*`.
 
+**Everyday messages and remote models (23 October 2026).** The sets above turned out to be too easy: Gemma 4 E2B missed "Look like you are booked in for Wednesday, looking forward to seeing you!" in a real reply. `bench/messages.jsonl` has 45 sentences from replies and chat: 30 with mistakes, many of them a verb that lost its "s" after a dropped subject ("Sound like a plan"), and 15 casual correct ones. Run through the real engine (sentence by sentence, with the guards), from this laptop:
+
+| Model | messages: fixed | messages: correct ones changed | original 182: fixed / false alarms | Per sentence (mean / p95) |
+|---|---|---|---|---|
+| Gemma 4 E2B (local CPU) | 28/30 (missed both "Look/Sound like") | 2/15 | 113/117 / 0/65 | 1.4 s / 4.8 s |
+| Gemma 4 E4B (local CPU) | 30/30 | 2/15 | 115/117 / 2/65 | 2.9 s / 8.5 s, 516 MB private RAM |
+| **Gemini 3.5 Flash** (`reasoning_effort = "minimal"`) | **30/30** | 2/15 | **116/117 / 0/65** | **0.9-1.0 s / 1.1-1.9 s** |
+| Gemini 3.1 Flash-Lite (`"none"`) | 30/30 | 4/15 | 116/117 / 3/65 (changed a product name, "Unitree R1" to "G1") | 0.65-0.85 s / 0.9-1.9 s |
+| Gemini 3.8 Flash (`"low"`; `"none"` still thinks and cut answers short) | 30/30 | 3/15 | not run | 2.4 s / 4.2 s |
+| DeepSeek V4.1 Flash 1017 via OpenRouter (`"none"`) | 29/30 (missed "Sound like a plan" in 3 of 3 runs) | 3/15 | **117/117 / 0/65** | **0.5-0.8 s / 0.8-2.3 s** |
+
+The "correct ones changed" are punctuation in casual chat: a comma splice turned into a semicolon, "heads up" to "heads-up". Gemini 3.5 Flash is the best fit for checking as you type when online, because it always caught the dropped-"s" mistakes, with Gemma 4 E2B as the offline fallback. DeepSeek V4.1 Flash is as accurate everywhere else, faster, and about a tenth of the price on OpenRouter's October 2026 list ($0.15/$0.60 per million input/output tokens, against $1.50/$9 for Gemini 3.5 Flash). Either costs well under a cent per sentence. To use it: `endpoint = "https://openrouter.ai/api/v1"`, `remote_model = "deepseek/deepseek-v4.1-flash-1017"`, `api_key_env = "OPENROUTER_API_KEY"`, `reasoning_effort = "none"`. The Gemini 3.5 Flash-Lite and `gemini-flash-lite-latest` models missed "Sound like a plan" about half the time in a quick probe. Thinking at default levels adds 2-4 s per sentence and gains nothing here. Gemini has no greedy decoding, so repeated runs differ slightly. Results are in `bench/results/v7-*`. Remote runs: `openproof bench --remote gemini-3.5-flash --reasoning minimal --key-env GEMINI_API_KEY --cases bench/messages.jsonl`.
+
+Note that in remote mode every checked sentence is sent to the endpoint.
+
 **Phone projection.** The S26 Ultra uses the Snapdragon 8 Elite Gen 5 for Galaxy. Qualcomm publishes llama.cpp (q4_0) speeds for these models on that chip (Qualcomm AI Hub cards on Hugging Face: `qualcomm/Gemma-4-E2B-it`, `qualcomm/Qwen3.5-2B` and others; Qwen3-4B stands in for Qwen3.5-4B). `bench/phone_projection.py` combines those with the tokens each sentence actually needed in our benchmark (about 24 new prompt tokens, because the instructions are cached, and 10-30 generated). The phone generates Gemma 4 E2B at about 32 tokens/s, faster than this laptop's CPU (about 18 tokens/s). These are projections, not measurements on the phone.
 
 **On RAM.** Weights are memory-mapped from disk and llama.cpp's CPU weight repacking is off, so they count as reclaimable file cache (the working set) rather than private memory. What OpenProof itself holds is about 15 MB for the idle app (it was about 95 MB when it bundled Harper), plus about 285 MB for Gemma 4 E2B while you're writing. That part is freed after 10 idle minutes. For comparison, Grammarly's desktop app used about 1.5 GB on the same laptop.
@@ -138,7 +162,7 @@ openproof serve                            # API only (Linux, servers, OpenWhisp
 openproof bench --cpu --models qwen3.5-2b,qwen3.5-0.8b
 ```
 
-The desktop app and `serve` expose `POST /v1/check`, `/v1/rewrite`, `/v1/words`, `/v1/ignore` and `GET /v1/status` on `127.0.0.1`. See [docs/openwhisper.md](docs/openwhisper.md).
+The desktop app and `serve` expose `POST /v1/check`, `/v1/rewrite`, `/v1/words`, `/v1/ignore`, `GET /v1/status` and `GET /v1/underlines` on `127.0.0.1`. See [docs/openwhisper.md](docs/openwhisper.md).
 
 ## Platforms
 

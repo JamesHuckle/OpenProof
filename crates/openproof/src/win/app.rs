@@ -24,7 +24,7 @@ use windows::core::w;
 
 use super::badge::{self, BadgeState};
 use super::input;
-use super::underline::{self, Mark};
+use super::underline::{self, Spot};
 use super::uia::{Focused, Uia, Unreadable};
 use crate::card::{CardData, Event};
 use crate::review::{ReviewInput, ReviewOutput};
@@ -523,7 +523,8 @@ impl Worker {
 
     /// Underlines every suggestion in the current field. With `now`, the
     /// field's current text: suggestions whose text has moved (typing
-    /// earlier in the field) are left out until the next check.
+    /// earlier in the field) are left out until the next check. The tracker
+    /// thread finds them on screen and keeps them in place while scrolling.
     fn draw_marks(&self, now: Option<&str>) {
         let Some((Source::Field(f), result)) = &self.last else {
             underline::hide();
@@ -533,23 +534,13 @@ impl Worker {
             underline::hide();
             return;
         }
-        // Only words in the visible part of the field: none while it is
-        // scrolled away, none drawn over the rest of the page.
-        let Some(visible) = self.visible(&f.element) else {
-            underline::hide();
-            return;
-        };
-        let inside = |r: &RECT| r.left >= visible.left - 2 && r.right <= visible.right + 2 && r.top >= visible.top - 2 && r.bottom <= visible.bottom + 2;
-        let marks: Vec<Mark> = result
+        let spots: Vec<Spot> = result
             .suggestions
             .iter()
             .filter(|s| now.is_none_or(|t| t.get(..s.end) == result.text.get(..s.end)))
-            .filter_map(|s| {
-                let rects: Vec<RECT> = self.uia.text_rects(&f.element, s.start_utf16, s.end_utf16, &s.original).into_iter().filter(inside).collect();
-                (!rects.is_empty()).then(|| Mark { rects, card: CardData::from_suggestion(&result.text, s) })
-            })
+            .map(|s| Spot { start_utf16: s.start_utf16, end_utf16: s.end_utf16, original: s.original.clone(), card: CardData::from_suggestion(&result.text, s) })
             .collect();
-        underline::set(marks);
+        underline::track(self.uia.runtime_id(&f.element), spots);
     }
 
     /// Re-checks the focused field (cached sentences are instant) and

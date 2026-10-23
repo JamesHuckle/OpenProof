@@ -30,7 +30,8 @@ pub fn split_sentences(text: &str) -> Vec<Sentence> {
     let mut i = 0;
     while i < bytes.len() {
         let c = bytes[i];
-        if c == b'\n' {
+        // RichEdit fields (WordPad, Outlook) report line breaks as a bare '\r'.
+        if c == b'\n' || c == b'\r' {
             push_sentence(text, start, i, true, &mut out);
             start = i + 1;
             i += 1;
@@ -158,6 +159,9 @@ mod tests {
                 ("Next line", false),
             ]
         );
+        // RichEdit line breaks: bare '\r', and Windows "\r\n".
+        assert_eq!(texts("5\ri recieved it.\r7"), vec![("5", true), ("i recieved it.", true), ("7", false)]);
+        assert_eq!(texts("One line\r\nTwo"), vec![("One line", true), ("Two", false)]);
     }
 
     #[test]

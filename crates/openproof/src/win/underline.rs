@@ -25,11 +25,59 @@ pub struct Mark {
     pub card: CardData,
 }
 
+/// A mistake to underline, by its place in the field's text. The tracker
+/// thread finds it on screen once and keeps it there as the field scrolls.
+#[derive(Clone, PartialEq)]
+pub struct Spot {
+    pub start_utf16: usize,
+    pub end_utf16: usize,
+    pub original: String,
+    pub card: CardData,
+}
+
+/// The mistakes to keep underlined in one field (by UI Automation runtime id).
+pub struct Tracked {
+    pub field: Vec<i32>,
+    pub spots: Vec<Spot>,
+    /// Changes whenever `field` or `spots` do.
+    pub generation: u64,
+}
+
+static TRACKED: Mutex<Option<std::sync::Arc<Tracked>>> = Mutex::new(None);
+
 const WM_APP_LINES: u32 = WM_APP + 2;
 static HWND_LINES: AtomicIsize = AtomicIsize::new(0);
 static PENDING: Mutex<Option<Vec<Mark>>> = Mutex::new(None);
 /// What is drawn now; read by the hover check on the UI thread.
 static MARKS: Mutex<Vec<Mark>> = Mutex::new(Vec::new());
+
+/// Asks the tracker to underline `spots` in `field`. Cheap when nothing
+/// changed, so the worker can call it on every poll.
+pub fn track(field: Vec<i32>, spots: Vec<Spot>) {
+    if spots.is_empty() {
+        hide();
+        return;
+    }
+    let mut tracked = TRACKED.lock().unwrap();
+    if tracked.as_ref().is_some_and(|t| t.field == field && t.spots == spots) {
+        return;
+    }
+    let generation = tracked.as_ref().map_or(1, |t| t.generation + 1);
+    *tracked = Some(std::sync::Arc::new(Tracked { field, spots, generation }));
+}
+
+/// What the tracker should underline now.
+pub fn tracked() -> Option<std::sync::Arc<Tracked>> {
+    TRACKED.lock().unwrap().clone()
+}
+
+/// Draws the tracker's marks unless the worker has moved on meanwhile.
+pub fn set_tracked(generation: u64, marks: Vec<Mark>) {
+    let tracked = TRACKED.lock().unwrap();
+    if tracked.as_ref().is_some_and(|t| t.generation == generation) {
+        set(marks);
+    }
+}
 
 struct Hover {
     /// Mark under the mouse and since when.
@@ -81,6 +129,11 @@ pub fn set(marks: Vec<Mark>) {
 }
 
 pub fn hide() {
+    let mut tracked = TRACKED.lock().unwrap();
+    if let Some(t) = tracked.as_ref().filter(|t| !t.spots.is_empty()) {
+        // Keep the generation counting up, so a stale tracker draw is refused.
+        *tracked = Some(std::sync::Arc::new(Tracked { field: Vec::new(), spots: Vec::new(), generation: t.generation + 1 }));
+    }
     set(Vec::new());
 }
 
@@ -95,6 +148,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 return LRESULT(0); // nothing moved
             }
             render(hwnd, &marks);
+            crate::server::set_underlines(serde_json::json!(marks
+                .iter()
+                .map(|m| serde_json::json!({
+                    "original": m.card.original,
+                    "rects": m.rects.iter().map(|r| [r.left, r.top, r.right, r.bottom]).collect::<Vec<_>>(),
+                    "at_ms": super::input::now_ms(),
+                }))
+                .collect::<Vec<_>>()));
             // Close the card if its mistake is gone.
             let mut hover = HOVER.lock().unwrap();
             if let Some((id, _)) = &hover.shown

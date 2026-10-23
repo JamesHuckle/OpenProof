@@ -65,31 +65,107 @@ fn chat(agent: &ureq::Agent, url: &str, api_key: Option<&str>, body: &Value) -> 
     Ok((content, v))
 }
 
-/// A remote OpenAI-compatible endpoint (OpenAI, Ollama, LM Studio, a home server).
+/// A remote OpenAI-compatible endpoint (OpenAI, Gemini, Ollama, LM Studio, a home server).
 pub struct RemoteLlm {
     pub base_url: String,
     pub model: String,
     pub api_key: Option<String>,
+    /// Sent as `reasoning_effort` when not empty.
+    pub reasoning_effort: String,
     agent: ureq::Agent,
 }
 
 impl RemoteLlm {
-    pub fn new(base_url: &str, model: &str, api_key: Option<String>) -> Self {
-        Self { base_url: base_url.trim_end_matches('/').into(), model: model.into(), api_key, agent: agent() }
+    pub fn new(base_url: &str, model: &str, api_key: Option<String>, reasoning_effort: &str) -> Self {
+        // A short deadline: a check that waits longer is no use, and an
+        // offline laptop should fall back to the local model quickly.
+        let agent = ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(3)))
+            .timeout_global(Some(Duration::from_secs(15)))
+            .http_status_as_error(false)
+            .build()
+            .into();
+        Self { base_url: base_url.trim_end_matches('/').into(), model: model.into(), api_key, reasoning_effort: reasoning_effort.trim().into(), agent }
     }
 }
 
 impl Llm for RemoteLlm {
     fn complete(&self, system: &str, user: &str, max_tokens: u32) -> Result<String, String> {
-        let body = json!({
+        let mut body = json!({
             "model": self.model,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-            "max_completion_tokens": max_tokens,
+            "temperature": 0.0,
         });
+        // Thinking tokens count against the limit; leave room for them.
+        body["max_completion_tokens"] = json!(if self.reasoning_effort == "none" { max_tokens } else { max_tokens + 1024 });
+        if !self.reasoning_effort.is_empty() {
+            body["reasoning_effort"] = json!(self.reasoning_effort);
+        }
         chat(&self.agent, &format!("{}/chat/completions", self.base_url), self.api_key.as_deref(), &body).map(|(c, _)| c)
     }
     fn describe(&self) -> String {
         format!("{} at {}", self.model, self.base_url)
+    }
+}
+
+/// A remote model with a local one behind it for when the remote can't be
+/// reached. After a failure the remote is skipped for a minute, so an
+/// offline laptop doesn't wait for a timeout on every sentence.
+pub struct FallbackLlm {
+    remote: RemoteLlm,
+    local: Arc<LocalLlm>,
+    down: Mutex<Option<(Instant, String)>>,
+}
+
+const REMOTE_RETRY: Duration = Duration::from_secs(60);
+
+impl FallbackLlm {
+    pub fn new(remote: RemoteLlm, local: Arc<LocalLlm>) -> Self {
+        Self { remote, local, down: Mutex::new(None) }
+    }
+
+    fn remote_down(&self) -> bool {
+        self.down.lock().unwrap().as_ref().is_some_and(|(at, _)| at.elapsed() < REMOTE_RETRY)
+    }
+
+    fn run(&self, call: impl Fn(&dyn Llm) -> Result<String, String>) -> Result<String, String> {
+        if !self.remote_down() {
+            match call(&self.remote) {
+                Ok(out) => {
+                    *self.down.lock().unwrap() = None;
+                    return Ok(out);
+                }
+                Err(e) => *self.down.lock().unwrap() = Some((Instant::now(), e.chars().take(120).collect())),
+            }
+        }
+        call(self.local.as_ref())
+    }
+}
+
+impl Llm for FallbackLlm {
+    fn complete(&self, system: &str, user: &str, max_tokens: u32) -> Result<String, String> {
+        self.run(|llm| llm.complete(system, user, max_tokens))
+    }
+    fn complete_in(&self, slot: u32, system: &str, user: &str, max_tokens: u32) -> Result<String, String> {
+        self.run(|llm| llm.complete_in(slot, system, user, max_tokens))
+    }
+    fn describe(&self) -> String {
+        match self.down.lock().unwrap().as_ref() {
+            Some((at, e)) if at.elapsed() < REMOTE_RETRY => format!("{} (remote unavailable: {e})", self.local.describe()),
+            _ => format!("{} (offline fallback: {})", self.remote.describe(), self.local.describe()),
+        }
+    }
+    fn unload(&self) {
+        self.local.unload();
+    }
+    fn is_loaded(&self) -> bool {
+        self.local.is_loaded()
+    }
+    /// Loads the local model only while the remote is failing.
+    fn preload(&self) {
+        if self.remote_down() {
+            self.local.preload();
+        }
     }
 }
 

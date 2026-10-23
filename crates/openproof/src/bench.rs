@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use openproof_core::config::{Config, Paths};
-use openproof_core::llm::{LocalLlm, LocalLlmSettings, Llm, Usage};
+use openproof_core::llm::{LocalLlm, LocalLlmSettings, Llm, RemoteLlm, Usage};
 use openproof_core::{Category, CheckRequest, Engine, models};
 use serde::{Deserialize, Serialize};
 
@@ -91,10 +91,24 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut out_path: Option<String> = None;
     let mut extra_args: Vec<String> = Vec::new();
     let mut ctx = 2048;
+    let mut remote_models: Vec<String> = Vec::new();
+    let mut endpoint = "https://generativelanguage.googleapis.com/v1beta/openai".to_string();
+    let mut key_env = "GEMINI_API_KEY".to_string();
+    let mut reasoning = String::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--models" => model_ids = it.next().ok_or("--models needs a list")?.split(',').map(|m| models::find(m).map_or(m.to_string(), |i| i.file.to_string())).collect(),
+            // Remote models only (e.g. gemini-3.5-flash); combine with --models for both.
+            "--remote" => {
+                remote_models = it.next().ok_or("--remote needs a list")?.split(',').map(str::to_string).collect();
+                if !args.iter().any(|a| a == "--models") {
+                    model_ids.clear();
+                }
+            }
+            "--endpoint" => endpoint = it.next().ok_or("--endpoint needs a URL")?.clone(),
+            "--key-env" => key_env = it.next().ok_or("--key-env needs a variable name")?.clone(),
+            "--reasoning" => reasoning = it.next().ok_or("--reasoning needs a value")?.clone(),
             "--cpu" => gpu = false,
             "--cases" => cases_path = it.next().ok_or("--cases needs a path")?.clone(),
             "--server-args" => extra_args = it.next().ok_or("--server-args needs a value")?.split_whitespace().map(str::to_string).collect(),
@@ -115,36 +129,48 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let bench_paths = Paths { root: scratch.clone() };
 
     let mut reports = Vec::new();
-    for file in &model_ids {
+    let targets = model_ids.iter().map(|f| (f, false)).chain(remote_models.iter().map(|m| (m, true)));
+    for (file, remote) in targets {
         let mut cfg = Config::default();
         cfg.llm.gpu = gpu;
         let model_path = paths.model_path(file);
         let size_mb = std::fs::metadata(&model_path).map(|m| m.len() / 1_000_000).unwrap_or(0);
-        let local = LocalLlm::new(LocalLlmSettings {
-            server: paths.server_path(&cfg.llm),
-            model: model_path,
-            gpu,
-            threads: cfg.llm.threads,
-            ctx,
-            idle_unload: Duration::from_secs(600),
-            log_file: Some(scratch.join(format!("{file}.log"))),
-            extra_args: extra_args.clone(),
-        });
+        let mut local = None;
         let t = Instant::now();
-        if let Err(e) = local.warm() {
-            println!("{file:<34} failed to load: {e}");
-            continue;
-        }
+        let llm: Arc<dyn Llm> = if remote {
+            Arc::new(RemoteLlm::new(&endpoint, file, std::env::var(&key_env).ok(), &reasoning))
+        } else {
+            let l = LocalLlm::new(LocalLlmSettings {
+                server: paths.server_path(&cfg.llm),
+                model: model_path,
+                gpu,
+                threads: cfg.llm.threads,
+                ctx,
+                idle_unload: Duration::from_secs(600),
+                log_file: Some(scratch.join(format!("{file}.log"))),
+                extra_args: extra_args.clone(),
+            });
+            if let Err(e) = l.warm() {
+                println!("{file:<34} failed to load: {e}");
+                continue;
+            }
+            l.take_usage();
+            local = Some(l.clone());
+            l
+        };
         let load_ms = t.elapsed().as_millis();
-        let llm: Arc<dyn Llm> = local.clone();
         let engine = Engine::with_llm(cfg, bench_paths.clone(), Some(llm));
-        local.take_usage();
         let mut score = Score::default();
         let mut times = Vec::new();
         let mut misses = Vec::new();
         for c in &cases {
             let t = Instant::now();
-            let r = engine.check(&CheckRequest::new(c.input.clone()));
+            let mut r = engine.check(&CheckRequest::new(c.input.clone()));
+            if r.model_error.is_some() && remote {
+                // Hosted APIs fail now and then (500, timeouts); failures aren't cached.
+                std::thread::sleep(Duration::from_secs(1));
+                r = engine.check(&CheckRequest::new(c.input.clone()));
+            }
             times.push(t.elapsed().as_millis());
             if let Some(e) = &r.model_error {
                 return Err(format!("{file}: {e}"));
@@ -159,9 +185,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 misses.push((c.input.clone(), r.corrected.clone()));
             }
         }
-        let usage = local.take_usage();
-        let (working_set_mb, private_mb) = local.pid().map(process_memory_mb).unwrap_or((None, None));
-        local.unload();
+        let usage = local.as_ref().map(|l| l.take_usage()).unwrap_or_default();
+        let (working_set_mb, private_mb) = local.as_ref().and_then(|l| l.pid()).map(process_memory_mb).unwrap_or((None, None));
+        if let Some(l) = &local {
+            l.unload();
+        }
         times.sort();
         let mean_ms = times.iter().sum::<u128>() as f32 / times.len().max(1) as f32;
         let p95_ms = times[(times.len() * 95 / 100).min(times.len() - 1)];
@@ -184,7 +212,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         );
         reports.push(ModelReport {
             model: file.clone(),
-            backend: if gpu { "vulkan".into() } else { "cpu".into() },
+            backend: if remote { format!("remote {endpoint} reasoning={reasoning}") } else if gpu { "vulkan".into() } else { "cpu".into() },
             size_mb,
             load_ms,
             mean_ms,

@@ -6,6 +6,7 @@
 //! POST /v1/words    {"word": ".."}  adds to the dictionary
 //! POST /v1/ignore   {"id": ".."}    hides a suggestion
 //! GET  /v1/status   what the desktop app last checked
+//! GET  /v1/underlines  the underlines on screen
 //! GET  /health
 
 use std::io::Read;
@@ -23,6 +24,13 @@ static STATUS: Mutex<Option<Value>> = Mutex::new(None);
 
 pub fn set_status(v: Value) {
     *STATUS.lock().unwrap() = Some(v);
+}
+
+/// The underlines on screen, for `GET /v1/underlines` (tests).
+static UNDERLINES: Mutex<Option<Value>> = Mutex::new(None);
+
+pub fn set_underlines(v: Value) {
+    *UNDERLINES.lock().unwrap() = Some(v);
 }
 
 /// Binds the preferred port, or the next free one, and records the port in
@@ -70,6 +78,7 @@ fn route(engine: &Engine, method: &Method, url: &str, body: &str) -> (u16, Value
     let parse = |b: &str| serde_json::from_str::<Value>(b).map_err(|e| e.to_string());
     match (method, url) {
         (Method::Get, "/v1/status") => (200, STATUS.lock().unwrap().clone().unwrap_or(json!({}))),
+        (Method::Get, "/v1/underlines") => (200, UNDERLINES.lock().unwrap().clone().unwrap_or(json!([]))),
         (Method::Get, "/health") => (200, json!({"ok": true, "model": engine.llm().map(|l| l.describe()), "loaded": engine.llm().map(|l| l.is_loaded())})),
         (Method::Post, "/v1/check") => match serde_json::from_str::<CheckRequest>(body) {
             Ok(req) => (200, serde_json::to_value(engine.check(&req)).unwrap()),

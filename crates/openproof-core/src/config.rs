@@ -44,6 +44,12 @@ pub struct LlmConfig {
     pub remote_model: String,
     /// Environment variable holding the remote API key.
     pub api_key_env: String,
+    /// `reasoning_effort` sent to the remote model ("none", "minimal",
+    /// "low"...); empty sends nothing. Thinking costs seconds per sentence.
+    pub reasoning_effort: String,
+    /// In remote mode, use the local model while the endpoint can't be
+    /// reached (offline, or a bad key).
+    pub offline_fallback: bool,
     pub threads: u32,
     /// Context window in tokens (one sentence needs a few hundred).
     pub ctx: u32,
@@ -91,6 +97,8 @@ impl Default for LlmConfig {
             endpoint: "https://api.openai.com/v1".into(),
             remote_model: "gpt-5-mini".into(),
             api_key_env: "OPENAI_API_KEY".into(),
+            reasoning_effort: String::new(),
+            offline_fallback: true,
             threads: 4,
             ctx: 2048,
             extra_args: Vec::new(),
