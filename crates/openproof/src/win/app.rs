@@ -26,6 +26,7 @@ use super::badge::{self, BadgeState};
 use super::input;
 use super::underline::{self, Spot};
 use super::uia::{Focused, Uia, Unreadable};
+use super::watchdog;
 use crate::card::{CardData, Event};
 use crate::review::{ReviewInput, ReviewOutput};
 use crate::server;
@@ -52,14 +53,62 @@ enum Source {
     Typed { hwnd: HWND, text: String },
 }
 
+const ALREADY_RUNNING: &str = "OpenProof is already running (see the tray)";
+
 pub fn run() -> Result<(), String> {
+    let key_env = Config::load(&Paths::discover().config()).unwrap_or_default().llm.api_key_env;
+    load_user_variable(&key_env);
+    // The app runs under a supervisor that starts it again if it stops.
+    if !watchdog::supervised() {
+        return watchdog::supervise(log);
+    }
+    log_panics();
     let result = run_inner();
     if let Err(e) = &result {
         let paths = Paths::discover();
         let _ = std::fs::create_dir_all(paths.logs());
         let _ = std::fs::write(paths.logs().join("openproof-error.log"), e);
+        if e == ALREADY_RUNNING {
+            std::process::exit(watchdog::EXIT_ALREADY_RUNNING);
+        }
     }
     result
+}
+
+/// Takes a variable missing from this process's environment (the API key)
+/// from the user's saved environment variables. A program started before
+/// the key was saved passes on its old environment, and OpenProof would
+/// quietly fall back to the slower offline model.
+fn load_user_variable(name: &str) {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegGetValueW};
+    if name.is_empty() || std::env::var_os(name).is_some() {
+        return;
+    }
+    let name_w = windows::core::HSTRING::from(name);
+    let mut buf = vec![0u16; 4096];
+    let mut bytes = (buf.len() * 2) as u32;
+    let ok = unsafe { RegGetValueW(HKEY_CURRENT_USER, w!("Environment"), &name_w, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, None, Some(buf.as_mut_ptr().cast()), Some(&mut bytes)) }.is_ok();
+    let value = String::from_utf16_lossy(&buf[..(bytes as usize / 2).saturating_sub(1)]);
+    if ok && !value.is_empty() {
+        // Safe: called first thing, before any other thread starts.
+        unsafe { std::env::set_var(name, value) };
+    }
+}
+
+/// Writes panics to the log. The background threads recover from them,
+/// so this is the only trace they leave.
+fn log_panics() {
+    std::panic::set_hook(Box::new(|info| {
+        let thread = std::thread::current();
+        let message = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        let at = info.location().map(|l| l.to_string()).unwrap_or_default();
+        log(&format!("panic in {} at {at}: {message}\n{}", thread.name().unwrap_or("a thread"), std::backtrace::Backtrace::force_capture()));
+    }));
 }
 
 fn run_inner() -> Result<(), String> {
@@ -72,7 +121,7 @@ fn run_inner() -> Result<(), String> {
         let name = windows::core::HSTRING::from(format!("Local\\OpenProofSingleInstance-{:x}", std::hash::Hasher::finish(&h)));
         let _mutex = CreateMutexW(None, true, &name);
         if windows::Win32::Foundation::GetLastError() == windows::Win32::Foundation::ERROR_ALREADY_EXISTS {
-            return Err("OpenProof is already running (see the tray)".into());
+            return Err(ALREADY_RUNNING.into());
         }
     }
     let config = Config::load(&paths.config()).unwrap_or_default();
@@ -95,15 +144,15 @@ fn run_inner() -> Result<(), String> {
     std::thread::Builder::new().name("openproof-track".into()).spawn(super::track::run).map_err(|e| e.to_string())?;
 
     let (tx, rx) = mpsc::channel::<Job>();
-    {
+    let worker = {
         let engine = engine.clone();
         let auto = config.auto_check;
         let tx = tx.clone();
         std::thread::Builder::new()
             .name("openproof-worker".into())
             .spawn(move || Worker::new(engine, auto, port, rx, tx).run())
-            .map_err(|e| e.to_string())?;
-    }
+            .map_err(|e| e.to_string())?
+    };
 
     // UI thread: badge window, tray icon and shortcut.
     badge::create().map_err(|e| e.to_string())?;
@@ -145,6 +194,9 @@ fn run_inner() -> Result<(), String> {
         .map_err(|e| e.to_string())?;
 
     let mut config_mtime = std::fs::metadata(paths.config()).and_then(|m| m.modified()).ok();
+    let mut monitor = watchdog::Monitor::new();
+    let mut last_watch = Instant::now();
+    let mut restart: Option<String> = None;
     unsafe {
         SetTimer(None, 1, 50, None);
         let mut msg = MSG::default();
@@ -153,6 +205,15 @@ fn run_inner() -> Result<(), String> {
             DispatchMessageW(&msg);
             if msg.message != WM_TIMER {
                 continue;
+            }
+            // A stuck or stopped checker leaves the app on screen doing
+            // nothing: quit, and the supervisor starts a fresh one.
+            if restart.is_none() && last_watch.elapsed() >= Duration::from_secs(1) {
+                last_watch = Instant::now();
+                restart = if worker.is_finished() { Some("the checker stopped".into()) } else { monitor.check() };
+                if restart.is_some() {
+                    PostQuitMessage(0);
+                }
             }
             underline::poll_hover();
             while let Ok(ev) = GlobalHotKeyEvent::receiver().try_recv() {
@@ -198,6 +259,11 @@ fn run_inner() -> Result<(), String> {
                 let _ = tx.send(Job::ReloadConfig);
             }
         }
+    }
+    if let Some(why) = restart {
+        drop(_tray); // or its icon lingers in the tray
+        log(&format!("{why}; restarting OpenProof"));
+        std::process::exit(watchdog::EXIT_RESTART);
     }
     Ok(())
 }
@@ -257,6 +323,8 @@ struct Worker {
     tx: mpsc::Sender<Job>,
     /// The review panel open now, if any.
     review: Option<OpenReview>,
+    /// Field text whose check panicked; not checked again until it changes.
+    skip: Option<String>,
 }
 
 /// A review panel waiting for the user; the worker keeps checking meanwhile.
@@ -293,7 +361,26 @@ impl Worker {
             chain: Default::default(),
             tx,
             review: None,
+            skip: None,
         }
+    }
+
+    /// Checks text, letting the watchdog know a model call may take a while.
+    fn check(&self, req: &CheckRequest) -> CheckResult {
+        watchdog::WORKER.in_model(|| self.engine.check(req))
+    }
+
+    /// After a panic (the panic hook has logged it): start afresh from
+    /// the next poll, without checking the same text again.
+    fn recover(&mut self) {
+        self.skip = self.seen.as_ref().map(|(t, _)| t.clone());
+        self.last = None;
+        self.field = None;
+        self.checked = None;
+        *self.chain.borrow_mut() = None;
+        badge::follow(None);
+        badge::hide();
+        underline::hide();
     }
 
     /// True when a job (a badge click, a shortcut) is waiting, so a long
@@ -305,34 +392,48 @@ impl Worker {
         !self.queued.is_empty()
     }
 
+    /// Runs jobs until the app quits. A panic in one job is logged and
+    /// forgotten; it never stops checking.
     fn run(mut self) {
         loop {
+            watchdog::WORKER.beat();
             let job = match self.queued.pop_front() {
                 Some(job) => Ok(job),
                 None => self.rx.recv_timeout(Duration::from_millis(150)),
             };
-            match job {
-                Ok(Job::Manual) => self.manual(),
-                Ok(Job::Review) if self.review.is_some() => {} // one panel at a time
-                Ok(Job::Review) => self.review_last(),
-                Ok(Job::ReviewClosed) => self.review_closed(),
-                Ok(Job::Card(ev)) => self.card_event(ev),
-                Ok(Job::SetAuto(on)) => {
-                    self.auto = on;
-                    if !on {
-                        badge::hide();
-                        underline::hide();
-                    }
+            if matches!(job, Err(RecvTimeoutError::Disconnected)) {
+                break;
+            }
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job {
+                Ok(job) => self.handle(job),
+                Err(_) => self.tick(),
+            }));
+            if outcome.is_err() {
+                self.recover();
+            }
+        }
+    }
+
+    fn handle(&mut self, job: Job) {
+        match job {
+            Job::Manual => self.manual(),
+            Job::Review if self.review.is_some() => {} // one panel at a time
+            Job::Review => self.review_last(),
+            Job::ReviewClosed => self.review_closed(),
+            Job::Card(ev) => self.card_event(ev),
+            Job::SetAuto(on) => {
+                self.auto = on;
+                if !on {
+                    badge::hide();
+                    underline::hide();
                 }
-                Ok(Job::ReloadConfig) => {
-                    let paths = self.engine.paths().clone();
-                    if let Ok(cfg) = Config::load(&paths.config()) {
-                        self.auto = cfg.auto_check;
-                        self.engine.set_config(cfg);
-                    }
+            }
+            Job::ReloadConfig => {
+                let paths = self.engine.paths().clone();
+                if let Ok(cfg) = Config::load(&paths.config()) {
+                    self.auto = cfg.auto_check;
+                    self.engine.set_config(cfg);
                 }
-                Err(RecvTimeoutError::Timeout) => self.tick(),
-                Err(RecvTimeoutError::Disconnected) => break,
             }
         }
     }
@@ -378,7 +479,10 @@ impl Worker {
         if cfg.profile_for(&f.process, &f.title).is_some_and(|p| p.disabled || p.auto_check == Some(false)) {
             return;
         }
-        let same_field = self.field.as_ref().is_some_and(|e| self.uia.same_element(e, &f.element));
+        if self.skip.as_ref().is_some_and(|t| *t == f.text) {
+            return;
+        }
+        let same_field =self.field.as_ref().is_some_and(|e| self.uia.same_element(e, &f.element));
         if !same_field {
             self.field = Some(f.element.clone());
             self.seen = Some((f.text.clone(), Instant::now()));
@@ -440,7 +544,7 @@ impl Worker {
         if self.engine.needs_model(&req) {
             badge::show(BadgeState::Checking, rect);
         }
-        let result = self.engine.check(&req);
+        let result = self.check(&req);
         if super::uia::foreground_process().0 == hwnd {
             badge::show(state_for(&result), typed_anchor(hwnd));
         }
@@ -465,7 +569,7 @@ impl Worker {
                 if self.engine.needs_model(&pass) && !matches!(badge::current(), BadgeState::Issues(_)) {
                     self.badge_on(BadgeState::Checking, &f);
                 }
-                let result = self.engine.check(&pass);
+                let result = self.check(&pass);
                 if !self.still_in(&element) {
                     return;
                 }
@@ -677,7 +781,7 @@ impl Worker {
             }
         };
         badge::show(BadgeState::Checking, rect);
-        let result = self.engine.check(&CheckRequest { text, app: app.clone(), title: title.clone(), ..Default::default() });
+        let result = self.check(&CheckRequest { text, app: app.clone(), title: title.clone(), ..Default::default() });
         badge::show(state_for(&result), rect);
         self.open_review(source, result, app, title, rect);
     }
@@ -691,7 +795,7 @@ impl Worker {
                 return;
             };
             let (app, title) = (super::uia::process_of(hwnd), super::uia::window_title(hwnd));
-            let result = self.engine.check(&CheckRequest { text: text.clone(), app: app.clone(), title: title.clone(), ..Default::default() });
+            let result = self.check(&CheckRequest { text: text.clone(), app: app.clone(), title: title.clone(), ..Default::default() });
             self.open_review(Source::Typed { hwnd, text }, result, app, title, typed_anchor(hwnd));
             return;
         }
@@ -704,7 +808,7 @@ impl Worker {
         // A red count was clicked: open at once with what has been found
         // (every checked sentence, from the cache), not after checking the rest.
         let model_budget = matches!(badge::current(), BadgeState::Issues(_)).then_some(0);
-        let result = self.engine.check(&CheckRequest { text: fresh.text.clone(), app: app.clone(), title: title.clone(), model_budget, ..Default::default() });
+        let result = self.check(&CheckRequest { text: fresh.text.clone(), app: app.clone(), title: title.clone(), model_budget, ..Default::default() });
         self.open_review(Source::Field(fresh), result, app, title, rect);
     }
 
@@ -765,7 +869,7 @@ impl Worker {
         if let Source::Typed { hwnd, .. } = &source
             && let Some(text) = input::typed_text(*hwnd)
         {
-            let r = self.engine.check(&CheckRequest { text: text.clone(), app: app_of(*hwnd), only_complete: true, ..Default::default() });
+            let r = self.check(&CheckRequest { text: text.clone(), app: app_of(*hwnd), only_complete: true, ..Default::default() });
             badge::show(state_for(&r), typed_anchor(*hwnd));
             self.last = Some((Source::Typed { hwnd: *hwnd, text }, r));
         }

@@ -122,11 +122,35 @@ pub fn word_edits(original: &str, corrected: &str) -> Vec<Edit> {
         let start = a.get(ar.start).map_or(original.len(), |t| t.start);
         let end = if ar.end > ar.start { a[ar.end - 1].start + a[ar.end - 1].text.len() } else { start };
         let mut edit = Edit { range: start..end, replacement: new };
-        anchor_insertion(original, &a, ar.start, &mut edit);
+        let floor = edits.last().map_or(0, |e: &Edit| e.range.end);
+        if anchor_insertion(original, &a, ar.start, floor, &mut edit) == Anchor::Previous
+            && let Some(prev) = edits.last_mut()
+        {
+            // The word to anchor to is part of the previous edit: extend that one.
+            prev.replacement = format!("{}{}{}", prev.replacement, &original[prev.range.end..edit.range.start], edit.replacement);
+            prev.range.end = edit.range.end;
+            continue;
+        }
         trim_shared_whitespace(original, &mut edit);
         edits.push(edit);
     }
-    join_restructured(original, split_word_by_word(original, edits))
+    drop_overlaps(join_restructured(original, drop_overlaps(split_word_by_word(original, edits))))
+}
+
+/// Keeps edits in order and never overlapping (the first wins), so the
+/// text between them can always be sliced. A safety net: anchoring can
+/// widen an edit onto its neighbour's word.
+fn drop_overlaps(mut edits: Vec<Edit>) -> Vec<Edit> {
+    edits.sort_by_key(|e| e.range.start);
+    let mut end = 0;
+    edits.retain(|e| {
+        let keep = e.range.start >= end;
+        if keep {
+            end = e.range.end;
+        }
+        keep
+    });
+    edits
 }
 
 /// A capitalisation or spelling fix stands on its own.
@@ -151,7 +175,9 @@ fn split_word_by_word(original: &str, edits: Vec<Edit>) -> Vec<Edit> {
         // (index of last token, edit, minor)
         let mut cur: Option<(usize, Edit, bool)> = None;
         for (i, (x, y)) in ta.iter().zip(&tb).enumerate() {
-            if fold_quotes(x.text) == fold_quotes(y.text) {
+            // Web pages report typed spaces as non-breaking ones; a change
+            // of space is never a mistake.
+            if fold_quotes(x.text) == fold_quotes(y.text) || x.kind == Kind::Space {
                 continue;
             }
             let minor = is_minor(x.text, y.text);
@@ -198,12 +224,21 @@ fn join_restructured(original: &str, edits: Vec<Edit>) -> Vec<Edit> {
     out
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Anchor {
+    Done,
+    /// The word to anchor to belongs to the previous edit.
+    Previous,
+}
+
 /// An insertion or a deletion is widened to include the previous word so
 /// it reads naturally ("to shop" -> "to the shop", "the the" -> "the").
-fn anchor_insertion(original: &str, a: &[Tok<'_>], first_tok: usize, edit: &mut Edit) {
+/// `floor` is where the previous edit ends; anchoring never reaches back
+/// past it.
+fn anchor_insertion(original: &str, a: &[Tok<'_>], first_tok: usize, floor: usize, edit: &mut Edit) -> Anchor {
     let deletion = !edit.range.is_empty() && edit.replacement.trim().is_empty();
     if !edit.range.is_empty() && !deletion {
-        return;
+        return Anchor::Done;
     }
     if deletion {
         // Swallow the whitespace before the deleted words, then anchor to the previous word.
@@ -213,22 +248,27 @@ fn anchor_insertion(original: &str, a: &[Tok<'_>], first_tok: usize, edit: &mut 
         }
         if i > 0 && a[i - 1].kind == Kind::Word {
             let start = a[i - 1].start;
+            if start < floor {
+                return Anchor::Previous;
+            }
             edit.replacement = original[start..edit.range.start].to_string();
             edit.range.start = start;
-            return;
         }
-        return;
+        return Anchor::Done;
     }
     // Prefer the previous word (and any whitespace before the insertion point).
     let mut i = first_tok;
     while i > 0 {
         i -= 1;
+        if a[i].start < floor {
+            return Anchor::Previous;
+        }
         if a[i].kind == Kind::Word {
             let start = a[i].start;
             let prefix = &original[start..edit.range.start];
             edit.replacement = format!("{prefix}{}", edit.replacement);
             edit.range.start = start;
-            return;
+            return Anchor::Done;
         }
     }
     // At sentence start: attach to the following word.
@@ -238,6 +278,7 @@ fn anchor_insertion(original: &str, a: &[Tok<'_>], first_tok: usize, edit: &mut 
         edit.replacement = format!("{}{suffix}", edit.replacement);
         edit.range.end = end;
     }
+    Anchor::Done
 }
 
 fn trim_shared_whitespace(original: &str, edit: &mut Edit) {
@@ -334,5 +375,26 @@ mod tests {
         assert!(word_edits("King’s Cross isn’t far.", "King's Cross isn't far.").is_empty());
         assert!(word_edits("She said “hi” and ‘bye’.", "She said \"hi\" and 'bye'.").is_empty());
         assert_eq!(show("i went to King’s Cross", "I went to King's Cross."), vec![("i".into(), "I".into()), ("Cross".into(), "Cross.".into())]);
+    }
+
+    #[test]
+    fn a_moved_word_next_to_a_deletion_does_not_overlap() {
+        // The model deleted " tomorow" and re-inserted it after the full
+        // stop: the insertion's anchor word is inside the deletion's edit.
+        let o = "Look like you are booked in for tomorow.\u{a0}\u{a0}Sound like a plan .";
+        let c = "Look like you ae booked in for.tomoRow.\u{a0}\u{a0}Sound like a plan .";
+        let edits = word_edits(o, c);
+        assert!(edits.windows(2).all(|w| w[0].range.end <= w[1].range.start), "{edits:?}");
+        assert_eq!(apply_edits(o, &edits), c);
+    }
+
+    #[test]
+    fn non_breaking_spaces_are_not_mistakes() {
+        let o = "Look like you are booked in for tomorow.\u{a0}\u{a0}Sound like a plan.";
+        let c = "Looks like you are booked in for tomorrow. Sounds like a plan.";
+        assert_eq!(
+            show(o, c),
+            vec![("Look".into(), "Looks".into()), ("tomorow".into(), "tomorrow".into()), ("Sound".into(), "Sounds".into())]
+        );
     }
 }

@@ -7,3 +7,4 @@ mod input;
 mod uia;
 mod track;
 mod underline;
+mod watchdog;

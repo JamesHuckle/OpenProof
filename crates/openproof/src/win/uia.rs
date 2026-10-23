@@ -446,6 +446,12 @@ pub fn wake_accessibility(hwnd: HWND) -> bool {
         return false;
     }
     unsafe {
+        // Asking sends the window a message and waits for it with no time
+        // limit: skip windows that have stopped responding.
+        use windows::Win32::UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_NULL};
+        if SendMessageTimeoutW(hwnd, WM_NULL, Default::default(), Default::default(), SMTO_ABORTIFHUNG, 1000, None).0 == 0 {
+            return false;
+        }
         let mut raw = std::ptr::null_mut();
         if AccessibleObjectFromWindow(hwnd, OBJID_CLIENT as u32, &IAccessible::IID, &mut raw).is_err() || raw.is_null() {
             return false;

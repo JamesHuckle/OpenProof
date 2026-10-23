@@ -710,6 +710,67 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A model that answers with a scripted mutation of each sentence.
+    struct MutatingLlm(std::sync::Mutex<u64>);
+
+    impl super::Llm for MutatingLlm {
+        fn complete(&self, _system: &str, user: &str, _max_tokens: u32) -> Result<String, String> {
+            let mut seed = self.0.lock().unwrap();
+            let mut next = || {
+                *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (*seed >> 33) as usize
+            };
+            let mut out: Vec<char> = user.chars().collect();
+            for _ in 0..(next() % 4 + 1) {
+                if out.is_empty() {
+                    break;
+                }
+                let i = next() % out.len();
+                let pieces = [" ", "\u{a0}", "-", ",", ".", "’", "'", "é", "😀", "the ", "s", ""];
+                match next() % 4 {
+                    0 => {
+                        out.remove(i);
+                    }
+                    1 => out.splice(i..i, pieces[next() % pieces.len()].chars()).for_each(drop),
+                    2 => out[i] = pieces[next() % pieces.len()].chars().next().unwrap_or(' '),
+                    _ => out[i] = out[i].to_uppercase().next().unwrap_or(out[i]),
+                }
+            }
+            Ok(out.into_iter().collect())
+        }
+        fn describe(&self) -> String {
+            "mutating".into()
+        }
+    }
+
+    #[test]
+    fn suggestions_stay_on_character_boundaries() {
+        use super::*;
+        let texts = [
+            "And in fact, we should look for latest releases of Flash and use that, presumably.\u{a0}",
+            "Heads\u{a0}up, the King’s Cross\u{a0}train is late.\u{a0} I’ll be there by 7pm 😀 ok?",
+            "Look like you are booked in for tomorow.\u{a0}\u{a0}Sound like a plan .",
+            "café\u{a0}au lait — “quoted” words… and ‘more’.\u{a0}Done",
+        ];
+        for seed in 0..400u64 {
+            let llm = Arc::new(MutatingLlm(std::sync::Mutex::new(seed)));
+            let dir = std::env::temp_dir().join(format!("openproof-fuzz-{}-{seed}", std::process::id()));
+            let engine = Engine::with_llm(Config::default(), Paths { root: dir.clone() }, Some(llm));
+            for text in texts {
+                for only_complete in [false, true] {
+                    let r = engine.check(&CheckRequest { text: text.into(), only_complete, ..Default::default() });
+                    for s in &r.suggestions {
+                        assert!(text.is_char_boundary(s.start) && text.is_char_boundary(s.end), "seed {seed}: {s:?}");
+                        // What the hover card shows around the mistake.
+                        let sentence = text::split_sentences(text).into_iter().find(|x| x.range.start <= s.start && s.end <= x.range.end).map_or(s.start..s.end, |x| x.range);
+                        let _ = (&text[sentence.start..s.start], &text[s.end..sentence.end]);
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
     #[test]
     fn guard_accepts_fixes_and_rejects_answers() {
         assert!(accept_correction("i recieved you're email yesterday.", "I received your email yesterday.").is_some_and(|e| !e.is_empty()));

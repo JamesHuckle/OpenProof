@@ -16,6 +16,7 @@ use windows::Win32::UI::Accessibility::{IUIAutomationElement, IUIAutomationTextR
 use super::badge::{self, BadgeState};
 use super::uia::Uia;
 use super::underline::{self, Mark, Tracked};
+use super::watchdog;
 
 /// How often the badge and underlines follow their field (about 30 times a second).
 const EVERY: Duration = Duration::from_millis(33);
@@ -82,54 +83,71 @@ impl Followed {
     }
 }
 
+/// What the tracker remembers between ticks.
+#[derive(Default)]
+struct State {
+    /// The field and the containers that clip it, looked up once.
+    chain: Option<(Vec<i32>, Vec<IUIAutomationElement>)>,
+    last_badge: Option<Option<RECT>>,
+    followed: Option<Followed>,
+}
+
 pub fn run() {
     let Ok(uia) = Uia::new() else { return };
-    // The field and the containers that clip it, looked up once.
-    let mut chain: Option<(Vec<i32>, Vec<IUIAutomationElement>)> = None;
-    let mut last_badge: Option<Option<RECT>> = None;
-    let mut followed: Option<Followed> = None;
+    let mut state = State::default();
     loop {
         std::thread::sleep(EVERY);
+        watchdog::TRACKER.beat();
+        // A panic (logged by the app's hook) only costs this tick.
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| state.step(&uia))).is_err() {
+            state = State::default();
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+}
+
+impl State {
+    fn step(&mut self, uia: &Uia) {
         let tracked = underline::tracked().filter(|t| !t.spots.is_empty());
         let badge_id = badge::following().filter(|_| badge::current() != BadgeState::Hidden);
         if badge_id.is_none() {
-            last_badge = None;
+            self.last_badge = None;
         }
         let Some(id) = tracked.as_ref().map(|t| t.field.clone()).or_else(|| badge_id.clone()) else {
-            chain = None;
-            followed = None;
-            continue;
+            self.chain = None;
+            self.followed = None;
+            return;
         };
-        let Some(el) = uia.focused_element() else { continue };
+        let Some(el) = uia.focused_element() else { return };
         if uia.runtime_id(&el) != id {
-            continue; // focus moved on; the worker hides the badge and underlines
+            return; // focus moved on; the worker hides the badge and underlines
         }
-        if chain.as_ref().is_none_or(|(cid, _)| *cid != id) {
-            chain = Some((id.clone(), uia.clip_chain(&el)));
-            last_badge = None;
+        if self.chain.as_ref().is_none_or(|(cid, _)| *cid != id) {
+            self.chain = Some((id.clone(), uia.clip_chain(&el)));
+            self.last_badge = None;
         }
-        let visible = uia.visible_rect(&el, &chain.as_ref().unwrap().1);
-        if badge_id.as_ref() == Some(&id) && last_badge != Some(visible) {
+        let visible = uia.visible_rect(&el, &self.chain.as_ref().unwrap().1);
+        if badge_id.as_ref() == Some(&id) && self.last_badge != Some(visible) {
             badge::move_to(visible);
-            last_badge = Some(visible);
+            self.last_badge = Some(visible);
         }
 
         let Some(tracked) = tracked else {
-            followed = None;
-            continue;
+            self.followed = None;
+            return;
         };
-        let f = match &mut followed {
+        let f = match &mut self.followed {
             Some(f) if f.tracked.generation == tracked.generation => {
-                let anchored = f.follow(&uia);
+                let anchored = f.follow(uia);
                 let settled = f.moved.is_some_and(|t| t.elapsed() >= SETTLE);
                 // Without an anchor, measure everything, but not on every tick.
                 if settled || !anchored && f.measured.elapsed() >= NO_ANCHOR_EVERY {
-                    f.measure_all(&uia);
+                    f.measure_all(uia);
                     f.moved = None;
                 }
                 f
             }
-            _ => followed.insert(Followed::new(&uia, &el, tracked)),
+            _ => self.followed.insert(Followed::new(uia, &el, tracked)),
         };
         underline::set_tracked(f.tracked.generation, f.marks(visible));
     }
