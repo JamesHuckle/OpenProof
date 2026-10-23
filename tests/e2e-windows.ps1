@@ -19,7 +19,10 @@ param(
     # TextBox exercises SetValue; RichTextBox exercises TextPattern selection (like Word and browsers).
     [ValidateSet('TextBox', 'RichTextBox', 'Wpf')][string]$Control = 'TextBox',
     # Pretend the app hides its text, so fixes go back through the typed-text path.
-    [switch]$ForceTyped
+    [switch]$ForceTyped,
+    # Start with the text already in the box and type nothing: the check must
+    # fire on focus alone (editing an existing draft).
+    [switch]$Prefill
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
@@ -66,6 +69,8 @@ Add-Type -AssemblyName System.Windows.Forms
 `$f.StartPosition = 'Manual'; `$f.Left = 200; `$f.Top = 200
 `$t = New-Object Windows.Forms.$Control
 `$t.Multiline = `$true; `$t.Dock = 'Fill'; `$t.Font = New-Object Drawing.Font('Segoe UI', 14)
+`$t.Text = '$(if ($Prefill) { $Text.Replace("'", "''") })'
+`$t.SelectionStart = `$t.Text.Length
 `$f.Controls.Add(`$t)
 `$timer = New-Object Windows.Forms.Timer
 `$timer.Interval = 150
@@ -131,7 +136,7 @@ try {
     [Microsoft.VisualBasic.Interaction]::AppActivate($target.Id) | Out-Null
     Start-Sleep -Milliseconds 400
     Assert-TargetInFront
-    [Windows.Forms.SendKeys]::SendWait($Text)
+    if (-not $Prefill) { [Windows.Forms.SendKeys]::SendWait($Text) }
 
     # Check-as-you-type: the badge should report issues after the pause.
     $deadline = (Get-Date).AddSeconds($TimeoutSec)
@@ -180,7 +185,8 @@ finally {
     foreach ($p in @(Get-Process openproof -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $app.Id -and $_.StartTime -gt $app.StartTime })) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
     foreach ($p in $started) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
     Start-Sleep -Milliseconds 500
-    $leftover = Get-Process llama-server -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '*OpenProof*' }
+    # Only the test's own model server; yours keeps running.
+    $leftover = Get-Process llama-server -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '*OpenProof*' -and $app -and $_.StartTime -gt $app.StartTime }
     if ($leftover) { Write-Host "llama-server still running: $($leftover.Id)"; $result = 'FAIL' } else { Write-Host 'llama-server stopped with the app' }
     $log = Join-Path $testHome 'logs\openproof.log'
     if (Test-Path $log) { Get-Content $log | ForEach-Object { Write-Host "log: $_" } }

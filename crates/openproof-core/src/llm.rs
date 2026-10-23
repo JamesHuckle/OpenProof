@@ -25,6 +25,8 @@ pub trait Llm: Send + Sync {
     fn is_loaded(&self) -> bool {
         true
     }
+    /// Loads the model ahead of the first check. Default: nothing to do.
+    fn preload(&self) {}
 }
 
 fn agent() -> ureq::Agent {
@@ -279,6 +281,10 @@ impl Llm for LocalLlm {
 
     fn is_loaded(&self) -> bool {
         self.state.lock().unwrap().is_some()
+    }
+
+    fn preload(&self) {
+        let _ = self.warm();
     }
 }
 

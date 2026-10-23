@@ -146,6 +146,9 @@ fn render(hwnd: HWND, state: BadgeState, anchor: RECT) {
         let dpi = GetDpiForWindow(hwnd).max(96);
         let size = (22 * dpi / 96) as i32;
         let margin = (6 * dpi / 96) as i32;
+        // A tall field scrolled partly out of view (a web page's text box)
+        // reports its full size: use only the part inside the app's window.
+        let anchor = visible_part(anchor);
         // Inside the field's bottom-right corner, clamped to the visible monitor.
         let mut x = anchor.right - size - margin;
         let mut y = anchor.bottom - size - margin;
@@ -170,6 +173,18 @@ fn render(hwnd: HWND, state: BadgeState, anchor: RECT) {
             SetTimer(Some(hwnd), CLEAN_HIDE_TIMER, 1800, None);
         }
     }
+}
+
+/// `anchor` clipped to the foreground window, when they overlap.
+fn visible_part(anchor: RECT) -> RECT {
+    let mut win = RECT::default();
+    unsafe {
+        if GetWindowRect(GetForegroundWindow(), &mut win).is_err() {
+            return anchor;
+        }
+    }
+    let clipped = RECT { left: anchor.left.max(win.left), top: anchor.top.max(win.top), right: anchor.right.min(win.right), bottom: anchor.bottom.min(win.bottom) };
+    if clipped.right - clipped.left >= 8 && clipped.bottom - clipped.top >= 8 { clipped } else { anchor }
 }
 
 /// Draws an anti-aliased disc with centred white text into a per-pixel

@@ -1,8 +1,9 @@
 //! The always-on desktop app: tray icon, global shortcut, check-as-you-type
 //! and applying accepted fixes back into the original app.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -13,6 +14,7 @@ use openproof_core::{CheckRequest, CheckResult, Engine, Suggestion, diff, text};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIconBuilder};
 use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::UI::Accessibility::IUIAutomationElement;
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext};
@@ -95,7 +97,7 @@ fn run_inner() -> Result<(), String> {
         let auto = config.auto_check;
         std::thread::Builder::new()
             .name("openproof-worker".into())
-            .spawn(move || Worker::new(engine, auto, port).run(rx))
+            .spawn(move || Worker::new(engine, auto, port, rx).run())
             .map_err(|e| e.to_string())?;
     }
 
@@ -235,19 +237,62 @@ struct Worker {
     last: Option<(Source, CheckResult)>,
     last_focus_poll: Instant,
     port: u16,
+    rx: mpsc::Receiver<Job>,
+    /// Jobs that arrived while a long check was running.
+    queued: VecDeque<Job>,
+    /// The focused field's text as last polled, and since when it has
+    /// looked like that.
+    seen: Option<(String, Instant)>,
+    /// The text last checked to the end, and whether that included the
+    /// unfinished last sentence.
+    checked: Option<(String, bool)>,
+    /// The readable field focused at the last poll.
+    field: Option<IUIAutomationElement>,
+}
+
+fn field_request(f: &Focused, only_complete: bool) -> CheckRequest {
+    CheckRequest { text: f.text.clone(), app: f.process.clone(), title: f.title.clone(), only_complete, ..Default::default() }
 }
 
 /// Pause after typing before an automatic check (ms).
 const TYPING_PAUSE_MS: u64 = 900;
+/// After this long without changes the unfinished last sentence is
+/// checked too: the user has stopped typing it (ms).
+const SETTLED_MS: u64 = 2500;
 
 impl Worker {
-    fn new(engine: Arc<Engine>, auto: bool, port: u16) -> Self {
-        Self { engine, uia: Uia::new().expect("UI Automation unavailable"), auto, last: None, last_focus_poll: Instant::now(), port }
+    fn new(engine: Arc<Engine>, auto: bool, port: u16, rx: mpsc::Receiver<Job>) -> Self {
+        Self {
+            engine,
+            uia: Uia::new().expect("UI Automation unavailable"),
+            auto,
+            last: None,
+            last_focus_poll: Instant::now(),
+            port,
+            rx,
+            queued: VecDeque::new(),
+            seen: None,
+            checked: None,
+            field: None,
+        }
     }
 
-    fn run(mut self, rx: mpsc::Receiver<Job>) {
+    /// True when a job (a badge click, a shortcut) is waiting, so a long
+    /// check should stop and let it run.
+    fn interrupted(&mut self) -> bool {
+        while let Ok(job) = self.rx.try_recv() {
+            self.queued.push_back(job);
+        }
+        !self.queued.is_empty()
+    }
+
+    fn run(mut self) {
         loop {
-            match rx.recv_timeout(Duration::from_millis(150)) {
+            let job = match self.queued.pop_front() {
+                Some(job) => Ok(job),
+                None => self.rx.recv_timeout(Duration::from_millis(150)),
+            };
+            match job {
                 Ok(Job::Manual) => self.manual(),
                 Ok(Job::Review) => self.review_last(),
                 Ok(Job::Card(ev)) => self.card_event(ev),
@@ -271,11 +316,15 @@ impl Worker {
         }
     }
 
-    /// Background loop: follow focus and check finished sentences.
+    /// Background loop: follow focus, check fields as they change, and
+    /// check finished sentences typed into apps that hide their text.
     fn tick(&mut self) {
-        if self.last_focus_poll.elapsed() > Duration::from_millis(300) {
+        if self.last_focus_poll.elapsed() > Duration::from_millis(250) {
             self.last_focus_poll = Instant::now();
             self.follow_focus();
+            if self.auto {
+                self.poll_field();
+            }
         }
         if !self.auto {
             return;
@@ -284,16 +333,71 @@ impl Worker {
         if idle < TYPING_PAUSE_MS || !input::TYPED.load(Ordering::Relaxed) {
             return;
         }
-        let had_issues = matches!(badge::current(), BadgeState::Issues(_));
+        let had_issues = matches!(self.last, Some((Source::Typed { .. }, _))) && matches!(badge::current(), BadgeState::Issues(_));
         // Check after a finished sentence, or re-count while fixing things by hand.
         if !(input::SENTENCE_ENDED.swap(false, Ordering::Relaxed) || had_issues) {
             return;
         }
         input::TYPED.store(false, Ordering::Relaxed);
-        match self.uia.read_focused_or_why() {
-            Ok(f) => self.auto_check_field(f),
-            Err(Unreadable::Opaque) => self.auto_check_typed(),
-            Err(Unreadable::Skip) => {}
+        // Readable fields are polled; this is only for apps that hide their text.
+        if let Err(Unreadable::Opaque) = self.uia.read_focused_or_why() {
+            self.auto_check_typed();
+        }
+    }
+
+    /// Checks the focused field as soon as it is focused (whatever is
+    /// already in it) and again whenever its text changes and settles,
+    /// however it changed: typing, pasting, deleting or dictation.
+    fn poll_field(&mut self) {
+        let Ok(f) = self.uia.poll_focused() else {
+            self.field = None;
+            return;
+        };
+        let cfg = self.engine.config();
+        if cfg.profile_for(&f.process, &f.title).is_some_and(|p| p.disabled || p.auto_check == Some(false)) {
+            return;
+        }
+        let same_field = self.field.as_ref().is_some_and(|e| self.uia.same_element(e, &f.element));
+        if !same_field {
+            self.field = Some(f.element.clone());
+            self.seen = Some((f.text.clone(), Instant::now()));
+            self.checked = None;
+            self.preload();
+            if !f.text.trim().is_empty() {
+                let req = field_request(&f, false);
+                self.check_and_draw(f, req);
+            }
+            return;
+        }
+        if self.seen.as_ref().is_none_or(|(t, _)| *t != f.text) {
+            self.seen = Some((f.text.clone(), Instant::now()));
+        }
+        if f.text.trim().is_empty() {
+            return;
+        }
+        let key_idle = input::now_ms().saturating_sub(input::LAST_KEY_MS.load(Ordering::Relaxed));
+        let unchanged = self.seen.as_ref().map_or(0, |(_, since)| since.elapsed().as_millis() as u64);
+        let stable = key_idle.min(unchanged);
+        let settled = stable >= SETTLED_MS;
+        let done = self.checked.as_ref().is_some_and(|(t, whole)| *t == f.text && (*whole || !settled));
+        if done || stable < TYPING_PAUSE_MS {
+            return;
+        }
+        let req = field_request(&f, !settled);
+        self.check_and_draw(f, req);
+    }
+
+    /// Starts loading the model in the background, so the first check
+    /// after a while doesn't wait for it.
+    fn preload(&self) {
+        static LOADING: AtomicBool = AtomicBool::new(false);
+        if let Some(llm) = self.engine.llm().cloned()
+            && !LOADING.swap(true, Ordering::Relaxed)
+        {
+            std::thread::spawn(move || {
+                llm.preload();
+                LOADING.store(false, Ordering::Relaxed);
+            });
         }
     }
 
@@ -322,49 +426,59 @@ impl Worker {
         self.last = Some((Source::Typed { hwnd, text }, result));
     }
 
-    fn auto_check_field(&mut self, f: Focused) {
-        let cfg = self.engine.config();
-        let profile = cfg.profile_for(&f.process, &f.title);
-        if profile.is_some_and(|p| p.disabled || p.auto_check == Some(false)) || f.text.trim().is_empty() {
-            return;
-        }
-        let req = CheckRequest { text: f.text.clone(), app: f.process.clone(), title: f.title.clone(), only_complete: true, ..Default::default() };
-        self.check_and_draw(f, req);
-    }
-
     fn still_in(&self, element: &windows::Win32::UI::Accessibility::IUIAutomationElement) -> bool {
         self.uia.focused_element().is_some_and(|now| self.uia.same_element(&now, element))
     }
 
-    /// Checks in two passes: word fixes first, so underlines appear as soon
-    /// as possible, then the slower whole-sentence clarity check.
-    fn check_and_draw(&mut self, f: Focused, req: CheckRequest) {
-        let (rect, element) = (f.rect, f.element.clone());
-        if self.engine.needs_model(&req) {
-            badge::show(BadgeState::Checking, rect);
-        }
-        let result = self.engine.check(&CheckRequest { clarity: false, ..req.clone() });
-        if self.still_in(&element) {
-            badge::show(state_for(&result), rect);
-        }
-        self.last = Some((Source::Field(f), result));
-        self.draw_marks(None);
-        if self.engine.needs_model(&req) {
-            let full = self.engine.check(&req);
-            if let Some((Source::Field(_), r)) = &mut self.last
-                && r.text == full.text
-            {
-                *r = full;
-                if self.still_in(&element) {
-                    let n = match &self.last {
-                        Some((_, r)) => state_for(r),
-                        None => BadgeState::Hidden,
-                    };
-                    badge::show(n, rect);
-                    self.draw_marks(None);
+    /// Checks one sentence at a time, redrawing the count and underlines
+    /// after each, so results appear as they come and a badge click or
+    /// shortcut never waits for a long text. Word fixes come first, then
+    /// the slower whole-sentence clarity check.
+    fn check_and_draw(&mut self, mut f: Focused, mut req: CheckRequest) {
+        let element = f.element.clone();
+        let whole = !req.only_complete;
+        'passes: for clarity in [false, true] {
+            loop {
+                let pass = CheckRequest { clarity, model_budget: Some(1), ..req.clone() };
+                if self.engine.needs_model(&pass) && !matches!(badge::current(), BadgeState::Issues(_)) {
+                    badge::show(BadgeState::Checking, f.rect);
+                }
+                let result = self.engine.check(&pass);
+                if !self.still_in(&element) {
+                    return;
+                }
+                let more = self.engine.needs_model(&pass);
+                let state = match state_for(&result) {
+                    BadgeState::Clean if more => BadgeState::Checking,
+                    s => s,
+                };
+                badge::show(state, f.rect);
+                let failed = result.model_error.is_some();
+                self.last = Some((Source::Field(f.clone()), result));
+                self.draw_marks(None);
+                if failed {
+                    break 'passes; // don't hammer a broken model; the next edit retries
+                }
+                if !more {
+                    break;
+                }
+                if self.interrupted() {
+                    return;
+                }
+                // Follow edits made meanwhile; mid-typing, leave it to the next poll.
+                if let Some(now) = self.uia.read_focused().filter(|n| self.uia.same_element(&n.element, &element))
+                    && now.text != req.text
+                {
+                    let key_idle = input::now_ms().saturating_sub(input::LAST_KEY_MS.load(Ordering::Relaxed));
+                    if key_idle < TYPING_PAUSE_MS {
+                        return;
+                    }
+                    req.text = now.text.clone();
+                    f = now;
                 }
             }
         }
+        self.checked = Some((req.text, whole));
     }
 
     /// Underlines every suggestion in the current field. With `now`, the
@@ -561,7 +675,10 @@ impl Worker {
             return;
         };
         let (app, title, rect) = (fresh.process.clone(), fresh.title.clone(), fresh.rect);
-        let result = self.engine.check(&CheckRequest { text: fresh.text.clone(), app: app.clone(), title: title.clone(), ..Default::default() });
+        // A red count was clicked: open at once with what has been found
+        // (every checked sentence, from the cache), not after checking the rest.
+        let model_budget = matches!(badge::current(), BadgeState::Issues(_)).then_some(0);
+        let result = self.engine.check(&CheckRequest { text: fresh.text.clone(), app: app.clone(), title: title.clone(), model_budget, ..Default::default() });
         self.open_review(Source::Field(fresh), result, app, title, rect);
     }
 
@@ -601,10 +718,8 @@ impl Worker {
         if let Source::Field(f) | Source::Selection(f) = &source
             && let Some(now) = self.uia.read_focused().filter(|n| self.uia.same_element(&n.element, &f.element))
         {
-            let r = self.engine.check(&CheckRequest { text: now.text.clone(), app: now.process.clone(), title: now.title.clone(), only_complete: true, ..Default::default() });
-            badge::show(state_for(&r), now.rect);
-            self.last = Some((Source::Field(now), r));
-            self.draw_marks(None);
+            let req = field_request(&now, false);
+            self.check_and_draw(now, req);
         }
         if let Source::Typed { hwnd, .. } = &source
             && let Some(text) = input::typed_text(*hwnd)

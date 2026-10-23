@@ -1,6 +1,8 @@
 //! Reads and replaces text in the focused control through UI Automation,
 //! without touching the clipboard.
 
+use std::time::{Duration, Instant};
+
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::UI::Accessibility::*;
@@ -13,9 +15,13 @@ const MAX_CHARS: i32 = 20_000;
 
 pub struct Uia {
     automation: IUIAutomation,
-    /// Windows already asked to turn on their accessibility tree.
-    woken: std::cell::RefCell<std::collections::HashSet<isize>>,
+    /// When each window was last asked to turn on its accessibility tree.
+    woken: std::cell::RefCell<std::collections::HashMap<isize, Instant>>,
 }
+
+/// Chrome switches its accessibility tree off again when it thinks nobody
+/// is using it, so an unreadable window is asked again after this long.
+const REWAKE_AFTER: Duration = Duration::from_secs(10);
 
 /// Why the focused control could not be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +33,7 @@ pub enum Unreadable {
 }
 
 /// What the user is typing in, captured at check time.
+#[derive(Clone)]
 pub struct Focused {
     pub element: IUIAutomationElement,
     pub text: String,
@@ -69,10 +76,20 @@ impl Uia {
     /// Like `read_focused`, but says whether the field should be skipped or
     /// is simply unreadable. Chromium and Electron apps (T3 Code, Slack,
     /// Discord, VS Code, Teams) keep their web content hidden from UI
-    /// Automation until an assistive technology asks for it; the first
-    /// time a window's field is unreadable we ask, the way a screen reader
-    /// does, and read it again.
+    /// Automation until an assistive technology asks for it; when a
+    /// window's field is unreadable we ask, the way a screen reader does,
+    /// and read it again.
     pub fn read_focused_or_why(&self) -> Result<Focused, Unreadable> {
+        self.read_waking(true)
+    }
+
+    /// Like `read_focused_or_why`, but never waits for a woken window, so
+    /// it can run on every poll. The next poll reads the woken window.
+    pub fn poll_focused(&self) -> Result<Focused, Unreadable> {
+        self.read_waking(false)
+    }
+
+    fn read_waking(&self, wait: bool) -> Result<Focused, Unreadable> {
         // Tests set OPENPROOF_FORCE_TYPED=1 to exercise the typed-text path.
         static FORCE_TYPED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *FORCE_TYPED.get_or_init(|| std::env::var_os("OPENPROOF_FORCE_TYPED").is_some()) {
@@ -81,12 +98,16 @@ impl Uia {
         match self.read_once() {
             Err(Unreadable::Opaque) => {
                 let hwnd = unsafe { GetForegroundWindow() };
-                if self.woken.borrow_mut().insert(hwnd.0 as isize) && wake_accessibility(hwnd) {
-                    for _ in 0..6 {
-                        std::thread::sleep(std::time::Duration::from_millis(120));
-                        match self.read_once() {
-                            Err(Unreadable::Opaque) => continue,
-                            other => return other,
+                let due = self.woken.borrow().get(&(hwnd.0 as isize)).is_none_or(|t| t.elapsed() >= REWAKE_AFTER);
+                if due {
+                    self.woken.borrow_mut().insert(hwnd.0 as isize, Instant::now());
+                    if wake_accessibility(hwnd) && wait {
+                        for _ in 0..6 {
+                            std::thread::sleep(Duration::from_millis(120));
+                            match self.read_once() {
+                                Err(Unreadable::Opaque) => continue,
+                                other => return other,
+                            }
                         }
                     }
                 }

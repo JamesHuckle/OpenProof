@@ -115,11 +115,15 @@ pub struct CheckRequest {
     /// config). The desktop app first checks without it, so word fixes
     /// show sooner, then again with it.
     pub clarity: bool,
+    /// At most this many model calls; sentences beyond it are left out
+    /// (cached ones still count). Lets the desktop app check a long text a
+    /// sentence at a time and stay responsive. `Some(0)`: cache only.
+    pub model_budget: Option<usize>,
 }
 
 impl Default for CheckRequest {
     fn default() -> Self {
-        Self { text: String::new(), app: String::new(), title: String::new(), style: None, only_complete: false, clarity: true }
+        Self { text: String::new(), app: String::new(), title: String::new(), style: None, only_complete: false, clarity: true, model_budget: None }
     }
 }
 
@@ -310,6 +314,7 @@ impl Engine {
                 let protected = text::protected_spans(text);
                 let ignored = self.lists.lock().unwrap().ignored.clone();
                 let clarity = req.clarity && self.config.lock().unwrap().clarity;
+                let mut budget = req.model_budget.unwrap_or(usize::MAX);
                 for sentence in text::split_sentences(text) {
                     if req.only_complete && !sentence.complete {
                         continue;
@@ -318,11 +323,23 @@ impl Engine {
                     if s.split_whitespace().count() < 2 || !s.chars().any(char::is_alphabetic) {
                         continue;
                     }
+                    if !self.cache.lock().unwrap().contains_key(&self.correction_key(s, dialect, &fix_style)) {
+                        if budget == 0 {
+                            continue;
+                        }
+                        budget -= 1;
+                    }
                     match self.correct_sentence(llm.as_ref(), s, dialect, &fix_style) {
                         Ok(fixes) => {
                             let keep = self.keep_words(s);
                             let edits = fixes.clone().unwrap_or_default();
-                            if clarity && sentence.complete && s.split_whitespace().count() >= 5 && looks_garbled(&fixes) {
+                            let clarity_cached = || self.clarity_cache.lock().unwrap().contains_key(&clarity_key(s, dialect, &style));
+                            if clarity
+                                && sentence.complete
+                                && s.split_whitespace().count() >= 5
+                                && looks_garbled(&fixes)
+                                && (clarity_cached() || budget.checked_sub(1).map(|b| budget = b).is_some())
+                            {
                                 let corrected = diff::apply_edits(s, &edits);
                                 match self.clarify_sentence(llm.as_ref(), s, &corrected, dialect, &style) {
                                     Ok(Some(rewrite))
@@ -625,6 +642,38 @@ mod tests {
         assert!(accept_clarity(o, o, "OK").is_none());
         assert!(accept_clarity("I has went home.", "I went home.", "I went home.").is_none());
         assert!(accept_clarity("Can you tell me what the plan for the launch is?", "Can you tell me what the plan for the launch is?", "The plan is to launch on Monday.").is_none());
+    }
+
+    /// A stand-in model that fixes "teh" and counts its calls.
+    struct FakeLlm(std::sync::atomic::AtomicUsize);
+
+    impl super::Llm for FakeLlm {
+        fn complete(&self, _system: &str, user: &str, _max_tokens: u32) -> Result<String, String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(user.replace("teh", "the"))
+        }
+        fn describe(&self) -> String {
+            "fake".into()
+        }
+    }
+
+    #[test]
+    fn model_budget_checks_a_sentence_at_a_time() {
+        use super::*;
+        let llm = Arc::new(FakeLlm(Default::default()));
+        let dir = std::env::temp_dir().join(format!("openproof-budget-{}", std::process::id()));
+        let config = Config { clarity: false, ..Config::default() };
+        let engine = Engine::with_llm(config, Paths { root: dir.clone() }, Some(llm.clone()));
+        let text = "I saw teh cat today. Then teh dog came home. We had teh tea after.";
+        let step = CheckRequest { text: text.into(), model_budget: Some(1), ..Default::default() };
+        let counts: Vec<usize> = (0..3).map(|_| engine.check(&step).suggestions.len()).collect();
+        assert_eq!(counts, [1, 2, 3], "one more sentence per step, earlier ones from the cache");
+        assert!(!engine.needs_model(&step));
+        assert_eq!(llm.0.load(std::sync::atomic::Ordering::Relaxed), 3);
+        let cached_only = CheckRequest { text: format!("{text} And teh end."), model_budget: Some(0), ..Default::default() };
+        assert_eq!(engine.check(&cached_only).suggestions.len(), 3, "cache only: the new sentence waits");
+        assert_eq!(llm.0.load(std::sync::atomic::Ordering::Relaxed), 3);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

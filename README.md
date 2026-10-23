@@ -7,7 +7,11 @@ It is built to sit next to [OpenWhisper](https://github.com/JamesHuckle/OpenWhis
 ## How it works
 
 ```
- typing in any app ──► keyboard hook notices "." "!" "?" or Enter, waits for a 0.9 s pause
+ focus a text box ──► checked at once (whatever is already in it), then again whenever
+ or edit it            its text changes and settles: 0.9 s for finished sentences, 2.5 s
+                       for the one you're still typing. One sentence at a time, so the count
+                       and underlines fill in as it goes and a click never waits for it.
+                       Apps that hide their text: a keyboard hook notices "." "!" "?" or Enter
                         │
                         ▼
  read the field: 1. UI Automation (most apps; skips password fields)
@@ -33,11 +37,11 @@ It is built to sit next to [OpenWhisper](https://github.com/JamesHuckle/OpenWhis
  restored afterwards
 ```
 
-- **Every finished sentence is checked, but nothing interrupts you.** There are no pop-ups while you type, just the count on the badge. Write freely and review at the end, or whenever you like.
+- **Every sentence is checked, but nothing interrupts you.** Click into a draft and it is checked straight away; edit it anywhere and it is checked again once you pause. There are no pop-ups while you type, just the count on the badge inside the box. Click the count for every suggestion found so far.
 - **Manual trigger.** Ctrl+Alt+Q checks the focused field, or just the selection if you have one. In apps that UI Automation can't read, it falls back to copying the selection or the whole field, then restores your clipboard. The tray menu has "Check now" too.
 - **Dictionary and ignore.** "Add word" means a word is never flagged or changed again. "Ignore" hides that suggestion in that sentence for good. Both are plain text files you can edit.
 - **Per-app styles.** Each app can have its own writing style. It shapes the corrections (Slack: lowercase starts are fine) and the **Rewrite** button (Outlook: professional and warm).
-- **Works in every app.** Native Windows apps, Office, browsers and WebView apps expose their text through UI Automation. Chromium and Electron apps (T3 Code, Slack, Teams, Discord, Notion) hide it until a screen reader asks, so OpenProof asks once per window. Anything that still hides its text (games, remote desktops, Java and some Qt apps) is checked from what you typed there, and fixes are pasted back only after OpenProof has selected the text and confirmed it matches. If it doesn't match, nothing changes. Ctrl+Alt+Q also works on any selection.
+- **Works in every app.** Native Windows apps, Office, browsers and WebView apps expose their text through UI Automation. Chromium and Electron apps (T3 Code, Slack, Teams, Discord, Notion) hide it until a screen reader asks, so OpenProof asks (and asks again if Chrome switches it off). Anything that still hides its text (games, remote desktops, Java and some Qt apps) is checked from what you typed there, and fixes are pasted back only after OpenProof has selected the text and confirmed it matches. If it doesn't match, nothing changes. Ctrl+Alt+Q also works on any selection.
 - **Model fallbacks.** If the model can't load, the badge shows `!`. You can point OpenProof at any OpenAI-compatible server instead (Ollama, LM Studio, a home server or OpenAI) with `mode = "remote"`.
 
 ## Install (Windows)
