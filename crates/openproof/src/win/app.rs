@@ -35,6 +35,8 @@ enum Job {
     Manual,
     /// Badge clicked: review the last check.
     Review,
+    /// The review panel was closed.
+    ReviewClosed,
     SetAuto(bool),
     ReloadConfig,
     /// Accept / Ignore / Add to dictionary clicked in a hover card.
@@ -90,14 +92,16 @@ fn run_inner() -> Result<(), String> {
             .map_err(|e| e.to_string())?;
     }
     std::thread::Builder::new().name("openproof-keys".into()).spawn(input::run_keyboard_hook).map_err(|e| e.to_string())?;
+    std::thread::Builder::new().name("openproof-track".into()).spawn(super::track::run).map_err(|e| e.to_string())?;
 
     let (tx, rx) = mpsc::channel::<Job>();
     {
         let engine = engine.clone();
         let auto = config.auto_check;
+        let tx = tx.clone();
         std::thread::Builder::new()
             .name("openproof-worker".into())
-            .spawn(move || Worker::new(engine, auto, port, rx).run())
+            .spawn(move || Worker::new(engine, auto, port, rx, tx).run())
             .map_err(|e| e.to_string())?;
     }
 
@@ -248,6 +252,18 @@ struct Worker {
     checked: Option<(String, bool)>,
     /// The readable field focused at the last poll.
     field: Option<IUIAutomationElement>,
+    /// The containers that clip the badge's field: (runtime id, chain).
+    chain: std::cell::RefCell<Option<(Vec<i32>, Vec<IUIAutomationElement>)>>,
+    tx: mpsc::Sender<Job>,
+    /// The review panel open now, if any.
+    review: Option<OpenReview>,
+}
+
+/// A review panel waiting for the user; the worker keeps checking meanwhile.
+struct OpenReview {
+    source: Source,
+    original: String,
+    out_path: std::path::PathBuf,
 }
 
 fn field_request(f: &Focused, only_complete: bool) -> CheckRequest {
@@ -261,7 +277,7 @@ const TYPING_PAUSE_MS: u64 = 900;
 const SETTLED_MS: u64 = 2500;
 
 impl Worker {
-    fn new(engine: Arc<Engine>, auto: bool, port: u16, rx: mpsc::Receiver<Job>) -> Self {
+    fn new(engine: Arc<Engine>, auto: bool, port: u16, rx: mpsc::Receiver<Job>, tx: mpsc::Sender<Job>) -> Self {
         Self {
             engine,
             uia: Uia::new().expect("UI Automation unavailable"),
@@ -274,6 +290,9 @@ impl Worker {
             seen: None,
             checked: None,
             field: None,
+            chain: Default::default(),
+            tx,
+            review: None,
         }
     }
 
@@ -294,7 +313,9 @@ impl Worker {
             };
             match job {
                 Ok(Job::Manual) => self.manual(),
+                Ok(Job::Review) if self.review.is_some() => {} // one panel at a time
                 Ok(Job::Review) => self.review_last(),
+                Ok(Job::ReviewClosed) => self.review_closed(),
                 Ok(Job::Card(ev)) => self.card_event(ev),
                 Ok(Job::SetAuto(on)) => {
                     self.auto = on;
@@ -403,6 +424,7 @@ impl Worker {
 
     /// Checks what was typed into an app that hides its text.
     fn auto_check_typed(&mut self) {
+        badge::follow(None);
         let (hwnd, app) = super::uia::foreground_process();
         let Some(text) = input::typed_text(hwnd) else {
             log(&format!("no typed text for {app} ({})", input::typed_debug()));
@@ -441,7 +463,7 @@ impl Worker {
             loop {
                 let pass = CheckRequest { clarity, model_budget: Some(1), ..req.clone() };
                 if self.engine.needs_model(&pass) && !matches!(badge::current(), BadgeState::Issues(_)) {
-                    badge::show(BadgeState::Checking, f.rect);
+                    self.badge_on(BadgeState::Checking, &f);
                 }
                 let result = self.engine.check(&pass);
                 if !self.still_in(&element) {
@@ -452,7 +474,7 @@ impl Worker {
                     BadgeState::Clean if more => BadgeState::Checking,
                     s => s,
                 };
-                badge::show(state, f.rect);
+                self.badge_on(state, &f);
                 let failed = result.model_error.is_some();
                 self.last = Some((Source::Field(f.clone()), result));
                 self.draw_marks(None);
@@ -481,6 +503,24 @@ impl Worker {
         self.checked = Some((req.text, whole));
     }
 
+    /// The visible part of a field (see `Uia::visible_rect`), remembering
+    /// the containers that clip it.
+    fn visible(&self, element: &IUIAutomationElement) -> Option<RECT> {
+        let id = self.uia.runtime_id(element);
+        let mut chain = self.chain.borrow_mut();
+        if chain.as_ref().is_none_or(|(cid, _)| *cid != id) {
+            *chain = Some((id, self.uia.clip_chain(element)));
+        }
+        self.uia.visible_rect(element, &chain.as_ref().unwrap().1)
+    }
+
+    /// Shows the badge inside the visible part of the field and has the
+    /// tracker keep it there.
+    fn badge_on(&self, state: BadgeState, f: &Focused) {
+        badge::follow(Some(self.uia.runtime_id(&f.element)));
+        badge::show(state, self.visible(&f.element).unwrap_or_default());
+    }
+
     /// Underlines every suggestion in the current field. With `now`, the
     /// field's current text: suggestions whose text has moved (typing
     /// earlier in the field) are left out until the next check.
@@ -493,12 +533,19 @@ impl Worker {
             underline::hide();
             return;
         }
+        // Only words in the visible part of the field: none while it is
+        // scrolled away, none drawn over the rest of the page.
+        let Some(visible) = self.visible(&f.element) else {
+            underline::hide();
+            return;
+        };
+        let inside = |r: &RECT| r.left >= visible.left - 2 && r.right <= visible.right + 2 && r.top >= visible.top - 2 && r.bottom <= visible.bottom + 2;
         let marks: Vec<Mark> = result
             .suggestions
             .iter()
             .filter(|s| now.is_none_or(|t| t.get(..s.end) == result.text.get(..s.end)))
             .filter_map(|s| {
-                let rects = self.uia.text_rects(&f.element, s.start_utf16, s.end_utf16, &s.original);
+                let rects: Vec<RECT> = self.uia.text_rects(&f.element, s.start_utf16, s.end_utf16, &s.original).into_iter().filter(inside).collect();
                 (!rects.is_empty()).then(|| Mark { rects, card: CardData::from_suggestion(&result.text, s) })
             })
             .collect();
@@ -596,30 +643,18 @@ impl Worker {
         } else if underline::is_shown() {
             underline::hide();
         }
-        let Some((Source::Field(f) | Source::Selection(f), _)) = &self.last else { return };
-        match self.uia.focused_element() {
-            Some(now) if self.uia.same_element(&now, &f.element) => {
-                // Keep the badge on the field if its window moved.
-                if badge::current() != BadgeState::Hidden {
-                    let rect = unsafe { now.CurrentBoundingRectangle().unwrap_or(f.rect) };
-                    if rect != f.rect {
-                        badge::show(badge::current(), rect);
-                        if let Some((Source::Field(f) | Source::Selection(f), _)) = &mut self.last {
-                            f.rect = rect;
-                        }
-                    }
-                }
-            }
-            _ => {
-                if badge::current() != BadgeState::Hidden {
-                    badge::hide();
-                }
-            }
+        // The tracker keeps the badge on the field; hide it once focus leaves.
+        if same.is_none() && badge::current() != BadgeState::Hidden {
+            badge::hide();
         }
     }
 
     fn manual(&mut self) {
+        if self.review.is_some() {
+            return; // one panel at a time
+        }
         input::wait_for_modifiers_released();
+        badge::follow(None);
         let (source, text, app, title, rect) = match self.uia.read_focused_or_why() {
             Err(Unreadable::Skip) => return,
             Ok(f) if f.selection.is_some() => {
@@ -692,8 +727,9 @@ impl Worker {
         let stamp = input::now_ms();
         let in_path = dir.join(format!("openproof-review-{stamp}.json"));
         let out_path = dir.join(format!("openproof-review-{stamp}.out.json"));
-        let n = result.suggestions.len().max(1);
-        let height = (130.0 + 78.0 * n.min(5) as f32).min(560.0) + 20.0;
+        let height = crate::review::panel_height(result.suggestions.len()) + 20.0;
+        // Next to the badge that was clicked, when it is showing.
+        let anchor = badge::screen_rect().unwrap_or(anchor);
         let input = ReviewInput { result: result.clone(), app, title, style, pos: review_position(anchor, 460.0, height), target_hwnd: hwnd.0 as isize, port: self.port };
         if std::fs::write(&in_path, serde_json::to_string(&input).unwrap()).is_err() {
             return;
@@ -703,16 +739,30 @@ impl Worker {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
         }
         let exe = std::env::current_exe().unwrap_or_else(|_| "openproof.exe".into());
-        let status = std::process::Command::new(exe).arg("review").arg(&in_path).arg(&out_path).status();
-        let _ = std::fs::remove_file(&in_path);
+        let Ok(mut child) = std::process::Command::new(exe).arg("review").arg(&in_path).arg(&out_path).spawn() else {
+            let _ = std::fs::remove_file(&in_path);
+            return;
+        };
+        // Wait for the panel on another thread: the badge, underlines and
+        // checks carry on while it is open.
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&in_path);
+            let _ = tx.send(Job::ReviewClosed);
+        });
+        self.review = Some(OpenReview { source, original: result.text, out_path });
+    }
+
+    /// The review panel closed: apply what was accepted, then check again.
+    fn review_closed(&mut self) {
+        let Some(OpenReview { source, original, out_path }) = self.review.take() else { return };
         let output: ReviewOutput = std::fs::read_to_string(&out_path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         let _ = std::fs::remove_file(&out_path);
-        if status.is_err() {
-            return;
-        }
         badge::hide();
+        self.field = None; // check the field afresh when focus is back
         if let Some(final_text) = output.final_text {
-            self.apply(&source, &result.text, &final_text);
+            self.apply(&source, &original, &final_text);
         }
         // Refresh the badge for the field we just edited.
         if let Source::Field(f) | Source::Selection(f) = &source

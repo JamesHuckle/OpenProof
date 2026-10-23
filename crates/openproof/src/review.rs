@@ -49,6 +49,15 @@ struct App {
     /// Test hook: render, save a PNG of the panel to this path, then close.
     snapshot: Option<std::path::PathBuf>,
     frames: u32,
+    /// Set once the panel has had keyboard focus; losing it then closes the
+    /// panel, like a menu, so it never lingers behind the app.
+    had_focus: bool,
+}
+
+/// Window height (logical points) that shows every suggestion card in full,
+/// up to four before the list scrolls.
+pub fn panel_height(suggestions: usize) -> f32 {
+    if suggestions == 0 { 170.0 } else { 130.0 + 132.0 * suggestions.min(4) as f32 }
 }
 
 #[derive(Default)]
@@ -78,6 +87,7 @@ impl App {
             finished: false,
             snapshot: std::env::var_os("OPENPROOF_REVIEW_SNAPSHOT").map(Into::into),
             frames: 0,
+            had_focus: false,
         }
     }
 
@@ -207,6 +217,14 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
         let dark = ctx.global_style().visuals.dark_mode;
+        match ctx.input(|i| i.viewport().focused) {
+            Some(true) => self.had_focus = true,
+            Some(false) if self.had_focus && self.snapshot.is_none() => {
+                self.finish(&ctx, None); // clicked away
+                return;
+            }
+            _ => {}
+        }
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.finish(&ctx, None);
             return;
@@ -400,8 +418,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let input: ReviewInput =
         serde_json::from_str(&std::fs::read_to_string(input_path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let output = Arc::new(Mutex::new(ReviewOutput::default()));
-    let n = input.result.suggestions.len().max(1);
-    let height = (130.0 + 78.0 * n.min(5) as f32).min(560.0);
+    let height = panel_height(input.result.suggestions.len());
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("OpenProof")
         .with_inner_size([440.0, height])
@@ -419,6 +436,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
         viewport = viewport.with_position([-4000.0, -4000.0]).with_active(false);
     }
     let options = eframe::NativeOptions { viewport, centered: input.pos.is_none(), ..Default::default() };
+    #[cfg(windows)]
+    if std::env::var_os("OPENPROOF_REVIEW_SNAPSHOT").is_none() {
+        std::thread::spawn(bring_to_front);
+    }
     let target = input.target_hwnd;
     let out2 = output.clone();
     eframe::run_native("OpenProof", options, Box::new(move |cc| Ok(Box::new(App::new(cc, input, out2)))))
@@ -436,4 +457,55 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     let _ = target;
     Ok(())
+}
+
+/// Puts the panel in front with keyboard focus as soon as it appears.
+/// Windows only lets the foreground app hand over focus, so the panel
+/// briefly joins the input queue of the window in front, then takes it.
+#[cfg(windows)]
+fn bring_to_front() {
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcessId};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    unsafe extern "system" fn find(hwnd: HWND, out: LPARAM) -> windows::core::BOOL {
+        unsafe {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            let mut buf = [0u16; 32];
+            let n = GetWindowTextW(hwnd, &mut buf);
+            if pid == GetCurrentProcessId() && IsWindowVisible(hwnd).as_bool() && String::from_utf16_lossy(&buf[..n.max(0) as usize]) == "OpenProof" {
+                *(out.0 as *mut isize) = hwnd.0 as isize;
+                return false.into();
+            }
+            true.into()
+        }
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let mut found: isize = 0;
+        unsafe {
+            let _ = EnumWindows(Some(find), LPARAM(&mut found as *mut isize as isize));
+        }
+        if found == 0 {
+            continue;
+        }
+        let me = HWND(found as *mut _);
+        unsafe {
+            let front = GetForegroundWindow();
+            if front == me {
+                return;
+            }
+            let (theirs, mine) = (GetWindowThreadProcessId(front, None), GetWindowThreadProcessId(me, None));
+            let attached = theirs != 0 && theirs != mine && AttachThreadInput(mine, theirs, true).as_bool();
+            let _ = BringWindowToTop(me);
+            let _ = SetForegroundWindow(me);
+            if attached {
+                let _ = AttachThreadInput(mine, theirs, false);
+            }
+            if GetForegroundWindow() == me {
+                return;
+            }
+        }
+    }
 }

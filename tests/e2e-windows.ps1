@@ -22,7 +22,12 @@ param(
     [switch]$ForceTyped,
     # Start with the text already in the box and type nothing: the check must
     # fire on focus alone (editing an existing draft).
-    [switch]$Prefill
+    [switch]$Prefill,
+    # A tall text box in a scrolled panel, like a reply box in a web page:
+    # the badge must sit inside the part of the box you can see.
+    [switch]$Tall,
+    # Open the review by clicking the badge instead of the shortcut.
+    [switch]$ClickBadge
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
@@ -30,8 +35,14 @@ Add-Type @"
 using System; using System.Runtime.InteropServices;
 public class OpenProofIdle { [StructLayout(LayoutKind.Sequential)] struct LII { public uint cbSize; public uint dwTime; }
 [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LII p);
-public static uint Seconds() { LII l = new LII(); l.cbSize = 8; GetLastInputInfo(ref l); return ((uint)Environment.TickCount - l.dwTime) / 1000; } }
+public static uint Seconds() { LII l = new LII(); l.cbSize = 8; GetLastInputInfo(ref l); return ((uint)Environment.TickCount - l.dwTime) / 1000; }
+[DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+[DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+[DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
+[DllImport("user32.dll")] public static extern void mouse_event(uint f, int x, int y, uint d, UIntPtr e);
+[StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; } }
 "@
+[OpenProofIdle]::SetProcessDPIAware() | Out-Null
 # Wait (up to 2 minutes) until nobody has touched the keyboard or mouse for 15 s.
 $idleDeadline = (Get-Date).AddMinutes(2)
 while ([OpenProofIdle]::Seconds() -lt 15) {
@@ -62,6 +73,8 @@ Add-Type -AssemblyName PresentationFramework
 "@ | Set-Content -Path $targetScript -Encoding UTF8
 } else {
 @"
+Add-Type 'using System.Runtime.InteropServices; public class Dpi { [DllImport("user32.dll")] public static extern bool SetProcessDPIAware(); }'
+[Dpi]::SetProcessDPIAware() | Out-Null
 Add-Type -AssemblyName System.Windows.Forms
 `$f = New-Object Windows.Forms.Form
 `$f.Text = 'OpenProof E2E target'
@@ -71,10 +84,21 @@ Add-Type -AssemblyName System.Windows.Forms
 `$t.Multiline = `$true; `$t.Dock = 'Fill'; `$t.Font = New-Object Drawing.Font('Segoe UI', 14)
 `$t.Text = '$(if ($Prefill) { $Text.Replace("'", "''") })'
 `$t.SelectionStart = `$t.Text.Length
-`$f.Controls.Add(`$t)
+if ('$Tall' -eq 'True') {
+    `$p = New-Object Windows.Forms.Panel
+    `$p.Dock = 'Fill'; `$p.AutoScroll = `$true
+    `$t.Dock = 'None'; `$t.Location = New-Object Drawing.Point(0, 0); `$t.Size = New-Object Drawing.Size(640, 1200)
+    `$p.Controls.Add(`$t); `$f.Controls.Add(`$p); `$clip = `$p
+} else { `$f.Controls.Add(`$t); `$clip = `$t }
 `$timer = New-Object Windows.Forms.Timer
 `$timer.Interval = 150
-`$timer.Add_Tick({ [IO.File]::WriteAllText('$dump', `$t.Text) })
+`$timer.Add_Tick({
+    [IO.File]::WriteAllText('$dump', `$t.Text)
+    # The part of the text box on screen: its box clipped by the panel.
+    `$a = `$t.RectangleToScreen(`$t.ClientRectangle); `$b = `$clip.RectangleToScreen(`$clip.ClientRectangle)
+    `$v = [Drawing.Rectangle]::Intersect(`$a, `$b)
+    [IO.File]::WriteAllText('$dump.rect', ('{0},{1},{2},{3}' -f `$v.Left, `$v.Top, `$v.Right, `$v.Bottom))
+})
 `$timer.Start()
 `$f.Add_Shown({ `$f.Activate(); `$t.Focus() })
 [Windows.Forms.Application]::Run(`$f)
@@ -149,9 +173,25 @@ try {
     Write-Host "badge after typing: $badge"
     if ($badge -notlike 'Issues*') { throw "auto-check did not flag issues (badge=$badge)" }
 
-    # Shortcut -> review window -> Enter accepts all. Only if our window is in front.
+    # The badge sits inside the visible part of the text box.
+    Start-Sleep -Milliseconds 300
+    $r = (Invoke-RestMethod "$api/v1/status" -TimeoutSec 5).rect
+    $v = (Get-Content "$dump.rect").Split(',') | ForEach-Object { [int]$_ }
+    Write-Host "badge at $($r -join ','); visible text box $($v -join ',')"
+    if (-not $r -or $r[0] -lt $v[0] - 2 -or $r[1] -lt $v[1] - 2 -or $r[2] -gt $v[2] + 2 -or $r[3] -gt $v[3] + 2) { throw 'the badge is not inside the visible text box' }
+
+    # Review (badge click or shortcut) -> Enter accepts all. Only if our window is in front.
     Assert-TargetInFront
-    [Windows.Forms.SendKeys]::SendWait('^%+{F9}')
+    if ($ClickBadge) {
+        $was = New-Object OpenProofIdle+POINT; [OpenProofIdle]::GetCursorPos([ref]$was) | Out-Null
+        [OpenProofIdle]::SetCursorPos([int](($r[0] + $r[2]) / 2), [int](($r[1] + $r[3]) / 2)) | Out-Null
+        Start-Sleep -Milliseconds 100
+        [OpenProofIdle]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); [OpenProofIdle]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+        Start-Sleep -Milliseconds 100
+        [OpenProofIdle]::SetCursorPos($was.X, $was.Y) | Out-Null
+    } else {
+        [Windows.Forms.SendKeys]::SendWait('^%+{F9}')
+    }
     $deadline = (Get-Date).AddSeconds($TimeoutSec)
     # The review panel is an `openproof review ...` process in the foreground.
     Add-Type -Namespace OpenProofFg -Name W -MemberDefinition '[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);'

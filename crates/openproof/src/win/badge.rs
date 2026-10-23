@@ -32,6 +32,40 @@ const CLEAN_HIDE_TIMER: usize = 1;
 const ANIM_TIMER: usize = 2;
 static FRAME: AtomicU32 = AtomicU32::new(0);
 static LAST_ANCHOR: Mutex<RECT> = Mutex::new(RECT { left: 0, top: 0, right: 0, bottom: 0 });
+/// A new position from the tracker, applied to whatever state is current.
+static MOVE: Mutex<Option<RECT>> = Mutex::new(None);
+/// Runtime id of the field the badge belongs to; the tracker keeps the
+/// badge on that field's visible part while it scrolls or moves.
+static FIELD: Mutex<Option<Vec<i32>>> = Mutex::new(None);
+/// Where the badge is drawn on screen (zero when not shown).
+static DRAWN: Mutex<RECT> = Mutex::new(RECT { left: 0, top: 0, right: 0, bottom: 0 });
+
+/// Sets (or clears) the field the badge follows.
+pub fn follow(field: Option<Vec<i32>>) {
+    *FIELD.lock().unwrap() = field;
+}
+
+pub fn following() -> Option<Vec<i32>> {
+    FIELD.lock().unwrap().clone()
+}
+
+/// Moves the badge to the visible part of its field, or hides it while the
+/// field is scrolled out of view (`None`), keeping its state.
+pub fn move_to(anchor: Option<RECT>) {
+    *MOVE.lock().unwrap() = Some(anchor.unwrap_or_default());
+    let hwnd = HWND(HWND_BADGE.load(Ordering::Relaxed) as *mut _);
+    if !hwnd.0.is_null() {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_APP_BADGE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// The badge's rectangle on screen, if it is showing.
+pub fn screen_rect() -> Option<RECT> {
+    let r = *DRAWN.lock().unwrap();
+    (r.right > r.left).then_some(r)
+}
 
 /// Creates the (hidden) badge window. Call on the UI thread.
 pub fn create() -> windows::core::Result<HWND> {
@@ -87,7 +121,15 @@ pub fn current() -> BadgeState {
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_APP_BADGE => {
-            if let Some((state, anchor)) = PENDING.lock().unwrap().take() {
+            let pending = PENDING.lock().unwrap().take();
+            let moved = MOVE.lock().unwrap().take();
+            if pending.is_some() || moved.is_some() {
+                let (state, mut anchor) = pending.unwrap_or_else(|| (current(), *LAST_ANCHOR.lock().unwrap()));
+                if let Some(m) = moved
+                    && state != BadgeState::Hidden
+                {
+                    anchor = m;
+                }
                 render(hwnd, state, anchor);
             }
             LRESULT(0)
@@ -141,6 +183,7 @@ fn render(hwnd: HWND, state: BadgeState, anchor: RECT) {
     unsafe {
         if state == BadgeState::Hidden || (anchor.right - anchor.left) < 8 {
             let _ = ShowWindow(hwnd, SW_HIDE);
+            *DRAWN.lock().unwrap() = RECT::default();
             return;
         }
         let dpi = GetDpiForWindow(hwnd).max(96);
@@ -168,6 +211,13 @@ fn render(hwnd: HWND, state: BadgeState, anchor: RECT) {
         };
         let dots = (state == BadgeState::Checking).then(|| FRAME.load(Ordering::Relaxed));
         let _ = paint_layered(hwnd, x, y, size, color, &label, dpi, dots);
+        *DRAWN.lock().unwrap() = RECT { left: x, top: y, right: x + size, bottom: y + size };
+        crate::server::set_status(serde_json::json!({
+            "badge": format!("{state:?}"),
+            "anchor": [anchor.left, anchor.top, anchor.right, anchor.bottom],
+            "rect": [x, y, x + size, y + size],
+            "at_ms": super::input::now_ms(),
+        }));
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         if state == BadgeState::Clean {
             SetTimer(Some(hwnd), CLEAN_HIDE_TIMER, 1800, None);

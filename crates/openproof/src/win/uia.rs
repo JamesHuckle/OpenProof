@@ -268,6 +268,80 @@ impl Uia {
         out
     }
 
+    /// Identifies an element across threads (each thread has its own `Uia`).
+    pub fn runtime_id(&self, element: &IUIAutomationElement) -> Vec<i32> {
+        use windows::Win32::System::Ole::{SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetUBound, SafeArrayUnaccessData};
+        let mut out = Vec::new();
+        unsafe {
+            let Ok(arr) = element.GetRuntimeId() else { return out };
+            if arr.is_null() {
+                return out;
+            }
+            let n = SafeArrayGetUBound(arr, 1).map(|u| u + 1).unwrap_or(0).max(0) as usize;
+            let mut data: *mut core::ffi::c_void = std::ptr::null_mut();
+            if n > 0 && SafeArrayAccessData(arr, &mut data).is_ok() {
+                out.extend_from_slice(std::slice::from_raw_parts(data as *const i32, n));
+                let _ = SafeArrayUnaccessData(arr);
+            }
+            let _ = SafeArrayDestroy(arr);
+        }
+        out
+    }
+
+    /// The containers a field sits in, up to its web page or window: a
+    /// text box in a scrolled page is only visible inside all of them.
+    pub fn clip_chain(&self, element: &IUIAutomationElement) -> Vec<IUIAutomationElement> {
+        let mut chain = Vec::new();
+        unsafe {
+            let Ok(walker) = self.automation.ControlViewWalker() else { return chain };
+            let mut cur = element.clone();
+            for _ in 0..40 {
+                let Ok(parent) = walker.GetParentElement(&cur) else { break };
+                let control = parent.CurrentControlType().unwrap_or_default();
+                if control == UIA_WindowControlTypeId {
+                    break; // the window itself is clipped against separately
+                }
+                chain.push(parent.clone());
+                if control == UIA_DocumentControlTypeId {
+                    break; // the web page's viewport
+                }
+                cur = parent;
+            }
+        }
+        chain
+    }
+
+    /// The part of `element` the user can see: its box (less a vertical
+    /// scrollbar) clipped by `chain` and the foreground window. `None`
+    /// when it is scrolled out of view.
+    pub fn visible_rect(&self, element: &IUIAutomationElement, chain: &[IUIAutomationElement]) -> Option<RECT> {
+        unsafe {
+            let mut r = element.CurrentBoundingRectangle().ok()?;
+            let scrollable = element
+                .GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
+                .is_ok_and(|s| s.CurrentVerticallyScrollable().is_ok_and(|b| b.as_bool()));
+            if scrollable {
+                let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(GetForegroundWindow()).max(96) as i32;
+                r.right -= 16 * dpi / 96;
+            }
+            let mut clip = |c: RECT| {
+                if c.right - c.left > 0 && c.bottom - c.top > 0 {
+                    r = RECT { left: r.left.max(c.left), top: r.top.max(c.top), right: r.right.min(c.right), bottom: r.bottom.min(c.bottom) };
+                }
+            };
+            for a in chain {
+                if let Ok(c) = a.CurrentBoundingRectangle() {
+                    clip(c);
+                }
+            }
+            let mut win = RECT::default();
+            if windows::Win32::UI::WindowsAndMessaging::GetWindowRect(GetForegroundWindow(), &mut win).is_ok() {
+                clip(win);
+            }
+            (r.right - r.left >= 24 && r.bottom - r.top >= 16).then_some(r)
+        }
+    }
+
     /// The caret position as a UTF-16 offset from the start of the field.
     pub fn caret_offset(&self, element: &IUIAutomationElement) -> Option<usize> {
         unsafe {
