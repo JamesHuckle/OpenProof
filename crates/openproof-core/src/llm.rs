@@ -72,6 +72,9 @@ pub struct RemoteLlm {
     pub api_key: Option<String>,
     /// Sent as `reasoning_effort` when not empty.
     pub reasoning_effort: String,
+    /// Set once the model rejected `reasoning_effort` (an alias such as
+    /// gemini-flash-latest moved to a model without that level).
+    skip_reasoning: std::sync::atomic::AtomicBool,
     agent: ureq::Agent,
 }
 
@@ -85,23 +88,43 @@ impl RemoteLlm {
             .http_status_as_error(false)
             .build()
             .into();
-        Self { base_url: base_url.trim_end_matches('/').into(), model: model.into(), api_key, reasoning_effort: reasoning_effort.trim().into(), agent }
+        Self {
+            base_url: base_url.trim_end_matches('/').into(),
+            model: model.into(),
+            api_key,
+            reasoning_effort: reasoning_effort.trim().into(),
+            skip_reasoning: Default::default(),
+            agent,
+        }
     }
-}
 
-impl Llm for RemoteLlm {
-    fn complete(&self, system: &str, user: &str, max_tokens: u32) -> Result<String, String> {
+    fn request(&self, system: &str, user: &str, max_tokens: u32, reasoning: bool) -> Result<String, String> {
         let mut body = json!({
             "model": self.model,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
             "temperature": 0.0,
         });
         // Thinking tokens count against the limit; leave room for them.
-        body["max_completion_tokens"] = json!(if self.reasoning_effort == "none" { max_tokens } else { max_tokens + 4096 });
-        if !self.reasoning_effort.is_empty() {
+        body["max_completion_tokens"] = json!(if reasoning && self.reasoning_effort == "none" { max_tokens } else { max_tokens + 4096 });
+        if reasoning {
             body["reasoning_effort"] = json!(self.reasoning_effort);
         }
         chat(&self.agent, &format!("{}/chat/completions", self.base_url), self.api_key.as_deref(), &body).map(|(c, _)| c)
+    }
+}
+
+impl Llm for RemoteLlm {
+    fn complete(&self, system: &str, user: &str, max_tokens: u32) -> Result<String, String> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let reasoning = !self.reasoning_effort.is_empty() && !self.skip_reasoning.load(Relaxed);
+        match self.request(system, user, max_tokens, reasoning) {
+            // The model no longer accepts this thinking level: use its default from now on.
+            Err(e) if reasoning && e.contains("400") && ["reasoning", "thinking"].iter().any(|w| e.to_lowercase().contains(w)) => {
+                self.skip_reasoning.store(true, Relaxed);
+                self.request(system, user, max_tokens, false)
+            }
+            other => other,
+        }
     }
     fn describe(&self) -> String {
         format!("{} at {}", self.model, self.base_url)

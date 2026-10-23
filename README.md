@@ -76,9 +76,9 @@ idle_unload_secs = 600         # free the model's RAM after 10 minutes without a
 # Remote model (see "Choosing the model"); the local model above becomes the offline fallback:
 # mode = "remote"
 # endpoint = "https://generativelanguage.googleapis.com/v1beta/openai"
-# remote_model = "gemini-3.5-flash"
+# remote_model = "gemini-flash-latest"  # Google's alias for the newest Flash (Gemini 3.8 Flash in October 2026)
 # api_key_env = "GEMINI_API_KEY"   # environment variable holding the key
-# reasoning_effort = "minimal"     # thinking costs seconds per sentence
+# reasoning_effort = "low"         # dropped automatically if a newer model rejects it
 # offline_fallback = true
 
 [[app]]
@@ -143,6 +143,17 @@ Gemma 4 E2B computes like a 2B model, but most of its file is per-layer embeddin
 | DeepSeek V4.1 Flash 1017 via OpenRouter (`"none"`) | 29/30 (missed "Sound like a plan" in 3 of 3 runs) | 3/15 | **117/117 / 0/65** | **0.5-0.8 s / 0.8-2.3 s** |
 
 The "correct ones changed" are punctuation in casual chat: a comma splice turned into a semicolon, "heads up" to "heads-up". Gemini 3.5 Flash is the best fit for checking as you type when online, because it always caught the dropped-"s" mistakes, with Gemma 4 E2B as the offline fallback. DeepSeek V4.1 Flash is as accurate everywhere else, faster, and about a tenth of the price on OpenRouter's October 2026 list ($0.15/$0.60 per million input/output tokens, against $1.50/$9 for Gemini 3.5 Flash). Either costs well under a cent per sentence. To use it: `endpoint = "https://openrouter.ai/api/v1"`, `remote_model = "deepseek/deepseek-v4.1-flash-1017"`, `api_key_env = "OPENROUTER_API_KEY"`, `reasoning_effort = "none"`. The Gemini 3.5 Flash-Lite and `gemini-flash-lite-latest` models missed "Sound like a plan" about half the time in a quick probe. Thinking at default levels adds 2-4 s per sentence and gains nothing here. Gemini has no greedy decoding, so repeated runs differ slightly. Results are in `bench/results/v7-*`. Remote runs: `openproof bench --remote gemini-3.5-flash --reasoning minimal --key-env GEMINI_API_KEY --cases bench/messages.jsonl`.
+
+**With the current prompt (later on 23 October).** After the correction prompt learned to keep casual sentence joins, the newest Flash pulled ahead. Across hard, casual, messages, cases, fresh and holdout (172 mistakes, 122 correct sentences; hard and casual three times each):
+
+| Model | Fixed | Correct ones changed | Per sentence (typical / slowest) | Wordy sentences given a clearer rewrite |
+|---|---|---|---|---|
+| **`gemini-flash-latest` (= Gemini 3.8 Flash), `"low"`** | **172** | 4 (all "heads-up") | 2 s / 3-4.7 s | 8/8 |
+| Gemini 3.8 Flash, `"medium"` | 172 | 0 | 3.4 s / 6-9 s | 7/8 |
+| Gemini 3.5 Flash, `"minimal"` | 171 | 7 | 1 s / 2 s | 6/8 |
+| Claude Haiku 5.5, `"low"` (OpenRouter) | 166 | 0 | 0.9 s / 1.7 s | 6/8 |
+
+OpenProof uses `gemini-flash-latest` at `"low"`, so it moves to each new Flash without a config change; if a new model rejects the thinking level, it is dropped. Re-run the bench when Google moves the alias. Results are in `bench/results/v11-*`.
 
 Note that in remote mode every checked sentence is sent to the endpoint.
 

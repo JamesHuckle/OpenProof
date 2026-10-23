@@ -1,0 +1,67 @@
+{
+  "cases": "C:\\Users\\james\\Documents\\code\\OpenProof\\bench\\wordy.jsonl",
+  "models": [
+    {
+      "backend": "remote https://generativelanguage.googleapis.com/v1beta/openai reasoning=low",
+      "gen_tok_per_s": 0.0,
+      "load_ms": 0,
+      "mean_ms": 4269.75,
+      "misses": [
+        [
+          "At this point in time we are not in a position to be able to confirm the date.",
+          "[clarity] We cannot confirm the date at this stage."
+        ],
+        [
+          "I was wondering if it might be possible for you to maybe send over the slides at some point if you get a chance.",
+          "[clarity] Could you please send over the slides when you get a chance?"
+        ],
+        [
+          "The thing with the stuff from last week is sorted now.",
+          "[clarity] The issue from last week is sorted now."
+        ],
+        [
+          "Due to the fact that the train was delayed, I arrived late to the meeting.",
+          "[clarity] Because the train was delayed, I was late for the meeting."
+        ],
+        [
+          "We need to make a decision about whether or not we should go ahead with the order.",
+          "[clarity] We need to decide whether to go ahead with the order."
+        ],
+        [
+          "Please find attached herewith the document for your perusal and kind consideration.",
+          "[clarity] Please find the document attached for your consideration."
+        ],
+        [
+          "In order to get the robot ready we will need to do some work on it.",
+          "[clarity] We need to do some work on the robot to get it ready."
+        ],
+        [
+          "It is my opinion that the new design is better than the old one in a lot of ways.",
+          "[clarity] I think the new design is much better than the old one."
+        ]
+      ],
+      "model": "gemini-flash-latest",
+      "p95_ms": 7266,
+      "private_mb": null,
+      "prompt_tok_per_s": 0.0,
+      "score": {
+        "clarity_false": 0,
+        "clarity_flagged": 8,
+        "clean": 0,
+        "errors": 0,
+        "false_positives": 0,
+        "fixed": 0,
+        "nonsense": 8
+      },
+      "size_mb": 0,
+      "usage": {
+        "generated_ms": 0.0,
+        "generated_tokens": 0,
+        "prompt_ms": 0.0,
+        "prompt_tokens": 0,
+        "requests": 0
+      },
+      "working_set_mb": null
+    }
+  ]
+}
