@@ -1,0 +1,12 @@
+{"input": "Work for me, see you at 2.", "expected": ["Works for me, see you at 2.", "Works for me; see you at 2.", "Works for me. See you at 2."], "tags": ["agreement", "dropped-subject"]}
+{"input": "Feel like ages since we last caught up!", "expected": ["Feels like ages since we last caught up!", "It feels like ages since we last caught up!"], "tags": ["agreement", "dropped-subject"]}
+{"input": "Turn out the venue is closed on Mondays.", "expected": ["Turns out the venue is closed on Mondays.", "It turns out the venue is closed on Mondays."], "tags": ["agreement", "dropped-subject"]}
+{"input": "Make sense, thanks for explaining.", "expected": ["Makes sense, thanks for explaining.", "Makes sense; thanks for explaining.", "Makes sense. Thanks for explaining.", "That makes sense, thanks for explaining."], "tags": ["agreement", "dropped-subject"]}
+{"input": "Their sending the samples over tomorrow, should be with you by Friday.", "expected": ["They're sending the samples over tomorrow, should be with you by Friday.", "They're sending the samples over tomorrow; should be with you by Friday.", "They're sending the samples over tomorrow. Should be with you by Friday.", "They're sending the samples over tomorrow, so they should be with you by Friday.", "They're sending the samples over tomorrow; they should be with you by Friday.", "They're sending the samples over tomorrow, and they should be with you by Friday."], "tags": ["homophone"]}
+{"input": "Glad you enjoyed it, the team was really pleased.", "expected": ["Glad you enjoyed it, the team was really pleased.", "Glad you enjoyed it, the team were really pleased."], "tags": ["clean"]}
+{"input": "On my way, see you in five.", "expected": ["On my way, see you in five."], "tags": ["clean", "dropped-subject"]}
+{"input": "Just landed, will call you after.", "expected": ["Just landed, will call you after."], "tags": ["clean", "dropped-subject"]}
+{"input": "No rush on this, whenever suits you.", "expected": ["No rush on this, whenever suits you."], "tags": ["clean"]}
+{"input": "Sorted, thanks again.", "expected": ["Sorted, thanks again."], "tags": ["clean"]}
+{"input": "Shame you couldn't make it, maybe next time!", "expected": ["Shame you couldn't make it, maybe next time!"], "tags": ["clean"]}
+{"input": "Loved the demo, Tony stole the show.", "expected": ["Loved the demo, Tony stole the show."], "tags": ["clean", "dropped-subject"]}

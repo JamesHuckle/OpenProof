@@ -323,6 +323,7 @@ impl Engine {
                 let protected = text::protected_spans(text);
                 let ignored = self.lists.lock().unwrap().ignored.clone();
                 let clarity = req.clarity && self.config.lock().unwrap().clarity;
+                let helpful = self.helpful_suggestions();
                 let mut budget = req.model_budget.unwrap_or(usize::MAX);
                 for sentence in text::split_sentences(text) {
                     if req.only_complete && !sentence.complete {
@@ -342,20 +343,21 @@ impl Engine {
                         Ok(fixes) => {
                             let keep = self.keep_words(s);
                             let edits = fixes.clone().unwrap_or_default();
-                            let clarity_cached = || self.clarity_cache.lock().unwrap().contains_key(&clarity_key(s, dialect, &style));
+                            let clarity_cached = || self.clarity_cache.lock().unwrap().contains_key(&clarity_key(s, dialect, &style, helpful));
                             if clarity
                                 && sentence.complete
                                 && s.split_whitespace().count() >= 5
-                                && looks_garbled(&fixes)
+                                && (helpful || looks_garbled(&fixes))
                                 && (clarity_cached() || budget.checked_sub(1).map(|b| budget = b).is_some())
                             {
                                 let corrected = diff::apply_edits(s, &edits);
-                                match self.clarify_sentence(llm.as_ref(), s, &corrected, dialect, &style) {
+                                match self.clarify_sentence(llm.as_ref(), s, &corrected, dialect, &style, helpful) {
                                     Ok(Some(rewrite))
                                         if protected.iter().filter(|p| text::overlaps(&sentence.range, p)).all(|p| rewrite.contains(&text[p.clone()]))
                                             && keep.iter().all(|w| rewrite.contains(w.as_str())) =>
                                     {
-                                        let s = Suggestion::new(text, sentence.range.clone(), vec![rewrite], message_for(Category::Clarity).into(), Category::Clarity, Source::Model);
+                                        let message = if looks_garbled(&fixes) { message_for(Category::Clarity) } else { "Clearer wording" };
+                                        let s = Suggestion::new(text, sentence.range.clone(), vec![rewrite], message.into(), Category::Clarity, Source::Model);
                                         if !ignored.contains(&s.id) {
                                             clarity_suggestions.push(s);
                                         }
@@ -429,12 +431,18 @@ impl Engine {
             let Some(fixes) = self.cache.lock().unwrap().get(&self.correction_key(s, dialect, &fix_style)).cloned() else {
                 return true;
             };
+            let helpful = self.helpful_suggestions();
             clarity
                 && sentence.complete
                 && s.split_whitespace().count() >= 5
-                && looks_garbled(&fixes)
-                && !self.clarity_cache.lock().unwrap().contains_key(&clarity_key(s, dialect, &style))
+                && (helpful || looks_garbled(&fixes))
+                && !self.clarity_cache.lock().unwrap().contains_key(&clarity_key(s, dialect, &style, helpful))
         })
+    }
+
+    /// Whether every sentence (not only garbled ones) is offered clearer wording.
+    fn helpful_suggestions(&self) -> bool {
+        self.config.lock().unwrap().suggestions.eq_ignore_ascii_case("helpful")
     }
 
     /// Model corrections for one sentence, cached by content and context.
@@ -459,16 +467,17 @@ impl Engine {
         Ok(edits)
     }
 
-    /// A clearer rewrite of `sentence` if the model finds it hard to follow
+    /// A clearer rewrite of `sentence` if the model finds it hard to follow,
+    /// or with `helpful`, if clearer or more precise wording would improve it
     /// (`corrected` is the sentence with its word-level fixes applied).
-    fn clarify_sentence(&self, llm: &dyn Llm, sentence: &str, corrected: &str, dialect: &str, style: &str) -> Result<Option<String>, String> {
-        let key = clarity_key(sentence, dialect, style);
+    fn clarify_sentence(&self, llm: &dyn Llm, sentence: &str, corrected: &str, dialect: &str, style: &str, helpful: bool) -> Result<Option<String>, String> {
+        let key = clarity_key(sentence, dialect, style, helpful);
         if let Some(cached) = self.clarity_cache.lock().unwrap().get(&key) {
             return Ok(cached.clone());
         }
-        let system = prompt::clarity_system(dialect, style);
+        let system = if helpful { prompt::polish_system(dialect, style) } else { prompt::clarity_system(dialect, style) };
         let raw = llm.complete_in(1, &system, sentence, (sentence.len() / 2 + 64) as u32)?;
-        let rewrite = accept_clarity(sentence, corrected, &prompt::clean_output(sentence, &raw));
+        let rewrite = accept_clarity(sentence, corrected, &prompt::clean_output(sentence, &raw), helpful);
         let mut cache = self.clarity_cache.lock().unwrap();
         if cache.len() > CACHE_LIMIT {
             cache.clear();
@@ -528,15 +537,17 @@ fn looks_garbled(fixes: &Option<Vec<Edit>>) -> bool {
     fixes.as_ref().is_none_or(|e| e.len() >= 2)
 }
 
-fn clarity_key(sentence: &str, dialect: &str, style: &str) -> u64 {
+fn clarity_key(sentence: &str, dialect: &str, style: &str, helpful: bool) -> u64 {
     let mut h = DefaultHasher::new();
-    ("clarity", sentence, dialect, style).hash(&mut h);
+    ("clarity", sentence, dialect, style, helpful).hash(&mut h);
     h.finish()
 }
 
 /// Keeps a clarity rewrite only if the model really rewrote the sentence
 /// (not just the word fixes), kept its content, and didn't answer it.
-fn accept_clarity(original: &str, corrected: &str, rewrite: &str) -> Option<String> {
+/// `helpful` rewrites may be small, but must change at least one word:
+/// punctuation alone is never worth a suggestion.
+fn accept_clarity(original: &str, corrected: &str, rewrite: &str, helpful: bool) -> Option<String> {
     let rewrite = rewrite.trim();
     let bare = rewrite.trim_matches(|c: char| !c.is_alphanumeric());
     if bare.is_empty() || bare.eq_ignore_ascii_case("ok") || rewrite.contains('\n') {
@@ -560,9 +571,18 @@ fn accept_clarity(original: &str, corrected: &str, rewrite: &str) -> Option<Stri
         return None;
     }
     // Just the word fixes again: the word-level suggestions already cover it.
-    let d = edit_distance(&corrected.to_lowercase(), &lower) as f32;
-    if d / lr.max(corrected.chars().count() as f32).max(1.0) < 0.15 {
-        return None;
+    // A sentence with no fixes may get a small wording change; one that has
+    // fixes only gets a real rewrite, not the fixes reworded.
+    if helpful && corrected == original {
+        let words = |s: &str| s.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).map(str::to_lowercase).collect::<Vec<_>>();
+        if words(corrected) == words(rewrite) {
+            return None;
+        }
+    } else {
+        let d = edit_distance(&corrected.to_lowercase(), &lower) as f32;
+        if d / lr.max(corrected.chars().count() as f32).max(1.0) < 0.15 {
+            return None;
+        }
     }
     Some(rewrite.to_string())
 }
@@ -647,10 +667,15 @@ mod tests {
     fn clarity_keeps_real_rewrites_only() {
         use super::accept_clarity;
         let o = "me going shop later maybe you want thing from it buy";
-        assert!(accept_clarity(o, o, "I'm going to the shop later. Do you want me to buy anything?").is_some());
-        assert!(accept_clarity(o, o, "OK").is_none());
-        assert!(accept_clarity("I has went home.", "I went home.", "I went home.").is_none());
-        assert!(accept_clarity("Can you tell me what the plan for the launch is?", "Can you tell me what the plan for the launch is?", "The plan is to launch on Monday.").is_none());
+        assert!(accept_clarity(o, o, "I'm going to the shop later. Do you want me to buy anything?", false).is_some());
+        assert!(accept_clarity(o, o, "OK", false).is_none());
+        assert!(accept_clarity("I has went home.", "I went home.", "I went home.", false).is_none());
+        assert!(accept_clarity("Can you tell me what the plan for the launch is?", "Can you tell me what the plan for the launch is?", "The plan is to launch on Monday.", false).is_none());
+        // Helpful mode: a small wording change counts, punctuation alone doesn't.
+        let s = "Can we sort the thing we talked about by Friday?";
+        assert!(accept_clarity(s, s, "Can we sort out what we discussed by Friday?", true).is_some());
+        let t = "Great to see you, the kids loved it.";
+        assert!(accept_clarity(t, t, "Great to see you. The kids loved it.", true).is_none());
     }
 
     /// A stand-in model that fixes "teh" and counts its calls.

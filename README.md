@@ -66,6 +66,7 @@ auto_check = true
 hotkey = "Ctrl+Alt+Q"
 default_style = "Polite, direct and easy to understand. Keep my voice."
 clarity = true                 # offer a rewrite when a whole sentence is hard to follow
+suggestions = "garbled"        # "helpful": also offer clearer, more precise wording for any sentence (a second model call; best with a hosted model)
 
 [llm]
 mode = "local"                 # local | remote

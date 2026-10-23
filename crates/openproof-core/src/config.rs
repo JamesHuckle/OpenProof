@@ -17,6 +17,10 @@ pub struct Config {
     pub default_style: String,
     /// Offer a rewrite when a whole sentence is hard to follow.
     pub clarity: bool,
+    /// Which sentences get a rewrite offered: "garbled" (only ones with
+    /// several mistakes) or "helpful" (any sentence a clearer, more precise
+    /// wording would improve; costs a second model call per sentence).
+    pub suggestions: String,
     pub llm: LlmConfig,
     /// Per-application overrides, matched in order.
     #[serde(rename = "app")]
@@ -80,6 +84,7 @@ impl Default for Config {
             hotkey: "Ctrl+Alt+Q".into(),
             default_style: "Polite, direct and easy to understand. Keep my voice.".into(),
             clarity: true,
+            suggestions: "garbled".into(),
             llm: LlmConfig::default(),
             apps: default_apps(),
         }

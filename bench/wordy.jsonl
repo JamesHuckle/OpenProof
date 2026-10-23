@@ -1,0 +1,8 @@
+{"input": "At this point in time we are not in a position to be able to confirm the date.", "expected": [], "tags": ["nonsense", "wordy"]}
+{"input": "I was wondering if it might be possible for you to maybe send over the slides at some point if you get a chance.", "expected": [], "tags": ["nonsense", "wordy"]}
+{"input": "The thing with the stuff from last week is sorted now.", "expected": [], "tags": ["nonsense", "vague"]}
+{"input": "Due to the fact that the train was delayed, I arrived late to the meeting.", "expected": [], "tags": ["nonsense", "wordy"]}
+{"input": "We need to make a decision about whether or not we should go ahead with the order.", "expected": [], "tags": ["nonsense", "wordy"]}
+{"input": "Please find attached herewith the document for your perusal and kind consideration.", "expected": [], "tags": ["nonsense", "wordy"]}
+{"input": "In order to get the robot ready we will need to do some work on it.", "expected": [], "tags": ["nonsense", "vague"]}
+{"input": "It is my opinion that the new design is better than the old one in a lot of ways.", "expected": [], "tags": ["nonsense", "wordy"]}
