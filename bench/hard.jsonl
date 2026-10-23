@@ -1,0 +1,10 @@
+{"input": "Sound like a plan, see you on Friday.", "expected": ["Sounds like a plan, see you on Friday.", "Sounds like a plan; see you on Friday.", "Sounds like a plan. See you on Friday."], "tags": ["agreement", "dropped-subject"]}
+{"input": "There's a lot of reasons why this might fail.", "expected": ["There are a lot of reasons why this might fail."], "tags": ["error"]}
+{"input": "Look like you are booked in for Wednesday, looking forward to seeing you!", "expected": ["Looks like you are booked in for Wednesday, looking forward to seeing you!", "Looks like you're booked in for Wednesday, looking forward to seeing you!", "Looks like you are booked in for Wednesday; looking forward to seeing you!", "Looks like you are booked in for Wednesday. Looking forward to seeing you!", "It looks like you are booked in for Wednesday, looking forward to seeing you!", "It looks like you are booked in for Wednesday; looking forward to seeing you!"], "tags": ["agreement", "dropped-subject"]}
+{"input": "Let me know if you need anything else from me, happy to help.", "expected": ["Let me know if you need anything else from me, happy to help."], "tags": ["clean"]}
+{"input": "Great to meet you yesterday, Tony was a hit.", "expected": ["Great to meet you yesterday, Tony was a hit."], "tags": ["clean"]}
+{"input": "Got it, thanks for the heads up.", "expected": ["Got it, thanks for the heads up."], "tags": ["clean"]}
+{"input": "Running a bit late, be there in 10.", "expected": ["Running a bit late, be there in 10."], "tags": ["clean", "dropped-subject"]}
+{"input": "Data from the sensors is logged every second.", "expected": ["Data from the sensors is logged every second."], "tags": ["clean"]}
+{"input": "Whom should I address the letter to?", "expected": ["Whom should I address the letter to?"], "tags": ["clean"]}
+{"input": "The Unitree R1 arrived this morning and it works.", "expected": ["The Unitree R1 arrived this morning and it works.", "The Unitree R1 arrived this morning, and it works."], "tags": ["clean", "names"]}

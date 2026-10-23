@@ -97,7 +97,7 @@ impl Llm for RemoteLlm {
             "temperature": 0.0,
         });
         // Thinking tokens count against the limit; leave room for them.
-        body["max_completion_tokens"] = json!(if self.reasoning_effort == "none" { max_tokens } else { max_tokens + 1024 });
+        body["max_completion_tokens"] = json!(if self.reasoning_effort == "none" { max_tokens } else { max_tokens + 4096 });
         if !self.reasoning_effort.is_empty() {
             body["reasoning_effort"] = json!(self.reasoning_effort);
         }

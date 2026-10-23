@@ -1,0 +1,43 @@
+{
+  "cases": "C:\\Users\\james\\Documents\\code\\OpenProof\\bench\\hard.jsonl",
+  "models": [
+    {
+      "backend": "remote https://generativelanguage.googleapis.com/v1beta/openai reasoning=medium",
+      "gen_tok_per_s": 0.0,
+      "load_ms": 0,
+      "mean_ms": 3134.10009765625,
+      "misses": [
+        [
+          "Let me know if you need anything else from me, happy to help.",
+          "Let me know if you need anything else from me. Happy to help."
+        ],
+        [
+          "Great to meet you yesterday, Tony was a hit.",
+          "Great to meet you yesterday. Tony was a hit."
+        ]
+      ],
+      "model": "gemini-3.5-flash",
+      "p95_ms": 7478,
+      "private_mb": null,
+      "prompt_tok_per_s": 0.0,
+      "score": {
+        "clarity_false": 0,
+        "clarity_flagged": 0,
+        "clean": 7,
+        "errors": 3,
+        "false_positives": 2,
+        "fixed": 3,
+        "nonsense": 0
+      },
+      "size_mb": 0,
+      "usage": {
+        "generated_ms": 0.0,
+        "generated_tokens": 0,
+        "prompt_ms": 0.0,
+        "prompt_tokens": 0,
+        "requests": 0
+      },
+      "working_set_mb": null
+    }
+  ]
+}
