@@ -17,7 +17,15 @@ pub struct Uia {
     automation: IUIAutomation,
     /// When each window was last asked to turn on its accessibility tree.
     woken: std::cell::RefCell<std::collections::HashMap<isize, Instant>>,
+    /// The foreground window's hidden WebView2 content windows, and when
+    /// they were looked up.
+    webviews: std::cell::RefCell<Option<(isize, Instant, Vec<HWND>)>>,
+    /// The last field found inside a WebView2, re-used while it keeps focus.
+    webview_focus: std::cell::RefCell<Option<IUIAutomationElement>>,
 }
+
+/// How long the foreground window's WebView2 windows are remembered.
+const WEBVIEWS_FOR: Duration = Duration::from_secs(5);
 
 /// Chrome switches its accessibility tree off again when it thinks nobody
 /// is using it, so an unreadable window is asked again after this long.
@@ -54,12 +62,54 @@ impl Uia {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let automation: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
-            Ok(Self { automation, woken: Default::default() })
+            Ok(Self { automation, woken: Default::default(), webviews: Default::default(), webview_focus: Default::default() })
         }
     }
 
+    /// The element with keyboard focus, looking inside WebView2 content
+    /// that UI Automation cannot reach from the app's own window.
     pub fn focused_element(&self) -> Option<IUIAutomationElement> {
-        unsafe { self.automation.GetFocusedElement().ok() }
+        let element = unsafe { self.automation.GetFocusedElement().ok()? };
+        let in_web = unsafe { element.CurrentFrameworkId() }.is_ok_and(|f| f == "Chrome");
+        if !in_web && let Some(inner) = self.webview_focused() {
+            return Some(inner);
+        }
+        Some(element)
+    }
+
+    /// WinUI 3 apps such as WhatsApp host WebView2 in composition mode: the
+    /// page lives in a hidden Chromium window of a `msedgewebview2` child
+    /// process, and the app's own window shows UI Automation nothing of it.
+    /// Finds the focused element in those windows instead.
+    fn webview_focused(&self) -> Option<IUIAutomationElement> {
+        let windows = self.webview_windows(unsafe { GetForegroundWindow() });
+        if windows.is_empty() {
+            return None;
+        }
+        unsafe {
+            if let Some(last) = self.webview_focus.borrow().clone()
+                && last.CurrentHasKeyboardFocus().is_ok_and(|b| b.as_bool())
+            {
+                return Some(last);
+            }
+            let cond = self.automation.CreatePropertyCondition(UIA_HasKeyboardFocusPropertyId, &windows::Win32::System::Variant::VARIANT::from(true)).ok()?;
+            let found = windows.iter().find_map(|&w| self.automation.ElementFromHandle(w).ok()?.FindFirst(TreeScope_Descendants, &cond).ok());
+            *self.webview_focus.borrow_mut() = found.clone();
+            found
+        }
+    }
+
+    /// The hidden WebView2 content windows of the app that owns `fg`.
+    fn webview_windows(&self, fg: HWND) -> Vec<HWND> {
+        if let Some((w, at, list)) = &*self.webviews.borrow()
+            && *w == fg.0 as isize
+            && at.elapsed() < WEBVIEWS_FOR
+        {
+            return list.clone();
+        }
+        let list = find_webview_windows(fg);
+        *self.webviews.borrow_mut() = Some((fg.0 as isize, Instant::now(), list.clone()));
+        list
     }
 
     pub fn same_element(&self, a: &IUIAutomationElement, b: &IUIAutomationElement) -> bool {
@@ -101,7 +151,11 @@ impl Uia {
                 let due = self.woken.borrow().get(&(hwnd.0 as isize)).is_none_or(|t| t.elapsed() >= REWAKE_AFTER);
                 if due {
                     self.woken.borrow_mut().insert(hwnd.0 as isize, Instant::now());
-                    if wake_accessibility(hwnd) && wait {
+                    let mut asked = wake_accessibility(hwnd);
+                    for w in self.webview_windows(hwnd) {
+                        asked |= wake_accessibility(w);
+                    }
+                    if asked && wait {
                         for _ in 0..6 {
                             std::thread::sleep(Duration::from_millis(120));
                             match self.read_once() {
@@ -120,7 +174,7 @@ impl Uia {
     fn read_once(&self) -> Result<Focused, Unreadable> {
         use Unreadable::{Opaque, Skip};
         unsafe {
-            let element = self.automation.GetFocusedElement().map_err(|_| Opaque)?;
+            let element = self.focused_element().ok_or(Opaque)?;
             if element.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false) {
                 return Err(Skip);
             }
@@ -130,7 +184,8 @@ impl Uia {
             }
             let rect = element.CurrentBoundingRectangle().unwrap_or_default();
             let hwnd = GetForegroundWindow();
-            let process = process_name(pid).unwrap_or_default();
+            // A WebView2 field belongs to the app hosting it (whatsapp.root).
+            let process = process_name(pid).filter(|p| p != WEBVIEW_PROCESS).unwrap_or_else(|| process_of(hwnd));
             let title = window_title(hwnd);
 
             if let Ok(tp) = element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) {
@@ -404,6 +459,73 @@ pub fn wake_accessibility(hwnd: HWND) -> bool {
         }
         true
     }
+}
+
+/// The WebView2 runtime's process name.
+const WEBVIEW_PROCESS: &str = "msedgewebview2";
+
+/// Chromium's page windows (`Chrome_RenderWidgetHostHWND`) in the WebView2
+/// browser processes started by the app that owns `fg`. They are hidden
+/// when the app hosts WebView2 in composition mode, as WinUI 3 apps do.
+fn find_webview_windows(fg: HWND) -> Vec<HWND> {
+    use windows::Win32::Foundation::{CloseHandle, LPARAM};
+    use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumChildWindows, EnumWindows, GetClassNameW};
+    use windows::core::BOOL;
+
+    let mut app = 0u32;
+    unsafe { GetWindowThreadProcessId(fg, Some(&mut app)) };
+    if app == 0 {
+        return Vec::new();
+    }
+    // WebView2 browser processes whose parent is the app.
+    let mut browsers = Vec::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return Vec::new() };
+        let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut more = Process32FirstW(snap, &mut e).is_ok();
+        while more {
+            if e.th32ParentProcessID == app {
+                let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+                if String::from_utf16_lossy(&e.szExeFile[..len]).eq_ignore_ascii_case("msedgewebview2.exe") {
+                    browsers.push(e.th32ProcessID);
+                }
+            }
+            more = Process32NextW(snap, &mut e).is_ok();
+        }
+        let _ = CloseHandle(snap);
+    }
+    if browsers.is_empty() {
+        return Vec::new();
+    }
+
+    struct Search {
+        browsers: Vec<u32>,
+        found: Vec<HWND>,
+    }
+    unsafe extern "system" fn child(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let s = unsafe { &mut *(lparam.0 as *mut Search) };
+        let mut class = [0u16; 64];
+        let n = unsafe { GetClassNameW(hwnd, &mut class) }.max(0) as usize;
+        if String::from_utf16_lossy(&class[..n]) == "Chrome_RenderWidgetHostHWND" {
+            s.found.push(hwnd);
+        }
+        true.into()
+    }
+    unsafe extern "system" fn top(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let s = unsafe { &mut *(lparam.0 as *mut Search) };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if s.browsers.contains(&pid) {
+            let _ = unsafe { EnumChildWindows(Some(hwnd), Some(child), lparam) };
+        }
+        true.into()
+    }
+    let mut search = Search { browsers, found: Vec::new() };
+    unsafe {
+        let _ = EnumWindows(Some(top), LPARAM(&mut search as *mut Search as isize));
+    }
+    search.found
 }
 
 /// Screen rectangle of the text caret in `hwnd`'s thread, if the app reports one.
