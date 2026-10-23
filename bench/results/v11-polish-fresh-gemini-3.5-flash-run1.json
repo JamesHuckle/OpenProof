@@ -1,0 +1,51 @@
+{
+  "cases": "C:\\Users\\james\\Documents\\code\\OpenProof\\bench\\fresh.jsonl",
+  "models": [
+    {
+      "backend": "remote https://generativelanguage.googleapis.com/v1beta/openai reasoning=minimal",
+      "gen_tok_per_s": 0.0,
+      "load_ms": 0,
+      "mean_ms": 1776.1800537109375,
+      "misses": [
+        [
+          "I've attached the documents you asked for, please let me know if anything is missing.",
+          "[clarity] I've attached the documents you requested. Please let me know if anything is missing."
+        ],
+        [
+          "The book which I borrowed it from the library is overdue.",
+          "[clarity] The book I borrowed from the library is overdue."
+        ],
+        [
+          "I could not of done it without you.",
+          "[clarity] I couldn't have done it without you."
+        ],
+        [
+          "I'll WFH tomorrow because of the strikes.",
+          "[clarity] I'll work from home tomorrow because of the strikes."
+        ]
+      ],
+      "model": "gemini-3.5-flash",
+      "p95_ms": 2149,
+      "private_mb": null,
+      "prompt_tok_per_s": 0.0,
+      "score": {
+        "clarity_false": 4,
+        "clarity_flagged": 0,
+        "clean": 20,
+        "errors": 30,
+        "false_positives": 0,
+        "fixed": 30,
+        "nonsense": 0
+      },
+      "size_mb": 0,
+      "usage": {
+        "generated_ms": 0.0,
+        "generated_tokens": 0,
+        "prompt_ms": 0.0,
+        "prompt_tokens": 0,
+        "requests": 0
+      },
+      "working_set_mb": null
+    }
+  ]
+}

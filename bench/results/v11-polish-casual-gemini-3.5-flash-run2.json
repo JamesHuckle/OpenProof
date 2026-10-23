@@ -1,0 +1,39 @@
+{
+  "cases": "C:\\Users\\james\\Documents\\code\\OpenProof\\bench\\casual.jsonl",
+  "models": [
+    {
+      "backend": "remote https://generativelanguage.googleapis.com/v1beta/openai reasoning=minimal",
+      "gen_tok_per_s": 0.0,
+      "load_ms": 0,
+      "mean_ms": 1655.4166259765625,
+      "misses": [
+        [
+          "Just landed, will call you after.",
+          "[clarity] Just landed, I'll call you shortly."
+        ]
+      ],
+      "model": "gemini-3.5-flash",
+      "p95_ms": 1983,
+      "private_mb": null,
+      "prompt_tok_per_s": 0.0,
+      "score": {
+        "clarity_false": 1,
+        "clarity_flagged": 0,
+        "clean": 7,
+        "errors": 5,
+        "false_positives": 0,
+        "fixed": 5,
+        "nonsense": 0
+      },
+      "size_mb": 0,
+      "usage": {
+        "generated_ms": 0.0,
+        "generated_tokens": 0,
+        "prompt_ms": 0.0,
+        "prompt_tokens": 0,
+        "requests": 0
+      },
+      "working_set_mb": null
+    }
+  ]
+}

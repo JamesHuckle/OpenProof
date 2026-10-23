@@ -1,0 +1,39 @@
+{
+  "cases": "C:\\Users\\james\\Documents\\code\\OpenProof\\bench\\casual.jsonl",
+  "models": [
+    {
+      "backend": "remote https://generativelanguage.googleapis.com/v1beta/openai reasoning=minimal",
+      "gen_tok_per_s": 0.0,
+      "load_ms": 0,
+      "mean_ms": 834.6666870117188,
+      "misses": [
+        [
+          "Glad you enjoyed it, the team was really pleased.",
+          "Glad you enjoyed it; the team was really pleased."
+        ]
+      ],
+      "model": "gemini-3.5-flash",
+      "p95_ms": 942,
+      "private_mb": null,
+      "prompt_tok_per_s": 0.0,
+      "score": {
+        "clarity_false": 0,
+        "clarity_flagged": 0,
+        "clean": 7,
+        "errors": 5,
+        "false_positives": 1,
+        "fixed": 5,
+        "nonsense": 0
+      },
+      "size_mb": 0,
+      "usage": {
+        "generated_ms": 0.0,
+        "generated_tokens": 0,
+        "prompt_ms": 0.0,
+        "prompt_tokens": 0,
+        "requests": 0
+      },
+      "working_set_mb": null
+    }
+  ]
+}

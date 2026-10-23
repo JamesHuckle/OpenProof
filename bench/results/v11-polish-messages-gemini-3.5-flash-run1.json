@@ -1,0 +1,67 @@
+{
+  "cases": "C:\\Users\\james\\Documents\\code\\OpenProof\\bench\\messages.jsonl",
+  "models": [
+    {
+      "backend": "remote https://generativelanguage.googleapis.com/v1beta/openai reasoning=minimal",
+      "gen_tok_per_s": 0.0,
+      "load_ms": 0,
+      "mean_ms": 1666.7608642578125,
+      "misses": [
+        [
+          "Look like you are booked in for Wednesday, looking forward to seeing you!",
+          "[clarity] Looks like you are booked in for Wednesday. I look forward to seeing you!"
+        ],
+        [
+          "Seem like the parcel got lost in the post.",
+          "[clarity] It seems like the parcel got lost in the post."
+        ],
+        [
+          "Just wanted to check if you has had a chance to look at it.",
+          "[clarity] Just wanted to check if you've had a chance to look at it."
+        ],
+        [
+          "Its been a busy week but we are nearly there.",
+          "[clarity] It's been a busy week, but we're nearly there."
+        ],
+        [
+          "Glad it went well, sound like the team did a great job.",
+          "[clarity] Glad it went well—it sounds like the team did a great job."
+        ],
+        [
+          "Let me know if you need anything else from me, happy to help.",
+          "[clarity] Let me know if you need anything else; I'm happy to help."
+        ],
+        [
+          "Great to meet you yesterday, Tony was a hit.",
+          "Great to meet you yesterday. Tony was a hit."
+        ],
+        [
+          "Apologies for the slow reply. Look like you are booked in for Wednesday, looking forward to seeing you!",
+          "[clarity] Looks like you are booked in for Wednesday. I look forward to seeing you!"
+        ]
+      ],
+      "model": "gemini-3.5-flash",
+      "p95_ms": 1975,
+      "private_mb": null,
+      "prompt_tok_per_s": 0.0,
+      "score": {
+        "clarity_false": 7,
+        "clarity_flagged": 0,
+        "clean": 15,
+        "errors": 31,
+        "false_positives": 2,
+        "fixed": 31,
+        "nonsense": 0
+      },
+      "size_mb": 0,
+      "usage": {
+        "generated_ms": 0.0,
+        "generated_tokens": 0,
+        "prompt_ms": 0.0,
+        "prompt_tokens": 0,
+        "requests": 0
+      },
+      "working_set_mb": null
+    }
+  ]
+}

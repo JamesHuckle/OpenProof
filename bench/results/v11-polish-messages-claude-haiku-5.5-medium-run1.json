@@ -1,0 +1,67 @@
+{
+  "cases": "C:\\Users\\james\\Documents\\code\\OpenProof\\bench\\messages.jsonl",
+  "models": [
+    {
+      "backend": "remote https://openrouter.ai/api/v1 reasoning=medium",
+      "gen_tok_per_s": 0.0,
+      "load_ms": 0,
+      "mean_ms": 1867.1956787109375,
+      "misses": [
+        [
+          "Look like you are booked in for Wednesday, looking forward to seeing you!",
+          "[clarity] Looks like you're booked in for Wednesday. Looking forward to seeing you!"
+        ],
+        [
+          "Seem like the parcel got lost in the post.",
+          "[clarity] Seems the parcel got lost in the post."
+        ],
+        [
+          "I'll send it over to you buy the end of the day.",
+          "[clarity] I'll send it over by the end of the day."
+        ],
+        [
+          "Can you let me know what time suit you best?",
+          "[clarity] Could you let me know what time suits you best?"
+        ],
+        [
+          "Just wanted to check if you has had a chance to look at it.",
+          "[clarity] Just wanted to check whether you've had a chance to look at it."
+        ],
+        [
+          "Its been a busy week but we are nearly there.",
+          "[clarity] It's been a busy week, but we're nearly there."
+        ],
+        [
+          "Apologies, I must of missed your message.",
+          "[clarity] I must have missed your message."
+        ],
+        [
+          "Apologies for the slow reply. Look like you are booked in for Wednesday, looking forward to seeing you!",
+          "[clarity] Looks like you're booked in for Wednesday. Looking forward to seeing you!"
+        ]
+      ],
+      "model": "anthropic/claude-haiku-5.5",
+      "p95_ms": 4386,
+      "private_mb": null,
+      "prompt_tok_per_s": 0.0,
+      "score": {
+        "clarity_false": 8,
+        "clarity_flagged": 0,
+        "clean": 15,
+        "errors": 31,
+        "false_positives": 0,
+        "fixed": 31,
+        "nonsense": 0
+      },
+      "size_mb": 0,
+      "usage": {
+        "generated_ms": 0.0,
+        "generated_tokens": 0,
+        "prompt_ms": 0.0,
+        "prompt_tokens": 0,
+        "requests": 0
+      },
+      "working_set_mb": null
+    }
+  ]
+}

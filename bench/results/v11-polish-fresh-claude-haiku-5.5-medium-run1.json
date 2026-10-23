@@ -1,0 +1,55 @@
+{
+  "cases": "C:\\Users\\james\\Documents\\code\\OpenProof\\bench\\fresh.jsonl",
+  "models": [
+    {
+      "backend": "remote https://openrouter.ai/api/v1 reasoning=medium",
+      "gen_tok_per_s": 0.0,
+      "load_ms": 0,
+      "mean_ms": 1805.5,
+      "misses": [
+        [
+          "Please make sure to recieve the parcel before 5pm.",
+          "[clarity] Please make sure you receive the parcel before 5pm."
+        ],
+        [
+          "There's a lot of reasons why this might fail.",
+          "[clarity] There are many reasons this might fail."
+        ],
+        [
+          "The team are confident that they will definately win.",
+          "[clarity] The team are confident they will definitely win."
+        ],
+        [
+          "The book which I borrowed it from the library is overdue.",
+          "[clarity] The book I borrowed from the library is overdue."
+        ],
+        [
+          "we should probably leave soon or we'll miss the bus",
+          "We should probably leave soon or we'll miss the bus"
+        ]
+      ],
+      "model": "anthropic/claude-haiku-5.5",
+      "p95_ms": 3359,
+      "private_mb": null,
+      "prompt_tok_per_s": 0.0,
+      "score": {
+        "clarity_false": 4,
+        "clarity_flagged": 0,
+        "clean": 20,
+        "errors": 30,
+        "false_positives": 0,
+        "fixed": 29,
+        "nonsense": 0
+      },
+      "size_mb": 0,
+      "usage": {
+        "generated_ms": 0.0,
+        "generated_tokens": 0,
+        "prompt_ms": 0.0,
+        "prompt_tokens": 0,
+        "requests": 0
+      },
+      "working_set_mb": null
+    }
+  ]
+}
