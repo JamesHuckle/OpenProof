@@ -252,6 +252,50 @@ impl Uia {
         }
     }
 
+    /// Selects UTF-16 offsets `start..end` of the field, after checking they
+    /// hold `expect`, and checks the selection landed there (not on the
+    /// same word elsewhere). The caller then pastes over it.
+    pub fn select_range(&self, element: &IUIAutomationElement, start: usize, end: usize, expect: &str) -> Result<(), String> {
+        unsafe {
+            let tp = element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).map_err(|e| format!("no TextPattern: {e}"))?;
+            let range = tp.DocumentRange().map_err(|e| format!("DocumentRange: {e}"))?;
+            range.MoveEndpointByRange(TextPatternRangeEndpoint_End, &range, TextPatternRangeEndpoint_Start).map_err(|e| format!("collapse: {e}"))?;
+            range.MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Character, end as i32).map_err(|e| format!("move end: {e}"))?;
+            range.MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, start as i32).map_err(|e| format!("move start: {e}"))?;
+            let got = range.GetText(MAX_CHARS).map(|b| b.to_string()).unwrap_or_default();
+            if got.replace("\r\n", "\n") != expect.replace("\r\n", "\n") {
+                return Err(format!("offsets {start}..{end} hold {} chars, not the {} expected", got.chars().count(), expect.chars().count()));
+            }
+            let _ = element.SetFocus();
+            range.Select().map_err(|e| format!("Select: {e}"))?;
+            if !self.selection_is(&tp, expect) {
+                return Err("the selection did not stick".into());
+            }
+            match self.caret_offset(element) {
+                Some(at) if at == start => Ok(()),
+                Some(at) => Err(format!("the selection starts at {at}, not {start}")),
+                None => Ok(()),
+            }
+        }
+    }
+
+    /// Waits up to `ms` for the field's text to differ from `before`
+    /// (apps apply a paste a moment later); returns the new text.
+    pub fn wait_for_change(&self, element: &IUIAutomationElement, before: &str, ms: u64) -> Option<String> {
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        loop {
+            if let Some(now) = self.read_focused().filter(|n| self.same_element(&n.element, element))
+                && now.text != before
+            {
+                return Some(now.text);
+            }
+            if Instant::now() > deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
     /// Chromium applies selections asynchronously, so give it a moment.
     fn selection_is(&self, tp: &IUIAutomationTextPattern, needle: &str) -> bool {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(400);

@@ -1,0 +1,36 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>OPT|</title>
+<style>
+  body { font: 18px/1.5 "Segoe UI", sans-serif; margin: 24px; background: #fafafa; }
+  #t { box-sizing: border-box; width: 100%; height: 260px; padding: 12px; font: inherit; border: 1px solid #bbb; border-radius: 8px; background: #fff; overflow: auto; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<div id="host"></div>
+<script>
+  // ?kind=textarea|editable&text=... : the box under test. The window title
+  // mirrors its text ("OPT|" + text) so the test can read it without UI
+  // Automation, the channel OpenProof itself uses.
+  const q = new URLSearchParams(location.search);
+  const kind = q.get('kind') || 'textarea';
+  const text = q.get('text') || '';
+  const host = document.getElementById('host');
+  const box = document.createElement(kind === 'textarea' ? 'textarea' : 'div');
+  box.id = 't';
+  if (kind === 'textarea') box.value = text; else { box.contentEditable = 'true'; box.textContent = text; }
+  host.appendChild(box);
+  const read = () => kind === 'textarea' ? box.value : box.innerText;
+  const show = () => { document.title = 'OPT|' + read().replace(/\n/g, '\\n'); };
+  box.addEventListener('input', show);
+  new MutationObserver(show).observe(box, { childList: true, subtree: true, characterData: true });
+  show();
+  box.focus();
+  // Caret at the end, as when you click into a draft to finish it.
+  if (kind === 'textarea') box.setSelectionRange(text.length, text.length);
+  else { const r = document.createRange(); r.selectNodeContents(box); r.collapse(false); const s = getSelection(); s.removeAllRanges(); s.addRange(r); }
+</script>
+</body>
+</html>

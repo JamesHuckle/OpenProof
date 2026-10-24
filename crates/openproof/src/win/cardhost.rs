@@ -22,6 +22,15 @@ static SIZE: Mutex<(i32, i32)> = Mutex::new((0, 0));
 type Sink = Box<dyn Fn(Event) + Send>;
 static SINK: Mutex<Option<Sink>> = Mutex::new(None);
 
+/// The card last shown, so a click can still be acted on when the check
+/// behind it has been replaced by a newer one meanwhile.
+static SHOWN: Mutex<Option<CardData>> = Mutex::new(None);
+
+/// The card last shown, if it is the one with `id`.
+pub fn shown(id: &str) -> Option<CardData> {
+    SHOWN.lock().unwrap().clone().filter(|c| c.id == id)
+}
+
 /// Where Accept / Ignore / Add-to-dictionary clicks go.
 pub fn on_event(f: impl Fn(Event) + Send + 'static) {
     *SINK.lock().unwrap() = Some(Box::new(f));
@@ -103,6 +112,7 @@ pub fn show(data: &CardData, under: RECT) -> RECT {
     }
     x = x.clamp(work.left - margin, (work.right - w + margin).max(work.left));
     y = y.max(work.top - margin);
+    *SHOWN.lock().unwrap() = Some(data.clone());
     send(&card::Command::Show { x, y, card: data.clone() });
     RECT { left: x + margin, top: y + margin, right: x + w - margin, bottom: y + h - margin }
 }

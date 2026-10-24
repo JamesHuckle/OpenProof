@@ -286,6 +286,9 @@ pub struct Engine {
     cache: Mutex<HashMap<u64, Option<Vec<Edit>>>>,
     clarity_cache: Mutex<HashMap<u64, Option<String>>>,
     passage_cache: Mutex<HashMap<u64, String>>,
+    /// Model calls under way (by cache key). A second request for the same
+    /// sentence waits for the first instead of paying for it twice.
+    in_flight: (Mutex<HashSet<u64>>, std::sync::Condvar),
 }
 
 const CACHE_LIMIT: usize = 4000;
@@ -336,7 +339,32 @@ impl Engine {
             cache: Mutex::new(HashMap::new()),
             clarity_cache: Mutex::new(HashMap::new()),
             passage_cache: Mutex::new(HashMap::new()),
+            in_flight: Default::default(),
         }
+    }
+
+    /// Runs `call` unless the same model call (by `key`) is already under
+    /// way on another thread; then waits for that one and returns `None`,
+    /// so the caller reads its result from the cache.
+    fn once<T>(&self, key: u64, call: impl FnOnce() -> T) -> Option<T> {
+        let (set, done) = &self.in_flight;
+        let mut running = set.lock().unwrap();
+        if running.contains(&key) {
+            // Bounded: a stuck call must not hold up its twin for ever.
+            let _ = done.wait_timeout_while(running, Duration::from_secs(30), |r| r.contains(&key)).unwrap();
+            return None;
+        }
+        running.insert(key);
+        drop(running);
+        struct Release<'a>(&'a (Mutex<HashSet<u64>>, std::sync::Condvar), u64);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                self.0.0.lock().unwrap().remove(&self.1);
+                self.0.1.notify_all();
+            }
+        }
+        let _release = Release(&self.in_flight, key);
+        Some(call())
     }
 
     pub fn config(&self) -> Config {
@@ -472,6 +500,11 @@ impl Engine {
     /// sentence, so re-checking a long text only costs the changed sentences.
     pub fn check(&self, req: &CheckRequest) -> CheckResult {
         let started = Instant::now();
+        // A whole check (the shortcut, the API): ask about every sentence
+        // at once, so a long text takes about as long as its slowest one.
+        if req.model_budget.is_none() {
+            self.prefetch(req);
+        }
         let text = req.text.as_str();
         let mut suggestions = Vec::new();
         let mut clarity_suggestions = Vec::new();
@@ -619,17 +652,27 @@ impl Engine {
         if let Some(cached) = self.cache.lock().unwrap().get(&key) {
             return Ok(cached.clone());
         }
-        let system = prompt::correction_system(dialect, style, &keep);
-        let max_tokens = (sentence.len() / 2 + 64) as u32;
-        let raw = llm.complete(&system, sentence, max_tokens)?;
-        let corrected = prompt::clean_output(sentence, &raw);
-        let edits = accept_correction(sentence, &corrected);
-        let mut cache = self.cache.lock().unwrap();
-        if cache.len() > CACHE_LIMIT {
-            cache.clear();
+        let ask = || -> Result<Option<Vec<Edit>>, String> {
+            let system = prompt::correction_system(dialect, style, &keep);
+            let max_tokens = (sentence.len() / 2 + 64) as u32;
+            let raw = llm.complete(&system, sentence, max_tokens)?;
+            let corrected = prompt::clean_output(sentence, &raw);
+            let edits = accept_correction(sentence, &corrected);
+            let mut cache = self.cache.lock().unwrap();
+            if cache.len() > CACHE_LIMIT {
+                cache.clear();
+            }
+            cache.insert(key, edits.clone());
+            Ok(edits)
+        };
+        match self.once(key, ask) {
+            Some(answer) => answer,
+            // Asked meanwhile by another thread: its answer, or ask again if it failed.
+            None => match self.cache.lock().unwrap().get(&key).cloned() {
+                Some(cached) => Ok(cached),
+                None => Err("the model did not answer".into()),
+            },
         }
-        cache.insert(key, edits.clone());
-        Ok(edits)
     }
 
     /// A clearer rewrite of `sentence` if the model finds it hard to follow,
@@ -640,15 +683,24 @@ impl Engine {
         if let Some(cached) = self.clarity_cache.lock().unwrap().get(&key) {
             return Ok(cached.clone());
         }
-        let system = if helpful { prompt::polish_system(dialect, style) } else { prompt::clarity_system(dialect, style) };
-        let raw = llm.complete_in(1, &system, sentence, (sentence.len() / 2 + 64) as u32)?;
-        let rewrite = accept_clarity(sentence, corrected, &prompt::clean_output(sentence, &raw), helpful);
-        let mut cache = self.clarity_cache.lock().unwrap();
-        if cache.len() > CACHE_LIMIT {
-            cache.clear();
+        let ask = || -> Result<Option<String>, String> {
+            let system = if helpful { prompt::polish_system(dialect, style) } else { prompt::clarity_system(dialect, style) };
+            let raw = llm.complete_in(1, &system, sentence, (sentence.len() / 2 + 64) as u32)?;
+            let rewrite = accept_clarity(sentence, corrected, &prompt::clean_output(sentence, &raw), helpful);
+            let mut cache = self.clarity_cache.lock().unwrap();
+            if cache.len() > CACHE_LIMIT {
+                cache.clear();
+            }
+            cache.insert(key, rewrite.clone());
+            Ok(rewrite)
+        };
+        match self.once(key, ask) {
+            Some(answer) => answer,
+            None => match self.clarity_cache.lock().unwrap().get(&key).cloned() {
+                Some(cached) => Ok(cached),
+                None => Err("the model did not answer".into()),
+            },
         }
-        cache.insert(key, rewrite.clone());
-        Ok(rewrite)
     }
 
     /// Applies `picked` (suggestions from `result`) and returns the new text.
@@ -751,18 +803,20 @@ impl Engine {
     /// Asks the model about every sentence that isn't cached yet, several
     /// at a time (corrections first, then wording), so a fresh text takes
     /// about as long as its slowest sentence rather than all of them.
-    fn prefetch(&self, req: &CheckRequest) {
+    /// Honours `only_complete` and `clarity`; `check` then reads the cache.
+    pub fn prefetch(&self, req: &CheckRequest) {
         const AT_ONCE: usize = 8;
         let Some(llm) = &self.llm else { return };
         let text = req.text.as_str();
         let (style, fix_style) = (self.style_for(req), self.fix_style(req));
         let (dialect, clarity) = {
             let c = self.config.lock().unwrap();
-            (c.dialect_name(), c.clarity)
+            (c.dialect_name(), c.clarity && req.clarity)
         };
         let helpful = self.helpful_suggestions();
         let sentences: Vec<(&str, bool)> = text::split_sentences(text)
             .into_iter()
+            .filter(|s| s.complete || !req.only_complete)
             .map(|s| (&text[s.range], s.complete))
             .filter(|(s, _)| s.split_whitespace().count() >= 2 && s.chars().any(char::is_alphabetic))
             .collect();
@@ -1093,6 +1147,40 @@ mod tests {
         let cached_only = CheckRequest { text: format!("{text} And teh end."), model_budget: Some(0), ..Default::default() };
         assert_eq!(engine.check(&cached_only).suggestions.len(), 3, "cache only: the new sentence waits");
         assert_eq!(llm.0.load(std::sync::atomic::Ordering::Relaxed), 3);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A model that takes a while, counting its calls.
+    struct SlowLlm(std::sync::atomic::AtomicUsize);
+
+    impl super::Llm for SlowLlm {
+        fn complete(&self, _system: &str, user: &str, _max_tokens: u32) -> Result<String, String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            Ok(user.replace("teh", "the"))
+        }
+        fn describe(&self) -> String {
+            "slow".into()
+        }
+    }
+
+    #[test]
+    fn a_whole_check_asks_about_its_sentences_at_once_and_only_once() {
+        use super::*;
+        let llm = Arc::new(SlowLlm(Default::default()));
+        let dir = std::env::temp_dir().join(format!("openproof-parallel-{}", std::process::id()));
+        let engine = Arc::new(Engine::with_llm(Config { clarity: false, ..Config::default() }, Paths { root: dir.clone() }, Some(llm.clone())));
+        let text = "I saw teh cat today. Then teh dog came home. We had teh tea after. It was teh best day.";
+        let req = CheckRequest { text: text.into(), ..Default::default() };
+        // Two callers at once (the app's background check and a click):
+        // each sentence still goes to the model once.
+        let other = { let (e, r) = (engine.clone(), req.clone()); std::thread::spawn(move || e.check(&r)) };
+        let started = std::time::Instant::now();
+        let r = engine.check(&req);
+        assert_eq!(other.join().unwrap().suggestions.len(), 4);
+        assert_eq!(r.suggestions.len(), 4);
+        assert!(started.elapsed() < std::time::Duration::from_millis(900), "took {:?}", started.elapsed());
+        assert_eq!(llm.0.load(std::sync::atomic::Ordering::Relaxed), 4);
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -607,26 +607,49 @@ impl Worker {
         self.uia.focused_element().is_some_and(|now| self.uia.same_element(&now, element))
     }
 
-    /// Checks one sentence at a time, redrawing the count and underlines
-    /// after each, so results appear as they come and a badge click or
-    /// shortcut never waits for a long text. Word fixes come first, then
-    /// the slower whole-sentence clarity check. The green tick only shows
-    /// once nothing is left to check: not between the two passes, and not
-    /// while the sentence still being typed waits for its own check.
+    /// Checks the field and draws what it finds as it comes in. Every
+    /// unchecked sentence goes to the model at once, on another thread (word
+    /// fixes first, then wording); meanwhile this thread redraws from the
+    /// cache, so underlines fill in sentence by sentence, and an Accept or a
+    /// badge click is served straight away instead of after a model call.
+    /// The green tick only shows once nothing is left to check, the
+    /// unfinished last sentence included.
     fn check_and_draw(&mut self, mut f: Focused, mut req: CheckRequest) {
         let element = f.element.clone();
         let whole = !req.only_complete;
-        'passes: for clarity in [false, true] {
+        let mut drawn: Option<(BadgeState, Vec<String>)> = None;
+        'text: loop {
+            let full = CheckRequest { clarity: true, model_budget: None, ..req.clone() };
+            let asking = if self.engine.needs_model(&full) {
+                let (engine, r) = (self.engine.clone(), full.clone());
+                std::thread::Builder::new().name("openproof-prefetch".into()).spawn(move || engine.prefetch(&r)).ok()
+            } else {
+                None
+            };
             loop {
-                let pass = CheckRequest { clarity, model_budget: Some(1), ..req.clone() };
-                if self.engine.needs_model(&pass) && !matches!(badge::current(), BadgeState::Issues(_)) {
-                    self.badge_on(BadgeState::Checking, &f);
-                }
-                let result = self.check(&pass);
+                watchdog::WORKER.beat();
+                let done = asking.as_ref().is_none_or(|h| h.is_finished());
+                // Cache only while the model is busy; once it is done, one
+                // more call is allowed, which reports a model that failed.
+                let result = self.check(&CheckRequest { model_budget: Some(usize::from(done)), ..full.clone() });
                 if !self.still_in(&element) {
                     return;
                 }
-                let more = self.engine.needs_model(&pass);
+                // The text changed meanwhile (typing, or a fix just went in):
+                // follow it, unless the user is still typing.
+                if let Some(now) = self.read_same(&element)
+                    && now.text != req.text
+                {
+                    let key_idle = input::now_ms().saturating_sub(input::LAST_KEY_MS.load(Ordering::Relaxed));
+                    if key_idle < TYPING_PAUSE_MS {
+                        return;
+                    }
+                    req.text = now.text.clone();
+                    f = now;
+                    continue 'text;
+                }
+                let more = !done || self.engine.needs_model(&full);
+                let failed = result.model_error.is_some();
                 let everything = CheckRequest { clarity: true, only_complete: false, model_budget: None, ..req.clone() };
                 let state = match state_for(&result) {
                     BadgeState::Clean if more || self.engine.needs_model(&everything) => BadgeState::Checking,
@@ -637,29 +660,25 @@ impl Worker {
                     },
                     s => s,
                 };
-                self.badge_on(state, &f);
-                let failed = result.model_error.is_some();
+                let ids: Vec<String> = result.suggestions.iter().map(|s| s.id.clone()).collect();
+                let changed = drawn.as_ref().is_none_or(|(s, i)| *s != state || *i != ids);
                 self.last = Some((Source::Field(f.clone()), result));
-                self.draw_marks(None);
+                if changed {
+                    self.badge_on(state, &f);
+                    self.draw_marks(None);
+                    drawn = Some((state, ids));
+                }
                 if failed {
-                    break 'passes; // don't hammer a broken model; the next edit retries
+                    break 'text; // don't hammer a broken model; the next edit retries
                 }
-                if !more {
-                    break;
-                }
-                if self.interrupted() {
-                    return;
-                }
-                // Follow edits made meanwhile; mid-typing, leave it to the next poll.
-                if let Some(now) = self.uia.read_focused().filter(|n| self.uia.same_element(&n.element, &element))
-                    && now.text != req.text
-                {
-                    let key_idle = input::now_ms().saturating_sub(input::LAST_KEY_MS.load(Ordering::Relaxed));
-                    if key_idle < TYPING_PAUSE_MS {
-                        return;
+                if done {
+                    if more {
+                        continue 'text; // something the model was not asked yet
                     }
-                    req.text = now.text.clone();
-                    f = now;
+                    break 'text;
+                }
+                if self.interrupted() || self.wait_for_job(Duration::from_millis(100)) {
+                    return; // the model carries on; the next check reads its answers
                 }
             }
         }
@@ -667,6 +686,22 @@ impl Worker {
         if whole {
             self.proofread_later();
         }
+    }
+
+    /// Waits up to `d` for a job (a click, the shortcut); true if one came.
+    fn wait_for_job(&mut self, d: Duration) -> bool {
+        match self.rx.recv_timeout(d) {
+            Ok(job) => {
+                self.queued.push_back(job);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// The focused field, if it is still `element`.
+    fn read_same(&self, element: &IUIAutomationElement) -> Option<Focused> {
+        self.uia.read_focused().filter(|n| self.uia.same_element(&n.element, element))
     }
 
     /// The visible part of a field (see `Uia::visible_rect`), remembering
@@ -848,10 +883,22 @@ impl Worker {
             self.recheck_field();
             return;
         }
-        let Some((Source::Field(_), result)) = &self.last else { return };
-        let Some(s) = result.suggestions.iter().find(|s| s.id == id).cloned() else { return };
+        let Some((Source::Field(f), result)) = &self.last else { return };
+        // The check behind the card may have been replaced since it opened
+        // (another sentence came back): then act on the card itself.
+        let (s, base) = match result.suggestions.iter().find(|s| s.id == id).cloned() {
+            Some(s) => (s, None),
+            None => match super::cardhost::shown(&id).and_then(|c| self.read_same(&f.element).and_then(|now| suggestion_from_card(&c, &now.text).map(|s| (s, now.text)))) {
+                Some((s, text)) => (s, Some(text)),
+                None => {
+                    log(&format!("card: the suggestion behind {id} is gone from {}; nothing done", f.process));
+                    self.recheck_field();
+                    return;
+                }
+            },
+        };
         match ev {
-            Event::Accept { .. } => self.accept_one(&s),
+            Event::Accept { .. } => self.accept_one(&s, base),
             Event::Ignore { .. } => {
                 let _ = self.engine.ignore(&id);
             }
@@ -877,14 +924,17 @@ impl Worker {
         let (f, original) = (f.clone(), result.text.clone());
         input::restore_focus(f.hwnd);
         self.apply(&Source::Field(f.clone()), &original, &final_text);
-        log(&format!("accepted a passage of {} change(s) in {} ({} bytes)", inside.len(), f.process, chunk.original.len()));
+        // Apps apply a paste a moment later; re-check what is really there.
+        let changed = self.uia.wait_for_change(&f.element, &original, 1500).is_some();
+        log(&format!("accepted a passage of {} change(s) in {} ({} bytes){}", inside.len(), f.process, chunk.original.len(), if changed { "" } else { "; the text did not change" }));
     }
 
     /// Applies one suggestion in place: replaces just its sentence, then
     /// puts the caret back where the user left it.
-    fn accept_one(&mut self, s: &Suggestion) {
+    /// `base`: the text `s` refers to, when it is not the last check's.
+    fn accept_one(&mut self, s: &Suggestion, base: Option<String>) {
         let Some((Source::Field(f), result)) = &self.last else { return };
-        let text = result.text.clone();
+        let text = base.clone().unwrap_or_else(|| result.text.clone());
         let sentence = text::split_sentences(&text)
             .into_iter()
             .find(|x| x.range.start <= s.start && s.end <= x.range.end)
@@ -893,37 +943,60 @@ impl Worker {
         let new = format!("{}{}{}", &text[sentence.start..s.start], s.replacements[0], &text[s.end..sentence.end]);
         // Cache the changed sentence with its other suggestions, so the
         // re-check after this is instant and nothing on screen reloads.
-        let req = CheckRequest { app: f.process.clone(), title: f.title.clone(), ..Default::default() };
-        let _ = self.engine.accept(&req, result, std::slice::from_ref(s));
+        if base.is_none() {
+            let req = CheckRequest { app: f.process.clone(), title: f.title.clone(), ..Default::default() };
+            let _ = self.engine.accept(&req, result, std::slice::from_ref(s));
+        }
+        let f = f.clone();
         input::restore_focus(f.hwnd);
+        let current = self.read_same(&f.element).map_or(text.clone(), |n| n.text);
+        // Where the mistake is now: typing elsewhere may have moved its
+        // sentence since the check.
+        let Some(at) = locate(&text, &current, sentence.clone()) else {
+            log(&format!("accept: the sentence changed in {}; nothing done", f.process));
+            return;
+        };
+        let (start, end) = (at + s.start - sentence.start, at + s.end - sentence.start);
+        let expected = format!("{}{}{}", &current[..start], s.replacements[0], &current[end..]);
         if !f.text_pattern {
-            let whole = format!("{}{}{}", &text[..s.start], s.replacements[0], &text[s.end..]);
-            if let Err(e) = self.uia.set_value(&f.element, &whole) {
+            if let Err(e) = self.uia.set_value(&f.element, &expected) {
                 log(&format!("SetValue failed in {}: {e}", f.process));
             }
             return;
         }
         let caret = self.uia.caret_offset(&f.element);
-        let current = self.uia.read_focused().filter(|n| self.uia.same_element(&n.element, &f.element)).map_or(text.clone(), |n| n.text);
-        match self.uia.select_text(&f.element, &old, &current) {
+        let (start16, end16) = (text::utf16_offset(&current, start), text::utf16_offset(&current, end));
+        // Replace just the flagged words; if the app's offsets can't be
+        // trusted, the whole sentence (found by its text) instead.
+        let how = match self.uia.select_range(&f.element, start16, end16, &s.original) {
             Ok(()) => {
-                let _ = input::paste_text(&new);
-                std::thread::sleep(Duration::from_millis(60));
-                if let Some(c) = caret {
-                    let (start16, end16) = (text::utf16_offset(&text, sentence.start), text::utf16_offset(&text, sentence.end));
-                    let new16 = new.encode_utf16().count();
-                    let target = if c >= end16 {
-                        c + new16 - (end16 - start16).min(c + new16)
-                    } else if c <= start16 {
-                        c
-                    } else {
-                        start16 + new16
-                    };
-                    self.uia.set_caret(&f.element, target);
-                }
-                log(&format!("accepted one {:?} fix in {}", s.category, f.process));
+                let _ = input::paste_text(&s.replacements[0]);
+                "words"
             }
-            Err(e) => log(&format!("select failed in {}: {e}", f.process)),
+            Err(why) => {
+                log(&format!("accept: precise selection failed in {} ({why}); replacing the sentence", f.process));
+                match self.uia.select_text(&f.element, &old, &current) {
+                    Ok(()) => {
+                        let _ = input::paste_text(&new);
+                        "sentence"
+                    }
+                    Err(e) => {
+                        log(&format!("accept: select failed in {}: {e}", f.process));
+                        return;
+                    }
+                }
+            }
+        };
+        let now = self.uia.wait_for_change(&f.element, &current, 1500);
+        if let Some(c) = caret {
+            let (old16, new16) = (end16 - start16, s.replacements[0].encode_utf16().count());
+            let target = if c >= end16 { c + new16 - old16 } else if c <= start16 { c } else { start16 + new16 };
+            self.uia.set_caret(&f.element, target);
+        }
+        match now {
+            Some(t) if t == expected => log(&format!("accepted one {:?} fix in {} ({how})", s.category, f.process)),
+            Some(_) => log(&format!("accepted one {:?} fix in {} ({how}), but the text is not what was expected", s.category, f.process)),
+            None => log(&format!("accept: the text in {} did not change ({how})", f.process)),
         }
     }
 
@@ -1078,6 +1151,12 @@ impl Worker {
         self.field = None; // check the field afresh when focus is back
         if let Some(final_text) = output.final_text {
             self.apply(&source, &original, &final_text);
+            if let Source::Field(f) = &source
+                && final_text != original
+                && self.uia.wait_for_change(&f.element, &original, 1500).is_none()
+            {
+                log(&format!("review: the text in {} did not change", f.process));
+            }
             // The new sentences are the model's own proofreading, or what the
             // user chose from it: don't check them again (and reload) at once.
             let fresh: Vec<&str> = text::split_sentences(&final_text).into_iter().map(|s| &final_text[s.range]).filter(|s| !original.contains(s)).collect();
@@ -1273,6 +1352,29 @@ fn moved_caret(original: &str, final_text: &str, caret: usize) -> usize {
     }
 }
 
+/// The suggestion a card shows, found again in `text` by its sentence
+/// (the card keeps the words either side of the change).
+fn suggestion_from_card(card: &CardData, text: &str) -> Option<Suggestion> {
+    if card.chunk {
+        return None;
+    }
+    let sentence = format!("{}{}{}", card.before, card.original, card.after);
+    let at = text.find(&sentence)?;
+    let start = at + card.before.len();
+    Some(Suggestion::new(text, start..start + card.original.len(), vec![card.replacement.clone()], String::new(), card.category, openproof_core::Source::Model))
+}
+
+/// Where `range` of `old` (a sentence) is in `now`, the field's text since:
+/// the same place if it is still there, else its nearest copy. `None` once
+/// the sentence itself has changed.
+fn locate(old: &str, now: &str, range: std::ops::Range<usize>) -> Option<usize> {
+    let needle = &old[range.clone()];
+    if now.get(range.clone()) == Some(needle) {
+        return Some(range.start);
+    }
+    now.match_indices(needle).map(|(i, _)| i).min_by_key(|i| i.abs_diff(range.start))
+}
+
 /// Byte offset where the sentence containing the first change starts.
 /// `original` and `final_text` are identical before it.
 fn changed_tail_start(original: &str, final_text: &str) -> usize {
@@ -1398,6 +1500,18 @@ mod tests {
         assert_eq!(moved_caret(o, f, 2), 2); // before the change
         assert_eq!(moved_caret(o, f, 15), 19); // at the end, after it
         assert_eq!(moved_caret(o, f, 5), 10); // inside: the end of the change
+    }
+
+    #[test]
+    fn finds_a_sentence_again_after_edits_elsewhere() {
+        use super::locate;
+        let old = "Hi there. I has a apple. Bye.";
+        let r = 10..24; // "I has a apple."
+        assert_eq!(locate(old, old, r.clone()), Some(10));
+        assert_eq!(locate(old, "Hi there, Sam. I has a apple. Bye.", r.clone()), Some(15));
+        assert_eq!(locate(old, "Hi there. I have a apple. Bye.", r.clone()), None);
+        // Two copies: the one nearest where it was.
+        assert_eq!(locate("I has a apple. I has a apple.", "Yo. I has a apple. I has a apple.", 15..29), Some(19));
     }
 
     #[test]

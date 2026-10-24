@@ -9,8 +9,9 @@ It is built to sit next to [OpenWhisper](https://github.com/JamesHuckle/OpenWhis
 ```
  focus a text box ──► checked at once (whatever is already in it), then again whenever
  or edit it            its text changes and settles: 0.9 s for finished sentences, 2.5 s
-                       for the one you're still typing. One sentence at a time, so the count
-                       and underlines fill in as it goes and a click never waits for it.
+                       for the one you're still typing. Every new sentence goes to the model
+                       at once, in the background, so underlines fill in as answers arrive
+                       and a click (Accept, the badge) never waits for the model.
                        Apps that hide their text: a keyboard hook notices "." "!" "?" or Enter
                         │
                         ▼
@@ -197,6 +198,7 @@ crates/openproof-core   engine: sentences, LLM backends and guards, diff, dictio
 crates/openproof        CLI, local API, review panel (egui), Windows app (win/)
 bench/                  benchmark cases and results
 tests/e2e-windows.ps1   end-to-end test against a throwaway window
+tests/ui/               UI robustness test: hovers each underline, clicks Accept, times it
 tests/demo-chrome.ps1   visible demo in a throwaway Chrome window, optionally recorded
 ```
 
@@ -204,6 +206,9 @@ tests/demo-chrome.ps1   visible demo in a throwaway Chrome window, optionally re
 - End-to-end (sends real keystrokes to its own test window; waits until you're idle):
   `powershell -File tests\e2e-windows.ps1 [-Control TextBox|RichTextBox|Wpf] [-ForceTyped] [-Chunk] [-Helpful]`
   (`-Chunk -Control Wpf`: one passage mark and the Proofread tab; `-Helpful`: no tick until checking is over)
+- UI robustness (real mouse and keyboard, so run it on a spare desktop such as a test VM, never your own):
+  `powershell -File tests\ui\run.ps1 -Exe target\release\openproof.exe -Out <dir> -Target chrome-textarea|chrome-editable|wpf -Scenario accept-each|accept-while-busy|type-then-accept|chunk-accept|duplicates [-DelayMs 1500]`.
+  A scripted stand-in model (`tests\ui\fake-llm.ps1`) answers with a realistic delay. Each run writes `result.json` (time to underlines, click-to-change for every Accept, any flicker), screenshots and OpenProof's log.
 - Snapshot of the review panel without showing it: set `OPENPROOF_REVIEW_SNAPSHOT=out.png` and run `openproof review in.json out.json`.
 
 Licence: Apache-2.0. llama.cpp (MIT), Gemma 4 and Qwen3.5 (Apache-2.0) keep their own licences. The word list in `crates/openproof-core/data` is from SCOWL/ESDB by Kevin Atkinson; see `WORDS-LICENSE.txt`.

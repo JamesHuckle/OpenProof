@@ -207,6 +207,118 @@ pub fn diff_view(ui: &mut egui::Ui, original: &str, edits: &[openproof_core::dif
     clicked
 }
 
+/// A punctuation or capitalisation change as (a few words of context,
+/// the edit within it), changing only the characters that differ: "Yes" to
+/// "Yes," shows as an added comma, not the word swapped for itself.
+fn small_change(card: &CardData) -> (String, openproof_core::diff::Edit) {
+    let (a, b) = (card.original.as_str(), card.replacement.as_str());
+    let pre: usize = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).map(|(x, _)| x.len_utf8()).sum();
+    let suf: usize = a[pre..].chars().rev().zip(b[pre..].chars().rev()).take_while(|(x, y)| x == y).map(|(x, _)| x.len_utf8()).sum();
+    let before = last_words(&card.before, 3);
+    let after = first_words(&card.after, 3);
+    let lead = if before.len() < card.before.len() { "\u{2026}" } else { "" };
+    let tail = if after.len() < card.after.len() { "\u{2026}" } else { "" };
+    let context = format!("{lead}{before}{a}{after}{tail}");
+    let start = lead.len() + before.len() + pre;
+    let edit = openproof_core::diff::Edit { range: start..start + a.len() - pre - suf, replacement: b[pre..b.len() - suf].to_string() };
+    (context, edit)
+}
+
+/// The last `n` words of `s` (with the space after them).
+fn last_words(s: &str, n: usize) -> &str {
+    let mut seen = 0;
+    let mut in_word = false;
+    for (i, c) in s.char_indices().rev() {
+        if c.is_whitespace() {
+            if in_word {
+                seen += 1;
+                if seen == n {
+                    return &s[i + c.len_utf8()..];
+                }
+            }
+            in_word = false;
+        } else {
+            in_word = true;
+        }
+    }
+    s
+}
+
+/// The first `n` words of `s` (with the space before them).
+fn first_words(s: &str, n: usize) -> &str {
+    let mut seen = 0;
+    let mut in_word = false;
+    for (i, c) in s.char_indices() {
+        if c.is_whitespace() {
+            if in_word {
+                seen += 1;
+                if seen == n {
+                    return &s[..i];
+                }
+            }
+            in_word = false;
+        } else {
+            in_word = true;
+        }
+    }
+    s
+}
+
+/// "Add a comma", "Remove the full stop"... for a one-mark change.
+fn punctuation_headline(removed: &str, added: &str) -> Option<String> {
+    let name = |s: &str| {
+        let mut chars = s.chars();
+        let c = chars.next()?;
+        if chars.next().is_some() {
+            return None;
+        }
+        Some(match c {
+            ',' => "comma",
+            '.' => "full stop",
+            '\'' | '\u{2019}' => "apostrophe",
+            '?' => "question mark",
+            '!' => "exclamation mark",
+            ':' => "colon",
+            ';' => "semicolon",
+            '-' => "hyphen",
+            '\u{2013}' | '\u{2014}' => "dash",
+            _ => return None,
+        })
+    };
+    match (removed.trim(), added.trim()) {
+        ("", a) => name(a).map(|n| format!("Add {} {n}", if n.starts_with(['a', 'e', 'i', 'o', 'u']) { "an" } else { "a" })),
+        (r, "") => name(r).map(|n| format!("Remove the {n}")),
+        (r, a) => Some(format!("Change the {} to a {}", name(r)?, name(a)?)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn card(before: &str, original: &str, replacement: &str, after: &str) -> CardData {
+        CardData { id: String::new(), category: Category::Punctuation, original: original.into(), replacement: replacement.into(), before: before.into(), after: after.into(), chunk: false }
+    }
+
+    #[test]
+    fn a_punctuation_card_marks_only_the_mark() {
+        let (context, e) = small_change(&card("", "Yes", "Yes,", " of course, I'll send it over tomorrow."));
+        assert_eq!(context, "Yes of course, I'll\u{2026}");
+        assert_eq!((&context[e.range.clone()], e.replacement.as_str()), ("", ","));
+        assert_eq!(punctuation_headline("", ","), Some("Add a comma".into()));
+        let (context, e) = small_change(&card("Well I think that we ", "can", "can.", ""));
+        assert_eq!(context, "\u{2026}think that we can");
+        assert_eq!(e.range, context.len()..context.len());
+        assert_eq!(punctuation_headline(&context[e.range.clone()], &e.replacement), Some("Add a full stop".into()));
+        assert_eq!(punctuation_headline(",", ""), Some("Remove the comma".into()));
+        assert_eq!(punctuation_headline("", "'"), Some("Add an apostrophe".into()));
+        let mut caps = card("so ", "monday", "Monday", " works");
+        caps.category = Category::Capitalisation;
+        let (context, e) = small_change(&caps);
+        assert_eq!((&context[e.range.clone()], e.replacement.as_str()), ("m", "M"));
+    }
+}
+
 /// The body of a passage card: the passage as a diff, then Accept,
 /// Review… (the proofreader, where single changes can be turned down) and
 /// Ignore.
@@ -259,19 +371,29 @@ pub fn card_body(ui: &mut egui::Ui, card: &CardData, dark: bool) -> Option<Choic
     ui.horizontal(|ui| {
         let (dot, _) = ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
         ui.painter().circle_filled(dot.center(), 4.0, category_colour(card.category));
-        ui.label(RichText::new(headline(card.category, phrase)).color(weak).size(13.0));
+        let title = match card.category {
+            Category::Punctuation => {
+                let (context, e) = small_change(card);
+                punctuation_headline(&context[e.range.clone()], &e.replacement).unwrap_or_else(|| headline(card.category, phrase).into())
+            }
+            Category::Clarity => "Clearer wording".into(),
+            c => headline(c, phrase).into(),
+        };
+        ui.label(RichText::new(title).color(weak).size(13.0));
     });
     ui.add_space(2.0);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         let size = 16.0;
         if card.category == Category::Clarity {
-            // The whole sentence, rewritten.
-            ui.vertical(|ui| {
-                ui.label(RichText::new("This sentence may be hard to follow. Try:").color(weak).size(13.0));
-                ui.add_space(2.0);
-                ui.label(RichText::new(card.replacement.trim()).color(strong).size(size));
-            });
+            // The sentence with its rewording marked, so a small change
+            // doesn't look like the same sentence offered back.
+            let edits = openproof_core::diff::word_edits(&card.original, &card.replacement);
+            diff_view(ui, &card.original, &edits, None, size - 1.0, dark);
+        } else if matches!(card.category, Category::Punctuation | Category::Capitalisation) {
+            // Only the characters that change, with a few words around them.
+            let (context, edit) = small_change(card);
+            diff_view(ui, &context, std::slice::from_ref(&edit), None, size, dark);
         } else if phrase {
             // The sentence with the change marked in place.
             if !card.before.trim().is_empty() {
