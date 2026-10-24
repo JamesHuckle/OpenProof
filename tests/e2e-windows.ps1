@@ -35,13 +35,12 @@ param(
     # Chunk-level highlighting: one mark per passage (needs -Control Wpf
     # for underlines), reviewed and applied from the Proofread tab.
     [switch]$Chunk,
-    # Clearer-wording suggestions on (a second pass per sentence), typing a
-    # correct text whose last sentence has no full stop: the green tick must
-    # not show until both passes and the unfinished sentence are checked.
+    # Typing a correct text whose last sentence has no full stop: the green
+    # tick must not show until the unfinished sentence is checked too.
     # Skips the review step.
-    [switch]$Helpful
+    [switch]$NoEarlyTick
 )
-if ($Helpful) {
+if ($NoEarlyTick) {
     $Text = 'The meeting is on Thursday at the office. Please bring the signed contract with you'
 }
 if ($Scroll) {
@@ -152,7 +151,6 @@ $server = (Join-Path $realHome 'runtime\cpu\llama-server.exe').Replace('\', '/')
 auto_check = true
 hotkey = "Ctrl+Alt+Shift+F9"
 highlighting = "$(if ($Chunk) { 'chunk' } else { 'word' })"
-suggestions = "$(if ($Helpful) { 'helpful' } else { 'garbled' })"
 app = []
 
 [llm]
@@ -212,14 +210,14 @@ try {
         if ($badge -ne $seen) { Write-Host "badge: $badge"; $seen = $badge; $states += $badge; $settledSince = Get-Date }
         # Nothing is typed meanwhile, so a tick followed by more checking was a false promise.
         if ($states -contains 'Clean' -and $badge -eq 'Checking') { throw "the badge showed a tick, then went on checking ($($states -join ' -> '))" }
-        if ($Helpful) {
+        if ($NoEarlyTick) {
             # Wait until the checking is over and the badge has kept still for 6 s.
             if ($badge -and $badge -ne 'Checking' -and $states.Count -gt 0 -and ((Get-Date) - $settledSince).TotalSeconds -ge 6) { break }
         } elseif ($badge -like 'Issues*') { break }
         Start-Sleep -Milliseconds 100
     }
     Write-Host "badge after typing: $badge ($($states -join ' -> '))"
-    if ($Helpful) {
+    if ($NoEarlyTick) {
         if ($badge -eq 'Checking' -or $badge -eq 'Error') { throw "checking did not finish (badge=$badge)" }
         $result = 'PASS'
         return

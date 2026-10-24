@@ -6,8 +6,8 @@ Like a hosted model, it answers several requests at once.
 
 Rules (JSON): { "delayMs": 1500,
                 "fix":    { "teh": "the", ... },          word -> word, case-sensitive
-                "polish": { "substring": "rewritten sentence", ... } }
-Correction prompts get every "fix" applied to the sentence. Clarity/polish
+                "clarity": { "substring": "rewritten sentence", ... } }
+Correction prompts get every "fix" applied to the sentence. Clarity
 prompts get the rewrite whose substring the sentence contains, else "OK".
 Every request is appended to -Log as a JSON line (for latency checks).
 #>
@@ -35,15 +35,15 @@ $handler = {
         $system = $body.messages[0].content
         $user = $body.messages[1].content
         $started = Get-Date
-        $kind = if ($system -like 'You are a proofreader*') { 'fix' } elseif ($system -like 'You rewrite*') { 'rewrite' } elseif ($system -like 'You suggest*' -or $system -like 'You help*') { 'polish' } else { 'passage' }
+        $kind = if ($system -like 'You are a proofreader*') { 'fix' } elseif ($system -like 'You rewrite*') { 'rewrite' } elseif ($system -like 'You check*') { 'clarity' } else { 'passage' }
         $answer = $user
-        if ($kind -ne 'polish') {
+        if ($kind -ne 'clarity') {
             foreach ($p in $cfg.fix.PSObject.Properties) {
                 $answer = [regex]::Replace($answer, '(?<![\w''])' + [regex]::Escape($p.Name) + '(?![\w''])', $p.Value.Replace('$', '$$'))
             }
         } else {
             $answer = 'OK'
-            foreach ($p in $cfg.polish.PSObject.Properties) { if ($user.Contains($p.Name)) { $answer = $p.Value; break } }
+            foreach ($p in $cfg.clarity.PSObject.Properties) { if ($user.Contains($p.Name)) { $answer = $p.Value; break } }
         }
         Start-Sleep -Milliseconds ([int]$cfg.delayMs)
         $json = @{ id = 'fake'; object = 'chat.completion'; choices = @(@{ index = 0; finish_reason = 'stop'; message = @{ role = 'assistant'; content = $answer } }) } | ConvertTo-Json -Depth 6 -Compress

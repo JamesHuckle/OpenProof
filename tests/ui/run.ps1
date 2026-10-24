@@ -69,21 +69,21 @@ $draft = "Hi Sam, I recieved teh report yesterday. Of course we can meet on Frid
 $rules = @{
     delayMs = $DelayMs
     fix = @{ 'recieved' = 'received'; 'teh' = 'the'; 'Their' = "They're"; 'tomorow' = 'tomorrow'; 'wich' = 'which' }
-    # A comma-only "rewrite" must never become a suggestion; a real one must.
-    polish = @{ 'Of course we can meet' = 'Of course, we can meet on Friday.'; 'The thing we talked about' = 'The thing we discussed is sorted now.' }
+    # Wording rewrites the model would offer if asked: OpenProof flags mistakes
+    # only, so neither may become an underline.
+    clarity = @{ 'Of course we can meet' = 'Of course, we can meet on Friday.'; 'The thing we talked about' = 'The thing we discussed is sorted now.' }
 }
 # (underlined text, its replacement), in the order they are accepted.
 $steps = @(
     @('teh', 'the'),
     @('Their', "They're"),
-    @('recieved', 'received'),
-    @('The thing we talked about is sorted.', 'The thing we discussed is sorted now.')
+    @('recieved', 'received')
 )
 
 if ($Scenario -eq 'duplicates') {
     # The same mistake twice: accepting the second must not fix the first.
     $draft = "I saw teh cat at noon. Then teh dog barked at it."
-    $rules.polish = @{}
+    $rules.clarity = @{}
     $steps = @(, @('teh', 'the', 1))
 }
 if ($Scenario -in 'accept-all', 'typing') {
@@ -116,7 +116,6 @@ $llm = if ($Model -eq 'gemini') {
 auto_check = true
 hotkey = "Ctrl+Alt+Shift+F9"
 clarity = true
-suggestions = "helpful"
 highlighting = "$(if ($Scenario -eq 'chunk-accept') { 'chunk' } else { 'word' })"
 app = []
 

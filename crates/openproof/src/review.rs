@@ -199,8 +199,8 @@ impl App {
             proof_note: None,
             overflow: 0.0,
         };
-        // The sentence-by-sentence draft shows at once; the whole-passage
-        // pass (sentences read well together) replaces it when it's back.
+        // The sentence-by-sentence draft shows at once; the full check
+        // (every sentence, the unfinished one too) replaces it when it's back.
         if app.snapshot.is_none() && ready.is_none() {
             app.start_proofread(&cc.egui_ctx);
         }

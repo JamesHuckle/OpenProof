@@ -514,14 +514,13 @@ impl Engine {
         match &self.llm {
             None => model_error = Some("the language model is off (llm.mode = \"off\")".to_string()),
             Some(llm) => {
-                let (style, fix_style) = (self.style_for(req), self.fix_style(req));
+                let fix_style = self.fix_style(req);
                 let dialect = self.config.lock().unwrap().dialect_name();
                 model_name = Some(llm.describe());
                 let protected = text::protected_spans(text);
                 let ignored = self.lists.lock().unwrap().ignored.clone();
                 let rejects = |original: &str, replacement: &str| self.lists.lock().unwrap().rejects(original, replacement);
                 let clarity = req.clarity && self.config.lock().unwrap().clarity;
-                let helpful = self.helpful_suggestions();
                 let mut budget = req.model_budget.unwrap_or(usize::MAX);
                 for sentence in text::split_sentences(text) {
                     if req.only_complete && !sentence.complete {
@@ -541,21 +540,19 @@ impl Engine {
                         Ok(fixes) => {
                             let keep = self.keep_words(s);
                             let edits = fixes.clone().unwrap_or_default();
-                            let clarity_cached = || self.clarity_cache.lock().unwrap().contains_key(&clarity_key(s, dialect, &style, helpful));
+                            let clarity_cached = || self.clarity_cache.lock().unwrap().contains_key(&clarity_key(s, dialect));
                             if clarity
                                 && sentence.complete
                                 && s.split_whitespace().count() >= 5
-                                && (helpful || looks_garbled(&fixes))
+                                && looks_garbled(&fixes)
                                 && (clarity_cached() || budget.checked_sub(1).map(|b| budget = b).is_some())
                             {
-                                let corrected = diff::apply_edits(s, &edits);
-                                match self.clarify_sentence(llm.as_ref(), s, &|| corrected.clone(), dialect, &style, helpful) {
+                                match self.clarify_sentence(llm.as_ref(), s, &diff::apply_edits(s, &edits), dialect) {
                                     Ok(Some(rewrite))
                                         if protected.iter().filter(|p| text::overlaps(&sentence.range, p)).all(|p| rewrite.contains(&text[p.clone()]))
                                             && keep.iter().all(|w| rewrite.contains(w.as_str())) =>
                                     {
-                                        let message = if looks_garbled(&fixes) { message_for(Category::Clarity) } else { "Clearer wording" };
-                                        let s = Suggestion::new(text, sentence.range.clone(), vec![rewrite], message.into(), Category::Clarity, Source::Model);
+                                        let s = Suggestion::new(text, sentence.range.clone(), vec![rewrite], message_for(Category::Clarity).into(), Category::Clarity, Source::Model);
                                         if !ignored.contains(&s.id) && !rejects(&s.original, &s.replacements[0]) {
                                             clarity_suggestions.push(s);
                                         }
@@ -616,7 +613,7 @@ impl Engine {
         if self.llm.is_none() {
             return false;
         }
-        let (style, fix_style) = (self.style_for(req), self.fix_style(req));
+        let fix_style = self.fix_style(req);
         let (dialect, clarity) = {
             let c = self.config.lock().unwrap();
             (c.dialect_name(), req.clarity && c.clarity)
@@ -629,18 +626,12 @@ impl Engine {
             let Some(fixes) = self.cache.lock().unwrap().get(&self.correction_key(s, dialect, &fix_style)).cloned() else {
                 return true;
             };
-            let helpful = self.helpful_suggestions();
             clarity
                 && sentence.complete
                 && s.split_whitespace().count() >= 5
-                && (helpful || looks_garbled(&fixes))
-                && !self.clarity_cache.lock().unwrap().contains_key(&clarity_key(s, dialect, &style, helpful))
+                && looks_garbled(&fixes)
+                && !self.clarity_cache.lock().unwrap().contains_key(&clarity_key(s, dialect))
         })
-    }
-
-    /// Whether every sentence (not only garbled ones) is offered clearer wording.
-    fn helpful_suggestions(&self) -> bool {
-        self.config.lock().unwrap().suggestions.eq_ignore_ascii_case("helpful")
     }
 
     /// Model corrections for one sentence, cached by content and context.
@@ -675,25 +666,17 @@ impl Engine {
         }
     }
 
-    /// A clearer rewrite of `sentence` if the model finds it hard to follow,
-    /// or with `helpful`, if clearer or more precise wording would improve it
-    /// (`corrected` gives the sentence with its word-level fixes applied; it
-    /// is worked out while the model is asked, so the two calls a sentence
-    /// needs can run at the same time).
-    fn clarify_sentence(&self, llm: &dyn Llm, sentence: &str, corrected: &(dyn Fn() -> String + Sync), dialect: &str, style: &str, helpful: bool) -> Result<Option<String>, String> {
-        let key = clarity_key(sentence, dialect, style, helpful);
+    /// A corrected version of `sentence` if the model finds it makes no
+    /// sense as written (`corrected` is the sentence with its word-level
+    /// fixes applied).
+    fn clarify_sentence(&self, llm: &dyn Llm, sentence: &str, corrected: &str, dialect: &str) -> Result<Option<String>, String> {
+        let key = clarity_key(sentence, dialect);
         if let Some(cached) = self.clarity_cache.lock().unwrap().get(&key) {
             return Ok(cached.clone());
         }
         let ask = || -> Result<Option<String>, String> {
-            let system = if helpful { prompt::polish_system(dialect, style) } else { prompt::clarity_system(dialect, style) };
-            let (raw, corrected) = std::thread::scope(|scope| {
-                let asked = scope.spawn(|| llm.complete_in(1, &system, sentence, (sentence.len() / 2 + 64) as u32));
-                let corrected = corrected();
-                (asked.join().unwrap_or_else(|_| Err("the model call failed".into())), corrected)
-            });
-            let raw = raw?;
-            let rewrite = accept_clarity(sentence, &corrected, &prompt::clean_output(sentence, &raw), helpful);
+            let raw = llm.complete_in(1, &prompt::clarity_system(dialect), sentence, (sentence.len() / 2 + 64) as u32)?;
+            let rewrite = accept_clarity(sentence, corrected, &prompt::clean_output(sentence, &raw));
             let mut cache = self.clarity_cache.lock().unwrap();
             if cache.len() > CACHE_LIMIT {
                 cache.clear();
@@ -717,9 +700,8 @@ impl Engine {
     pub fn accept(&self, req: &CheckRequest, result: &CheckResult, picked: &[Suggestion]) -> String {
         let text = &result.text;
         let chosen: Vec<&Suggestion> = result.suggestions.iter().filter(|s| picked.contains(s)).collect();
-        let (style, fix_style) = (self.style_for(req), self.fix_style(req));
+        let fix_style = self.fix_style(req);
         let dialect = self.config.lock().unwrap().dialect_name();
-        let helpful = self.helpful_suggestions();
         let mut all = Vec::new();
         for sentence in text::split_sentences(text) {
             let r = sentence.range.clone();
@@ -744,9 +726,9 @@ impl Engine {
             if let Some(left) = cached.and_then(|edits| remaining_edits(&edits, &accepted)) {
                 let key = self.correction_key(&new, dialect, &fix_style);
                 self.cache.lock().unwrap().insert(key, Some(left));
-                let clarity = self.clarity_cache.lock().unwrap().get(&clarity_key(old, dialect, &style, helpful)).cloned();
+                let clarity = self.clarity_cache.lock().unwrap().get(&clarity_key(old, dialect)).cloned();
                 if let Some(rewrite) = clarity {
-                    self.clarity_cache.lock().unwrap().insert(clarity_key(&new, dialect, &style, helpful), rewrite.filter(|w| *w != new));
+                    self.clarity_cache.lock().unwrap().insert(clarity_key(&new, dialect), rewrite.filter(|w| *w != new));
                 }
             }
         }
@@ -756,22 +738,21 @@ impl Engine {
     /// Records every sentence of `text` that isn't cached yet as correct:
     /// text the user just accepted from the model needs no second look.
     pub fn seed_clean(&self, req: &CheckRequest, text: &str) {
-        let (style, fix_style) = (self.style_for(req), self.fix_style(req));
+        let fix_style = self.fix_style(req);
         let dialect = self.config.lock().unwrap().dialect_name();
-        let helpful = self.helpful_suggestions();
         for sentence in text::split_sentences(text) {
             let s = &text[sentence.range];
             let key = self.correction_key(s, dialect, &fix_style);
             self.cache.lock().unwrap().entry(key).or_insert_with(|| Some(Vec::new()));
-            self.clarity_cache.lock().unwrap().entry(clarity_key(s, dialect, &style, helpful)).or_insert(None);
+            self.clarity_cache.lock().unwrap().entry(clarity_key(s, dialect)).or_insert(None);
         }
     }
 
     /// Proofreads `req.text` passage by passage (`chunk_words` words each):
-    /// the sentence-by-sentence check first (cached, so usually instant),
-    /// then each passage of two or more sentences as a whole, in parallel,
-    /// so its sentences read well together. With an `instruction` ("more
-    /// casual", "keep the sign-off") every passage follows it.
+    /// the sentence-by-sentence check (cached, so usually instant), grouped
+    /// into passages. Only with an `instruction` ("more casual", "keep the
+    /// sign-off") is each passage also rewritten as a whole, in parallel, to
+    /// follow it; without one nothing is reworded.
     pub fn proofread(&self, req: &CheckRequest, instruction: &str) -> ProofreadResult {
         let started = Instant::now();
         self.prefetch(req);
@@ -781,25 +762,24 @@ impl Engine {
         let mut chunks = chunks(&result, words, false);
         if let Some(llm) = &self.llm
             && result.model_error.is_none()
+            && !instruction.trim().is_empty()
         {
             std::thread::scope(|scope| {
                 let jobs: Vec<_> = chunks
                     .iter()
                     .map(|c| {
-                        let worth = !instruction.trim().is_empty() || text::split_sentences(&c.original).len() >= 2;
                         let (original, draft) = (c.original.clone(), c.proposed.clone());
-                        worth.then(|| scope.spawn(move || self.proofread_passage(llm.as_ref(), req, &original, &draft, instruction)))
+                        scope.spawn(move || self.proofread_passage(llm.as_ref(), req, &original, &draft, instruction))
                     })
                     .collect();
                 for (c, job) in chunks.iter_mut().zip(jobs) {
-                    match job.map(|j| j.join()) {
-                        Some(Ok(Ok(passage))) => {
+                    match job.join() {
+                        Ok(Ok(passage)) => {
                             c.proposed = passage;
                             c.holistic = true;
                         }
-                        Some(Ok(Err(e))) => c.note = Some(e),
-                        Some(Err(_)) => c.note = Some("the passage check failed".into()),
-                        None => {}
+                        Ok(Err(e)) => c.note = Some(e),
+                        Err(_) => c.note = Some("the passage check failed".into()),
                     }
                 }
             });
@@ -809,22 +789,19 @@ impl Engine {
 
     /// Asks the model about every sentence that isn't cached yet, all at
     /// once (up to `AT_ONCE` calls in flight), so a fresh text takes about
-    /// as long as its slowest sentence rather than all of them. With
-    /// helpful suggestions a sentence's two calls (corrections and wording)
-    /// also run at the same time. Honours `only_complete` and `clarity`;
-    /// `check` then reads the cache.
+    /// as long as its slowest sentence rather than all of them. Honours
+    /// `only_complete` and `clarity`; `check` then reads the cache.
     pub fn prefetch(&self, req: &CheckRequest) {
         const AT_ONCE: usize = 16;
         let Some(llm) = &self.llm else { return };
         let text = req.text.as_str();
-        let (style, fix_style) = (self.style_for(req), self.fix_style(req));
+        let fix_style = self.fix_style(req);
         let (dialect, clarity) = {
             let c = self.config.lock().unwrap();
             (c.dialect_name(), c.clarity && req.clarity)
         };
-        let helpful = self.helpful_suggestions();
         let fixed = |s: &str| self.cache.lock().unwrap().contains_key(&self.correction_key(s, dialect, &fix_style));
-        let worded = |s: &str| self.clarity_cache.lock().unwrap().contains_key(&clarity_key(s, dialect, &style, helpful));
+        let worded = |s: &str| self.clarity_cache.lock().unwrap().contains_key(&clarity_key(s, dialect));
         // (sentence, whether its wording may need a look)
         let todo: Vec<(&str, bool)> = text::split_sentences(text)
             .into_iter()
@@ -835,17 +812,11 @@ impl Engine {
             .filter(|(s, w)| !fixed(s) || (*w && !worded(s)))
             .collect();
         let one = |s: &str, wording: bool| {
-            let correct = || self.correct_sentence(llm.as_ref(), s, dialect, &fix_style);
-            let corrected = || diff::apply_edits(s, &correct().ok().flatten().unwrap_or_default());
-            if wording && helpful && !worded(s) {
-                // Both calls at once: the wording call starts while the corrections come back.
-                let _ = self.clarify_sentence(llm.as_ref(), s, &corrected, dialect, &style, helpful);
-            } else if let Ok(fixes) = correct()
+            if let Ok(fixes) = self.correct_sentence(llm.as_ref(), s, dialect, &fix_style)
                 && wording
                 && looks_garbled(&fixes)
             {
-                let corrected = diff::apply_edits(s, &fixes.unwrap_or_default());
-                let _ = self.clarify_sentence(llm.as_ref(), s, &|| corrected.clone(), dialect, &style, helpful);
+                let _ = self.clarify_sentence(llm.as_ref(), s, &diff::apply_edits(s, &fixes.unwrap_or_default()), dialect);
             }
         };
         let next = std::sync::atomic::AtomicUsize::new(0);
@@ -963,17 +934,15 @@ fn looks_garbled(fixes: &Option<Vec<Edit>>) -> bool {
     fixes.as_ref().is_none_or(|e| e.len() >= 2)
 }
 
-fn clarity_key(sentence: &str, dialect: &str, style: &str, helpful: bool) -> u64 {
+fn clarity_key(sentence: &str, dialect: &str) -> u64 {
     let mut h = DefaultHasher::new();
-    ("clarity", sentence, dialect, style, helpful).hash(&mut h);
+    ("clarity", sentence, dialect).hash(&mut h);
     h.finish()
 }
 
 /// Keeps a clarity rewrite only if the model really rewrote the sentence
 /// (not just the word fixes), kept its content, and didn't answer it.
-/// `helpful` rewrites may be small, but must change at least one word:
-/// punctuation alone is never worth a suggestion.
-fn accept_clarity(original: &str, corrected: &str, rewrite: &str, helpful: bool) -> Option<String> {
+fn accept_clarity(original: &str, corrected: &str, rewrite: &str) -> Option<String> {
     let rewrite = rewrite.trim();
     let bare = rewrite.trim_matches(|c: char| !c.is_alphanumeric());
     if bare.is_empty() || bare.eq_ignore_ascii_case("ok") || rewrite.contains('\n') {
@@ -996,19 +965,11 @@ fn accept_clarity(original: &str, corrected: &str, rewrite: &str, helpful: bool)
     if content.len() >= 3 && (content.iter().filter(|w| lower.contains(w.as_str())).count() as f32) < content.len() as f32 * 0.3 {
         return None;
     }
-    // Just the word fixes again: the word-level suggestions already cover it.
-    // A sentence with no fixes may get a small wording change; one that has
-    // fixes only gets a real rewrite, not the fixes reworded.
-    if helpful && corrected == original {
-        let words = |s: &str| s.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).map(str::to_lowercase).collect::<Vec<_>>();
-        if words(corrected) == words(rewrite) {
-            return None;
-        }
-    } else {
-        let d = edit_distance(&corrected.to_lowercase(), &lower) as f32;
-        if d / lr.max(corrected.chars().count() as f32).max(1.0) < 0.15 {
-            return None;
-        }
+    // Just the word fixes again (or those reworded a little): the word-level
+    // suggestions already cover it.
+    let d = edit_distance(&corrected.to_lowercase(), &lower) as f32;
+    if d / lr.max(corrected.chars().count() as f32).max(1.0) < 0.15 {
+        return None;
     }
     Some(rewrite.to_string())
 }
@@ -1116,15 +1077,48 @@ mod tests {
     fn clarity_keeps_real_rewrites_only() {
         use super::accept_clarity;
         let o = "me going shop later maybe you want thing from it buy";
-        assert!(accept_clarity(o, o, "I'm going to the shop later. Do you want me to buy anything?", false).is_some());
-        assert!(accept_clarity(o, o, "OK", false).is_none());
-        assert!(accept_clarity("I has went home.", "I went home.", "I went home.", false).is_none());
-        assert!(accept_clarity("Can you tell me what the plan for the launch is?", "Can you tell me what the plan for the launch is?", "The plan is to launch on Monday.", false).is_none());
-        // Helpful mode: a small wording change counts, punctuation alone doesn't.
-        let s = "Can we sort the thing we talked about by Friday?";
-        assert!(accept_clarity(s, s, "Can we sort out what we discussed by Friday?", true).is_some());
+        assert!(accept_clarity(o, o, "I'm going to the shop later. Do you want me to buy anything?").is_some());
+        assert!(accept_clarity(o, o, "OK").is_none());
+        assert!(accept_clarity("I has went home.", "I went home.", "I went home.").is_none());
+        assert!(accept_clarity("Can you tell me what the plan for the launch is?", "Can you tell me what the plan for the launch is?", "The plan is to launch on Monday.").is_none());
+        // Punctuation alone is never a rewrite.
         let t = "Great to see you, the kids loved it.";
-        assert!(accept_clarity(t, t, "Great to see you. The kids loved it.", true).is_none());
+        assert!(accept_clarity(t, t, "Great to see you. The kids loved it.").is_none());
+    }
+
+    /// Answers every wording question with a rewrite, as an over-eager model would.
+    struct EagerLlm(std::sync::atomic::AtomicUsize);
+
+    impl super::Llm for EagerLlm {
+        fn complete(&self, system: &str, user: &str, _max_tokens: u32) -> Result<String, String> {
+            if system.starts_with("You check whether a sentence makes sense") {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Ok("We will go through all of the numbers together during next week.".into());
+            }
+            Ok(user.replace("teh", "the"))
+        }
+        fn describe(&self) -> String {
+            "eager".into()
+        }
+    }
+
+    #[test]
+    fn only_mistakes_are_flagged_never_wording() {
+        use super::*;
+        let llm = Arc::new(EagerLlm(Default::default()));
+        let dir = std::env::temp_dir().join(format!("openproof-mistakes-{}", std::process::id()));
+        let engine = Engine::with_llm(Config::default(), Paths { root: dir.clone() }, Some(llm.clone()));
+        // A correct sentence and one with a single typo: no wording question
+        // is asked and only the typo is flagged.
+        let text = "We will be conducting a review of the figures next week. I read teh report today.";
+        let r = engine.check(&CheckRequest::new(text));
+        assert_eq!(r.suggestions.iter().map(|s| (s.original.as_str(), s.category)).collect::<Vec<_>>(), [("teh", Category::Spelling)]);
+        assert_eq!(llm.0.load(std::sync::atomic::Ordering::Relaxed), 0);
+        // Proofreading passages without an instruction rewords nothing either.
+        let p = engine.proofread(&CheckRequest::new(text), "");
+        assert!(p.chunks.iter().all(|c| !c.holistic));
+        assert_eq!(p.chunks.iter().map(|c| c.proposed.as_str()).collect::<String>(), "We will be conducting a review of the figures next week. I read the report today.");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A stand-in model that fixes "teh" and counts its calls.
@@ -1194,23 +1188,6 @@ mod tests {
     }
 
     #[test]
-    fn helpful_wording_is_asked_alongside_the_corrections() {
-        use super::*;
-        let llm = Arc::new(SlowLlm(Default::default()));
-        let dir = std::env::temp_dir().join(format!("openproof-alongside-{}", std::process::id()));
-        let config = Config { suggestions: "helpful".into(), ..Config::default() };
-        let engine = Engine::with_llm(config, Paths { root: dir.clone() }, Some(llm.clone()));
-        let text = "I saw teh cat in the garden today. Then teh dog came home after the walk.";
-        let started = std::time::Instant::now();
-        let r = engine.check(&CheckRequest { text: text.into(), ..Default::default() });
-        // Four calls (two per sentence), all at once: about one call's time.
-        assert_eq!(llm.0.load(std::sync::atomic::Ordering::Relaxed), 4);
-        assert!(started.elapsed() < std::time::Duration::from_millis(550), "took {:?}", started.elapsed());
-        assert_eq!(r.suggestions.iter().filter(|s| s.category != Category::Clarity).count(), 2);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
     fn accepting_a_fix_needs_no_new_model_call() {
         use super::*;
         let llm = Arc::new(FakeLlm(Default::default()));
@@ -1232,8 +1209,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// Fixes "teh" sentence by sentence; proofreading a passage it joins
-    /// "Thanks. Speak soon." into one sentence.
+    /// Fixes "teh" sentence by sentence; proofreading a passage (with an
+    /// instruction) it joins "Thanks. Speak soon." into one sentence.
     struct PassageLlm;
 
     impl super::Llm for PassageLlm {
@@ -1257,7 +1234,7 @@ mod tests {
         let engine = Engine::with_llm(config, Paths { root: dir.clone() }, Some(Arc::new(PassageLlm)));
         // Short paragraphs join the next passage; a full one ends it.
         let text = "Hi James, I read teh report today. It looks good to me.\n\nThanks. Speak soon.\n\nOne more thing here now.";
-        let r = engine.proofread(&CheckRequest::new(text), "");
+        let r = engine.proofread(&CheckRequest::new(text), "join short sentences");
         let got: Vec<(&str, &str, bool)> = r.chunks.iter().map(|c| (c.original.as_str(), c.proposed.as_str(), c.holistic)).collect();
         assert_eq!(
             got,

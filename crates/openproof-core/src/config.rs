@@ -15,16 +15,14 @@ pub struct Config {
     pub hotkey: String,
     /// Default instruction for how text should read.
     pub default_style: String,
-    /// Offer a rewrite when a whole sentence is hard to follow.
+    /// Offer a corrected sentence when one makes no sense as written (only
+    /// asked about sentences with several mistakes). Wording is never
+    /// polished: OpenProof flags spelling and grammar mistakes only.
     pub clarity: bool,
-    /// Which sentences get a rewrite offered: "garbled" (only ones with
-    /// several mistakes) or "helpful" (any sentence a clearer, more precise
-    /// wording would improve; costs a second model call per sentence).
-    pub suggestions: String,
     /// How suggestions are shown: "word" (an underline per mistake, accepted
-    /// one by one) or "chunk" (one mark per passage of about `chunk_words`
-    /// words, shown as a before-and-after diff and accepted as a whole; the
-    /// default, so OpenProof proofreads rather than spell-checks).
+    /// one by one; the default) or "chunk" (one mark per passage of about
+    /// `chunk_words` words, shown as a before-and-after diff and accepted as
+    /// a whole).
     pub highlighting: String,
     /// Words per passage in chunk-level highlighting and the proofreader.
     pub chunk_words: usize,
@@ -91,8 +89,7 @@ impl Default for Config {
             hotkey: "Ctrl+Alt+Q".into(),
             default_style: "Polite, direct and easy to understand. Keep my voice.".into(),
             clarity: true,
-            suggestions: "garbled".into(),
-            highlighting: "chunk".into(),
+            highlighting: "word".into(),
             chunk_words: 100,
             llm: LlmConfig::default(),
             apps: default_apps(),

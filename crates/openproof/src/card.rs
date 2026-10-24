@@ -376,7 +376,7 @@ pub fn card_body(ui: &mut egui::Ui, card: &CardData, dark: bool) -> Option<Choic
                 let (context, e) = small_change(card);
                 punctuation_headline(&context[e.range.clone()], &e.replacement).unwrap_or_else(|| headline(card.category, phrase).into())
             }
-            Category::Clarity => "Clearer wording".into(),
+            Category::Clarity => "Hard to follow".into(),
             c => headline(c, phrase).into(),
         };
         ui.label(RichText::new(title).color(weak).size(13.0));

@@ -258,7 +258,7 @@ fn run_inner() -> Result<(), String> {
                     if !paths.notes().exists() {
                         let _ = std::fs::write(
                             paths.notes(),
-                            "# How you like your writing, one note per line, e.g. \"Sign off with Kind regards\".\n# OpenProof follows these when it proofreads, rewrites or suggests clearer wording.\n",
+                            "# How you like your writing, one note per line, e.g. \"Sign off with Kind regards\".\n# OpenProof follows these when it rewrites, or proofreads following your instruction.\n",
                         );
                     }
                     open_file(&paths.notes());
@@ -860,10 +860,10 @@ impl Worker {
         Some((c, inside))
     }
 
-    /// Proofreads the field's passages as a whole on another thread, once
-    /// its text has settled (chunk-level highlighting), so the marks and
-    /// the review panel can show changes that span sentences. One at a
-    /// time; when it finishes on outdated text it starts again.
+    /// Proofreads the field's passages on another thread, once its text has
+    /// settled (chunk-level highlighting). Without an instruction this only
+    /// groups the sentence fixes into passages; nothing is reworded. One at
+    /// a time; when it finishes on outdated text it starts again.
     fn proofread_later(&self) {
         static RUNNING: AtomicBool = AtomicBool::new(false);
         let Some((Source::Field(f), result)) = &self.last else { return };

@@ -95,7 +95,6 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut endpoint = "https://generativelanguage.googleapis.com/v1beta/openai".to_string();
     let mut key_env = "GEMINI_API_KEY".to_string();
     let mut reasoning = String::new();
-    let mut suggestions: Option<String> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -114,7 +113,6 @@ pub fn run(args: &[String]) -> Result<(), String> {
             "--cases" => cases_path = it.next().ok_or("--cases needs a path")?.clone(),
             "--server-args" => extra_args = it.next().ok_or("--server-args needs a value")?.split_whitespace().map(str::to_string).collect(),
             "--ctx" => ctx = it.next().and_then(|c| c.parse().ok()).ok_or("--ctx needs a number")?,
-            "--suggestions" => suggestions = Some(it.next().ok_or("--suggestions needs garbled or helpful")?.clone()),
             "--out" => out_path = Some(it.next().ok_or("--out needs a path")?.clone()),
             other => return Err(format!("unknown bench option {other}")),
         }
@@ -135,9 +133,6 @@ pub fn run(args: &[String]) -> Result<(), String> {
     for (file, remote) in targets {
         let mut cfg = Config::default();
         cfg.llm.gpu = gpu;
-        if let Some(s) = &suggestions {
-            cfg.suggestions = s.clone();
-        }
         let model_path = paths.model_path(file);
         let size_mb = std::fs::metadata(&model_path).map(|m| m.len() / 1_000_000).unwrap_or(0);
         let mut local = None;
