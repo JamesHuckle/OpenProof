@@ -1,4 +1,4 @@
-//! OpenProof engine: sentence-by-sentence corrections from a small local
+//! OpenProof engine: sentence-by-sentence corrections from a hosted
 //! language model, with guards that keep it to fixing mistakes.
 //!
 //! ```no_run
@@ -13,7 +13,6 @@
 pub mod config;
 pub mod diff;
 pub mod llm;
-pub mod models;
 pub mod process;
 pub mod prompt;
 pub mod text;
@@ -29,7 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use config::{Config, Paths};
 use diff::Edit;
-use llm::{FallbackLlm, LocalLlm, LocalLlmSettings, Llm, RemoteLlm};
+use llm::{Llm, RemoteLlm};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -296,35 +295,14 @@ const CACHE_LIMIT: usize = 4000;
 impl Engine {
     /// Builds the engine with the model backend described by `config.llm`.
     pub fn from_config(config: Config, paths: Paths) -> Self {
-        let local = || {
-            let _ = std::fs::create_dir_all(paths.logs());
-            LocalLlm::new(LocalLlmSettings {
-                server: paths.server_path(&config.llm),
-                model: paths.model_path(&config.llm.model),
-                gpu: config.llm.gpu,
-                threads: config.llm.threads,
-                ctx: config.llm.ctx,
-                idle_unload: Duration::from_secs(config.llm.idle_unload_secs.max(10)),
-                log_file: Some(paths.logs().join("llama-server.log")),
-                extra_args: config.llm.extra_args.clone(),
-            })
-        };
         let llm: Option<Arc<dyn Llm>> = match config.llm.mode.as_str() {
             "off" => None,
-            "remote" => {
-                let remote = RemoteLlm::new(
-                    &config.llm.endpoint,
-                    &config.llm.remote_model,
-                    std::env::var(&config.llm.api_key_env).ok(),
-                    &config.llm.reasoning_effort,
-                );
-                if config.llm.offline_fallback && paths.model_path(&config.llm.model).exists() {
-                    Some(Arc::new(FallbackLlm::new(remote, local())))
-                } else {
-                    Some(Arc::new(remote))
-                }
-            }
-            _ => Some(local()),
+            _ => Some(Arc::new(RemoteLlm::new(
+                &config.llm.endpoint,
+                &config.llm.remote_model,
+                std::env::var(&config.llm.api_key_env).ok(),
+                &config.llm.reasoning_effort,
+            ))),
         };
         Self::with_llm(config, paths, llm)
     }
@@ -675,7 +653,7 @@ impl Engine {
             return Ok(cached.clone());
         }
         let ask = || -> Result<Option<String>, String> {
-            let raw = llm.complete_in(1, &prompt::clarity_system(dialect), sentence, (sentence.len() / 2 + 64) as u32)?;
+            let raw = llm.complete(&prompt::clarity_system(dialect), sentence, (sentence.len() / 2 + 64) as u32)?;
             let rewrite = accept_clarity(sentence, corrected, &prompt::clean_output(sentence, &raw));
             let mut cache = self.clarity_cache.lock().unwrap();
             if cache.len() > CACHE_LIMIT {
@@ -843,7 +821,7 @@ impl Engine {
             return Ok(cached.clone());
         }
         let system = prompt::proofread_system(dialect, &style, &keep, instruction);
-        let raw = llm.complete_in(1, &system, &prompt::proofread_user(original, draft), (original.len() + 256) as u32)?;
+        let raw = llm.complete(&system, &prompt::proofread_user(original, draft), (original.len() + 256) as u32)?;
         let passage = self.accept_passage(original, &prompt::clean_passage(&raw), &keep, !instruction.trim().is_empty())?;
         let mut cache = self.passage_cache.lock().unwrap();
         if cache.len() > CACHE_LIMIT {
@@ -904,7 +882,7 @@ impl Engine {
     }
 }
 
-/// Guards against a small model rewriting or answering instead of
+/// Guards against the model rewriting or answering instead of
 /// correcting. Returns `None` when the output is rejected.
 fn accept_correction(original: &str, corrected: &str) -> Option<Vec<Edit>> {
     if corrected.is_empty() {

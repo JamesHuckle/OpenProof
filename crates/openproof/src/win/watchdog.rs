@@ -19,8 +19,7 @@ pub const EXIT_RESTART: i32 = 3;
 
 /// A thread that has gone this long without reporting in is stuck.
 const STUCK_MS: u64 = 45_000;
-/// Model calls time out on their own, but a long text on the offline
-/// model can take minutes.
+/// Each model call times out on its own, but a long text takes many calls.
 const STUCK_IN_MODEL_MS: u64 = 10 * 60_000;
 /// More restarts than this within `BURST` means something keeps failing:
 /// wait longer before the next one.

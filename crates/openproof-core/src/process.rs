@@ -1,9 +1,9 @@
-//! Makes sure a model server never outlives OpenProof.
+//! Makes sure a helper process never outlives OpenProof.
 
 use std::process::Child;
 
 /// Ties `child` to this process: when OpenProof exits or crashes, Windows
-/// closes the job and terminates the model server with it.
+/// closes the job and terminates the helper with it.
 #[cfg(windows)]
 pub fn kill_with_parent(child: &Child) {
     use std::os::windows::io::AsRawHandle;

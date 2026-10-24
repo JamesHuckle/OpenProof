@@ -7,7 +7,6 @@ mod card;
 mod png;
 mod review;
 mod server;
-mod setup;
 #[cfg(windows)]
 mod win;
 
@@ -16,23 +15,20 @@ use std::io::Read;
 use openproof_core::config::{Config, Paths};
 use openproof_core::{CheckRequest, Engine};
 
-const USAGE: &str = "OpenProof: local spelling, grammar and style checking for every app.
+const USAGE: &str = "OpenProof: spelling and grammar checking for every app.
 
 Usage:
   openproof                       Start the desktop app (tray, shortcut, checks as you type)
-  openproof setup [--model ID] [--gpu] [--list]
-                                  Download the llama.cpp runtime and a model
   openproof check [TEXT|-]        Check text (or stdin) and print suggestions
         --json                    Print the full result as JSON
-        --rules                   Rules only (no model)
         --app NAME                Use the style profile for an app, e.g. slack
   openproof rewrite [TEXT|-]      Rewrite text in an app's style (--app, --style)
   openproof proofread [TEXT|-]    Proofread in passages of about 100 words (--app, --json,
         --instruction 'friendlier, keep my sign-off')
   openproof add-word WORD         Add a word to your dictionary
-  openproof bench [--models a,b] [--cpu] [--out FILE]
+  openproof bench [--models a,b] [--cases FILE] [--out FILE]
   openproof serve [PORT]          Run only the local HTTP API (default port 38111)
-  openproof paths                 Show where settings, dictionary and models live
+  openproof paths                 Show where settings and the dictionary live
 ";
 
 #[cfg(windows)]
@@ -67,7 +63,6 @@ fn main() {
         Some("bench") => bench::run(&args[1..]),
         Some("review") => review::run(&args[1..]),
         Some("card") => card::run(),
-        Some("setup") => setup::run(&args[1..]),
         Some("serve") => {
             let port = args.get(1).and_then(|p| p.parse().ok()).unwrap_or(server::DEFAULT_PORT);
             let engine = std::sync::Arc::new(engine());
@@ -78,7 +73,7 @@ fn main() {
         }
         Some("paths") => {
             let p = Paths::discover();
-            println!("settings:   {}\ndictionary: {}\nmodels:     {}\nruntime:    {}", p.config().display(), p.dictionary().display(), p.models().display(), p.runtime().display());
+            println!("settings:   {}\ndictionary: {}", p.config().display(), p.dictionary().display());
             Ok(())
         }
         Some("-h" | "--help" | "help") => {

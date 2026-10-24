@@ -27,8 +27,8 @@ GET  /health
 
 ## Integration steps in OpenWhisper (proposed, not done)
 
-1. **Offline refine.** OpenWhisper's worker currently "refines" each transcript with an OpenAI chat call (`openai_client.polish`). Add a "Local (OpenProof)" refine option: POST the transcript to `/v1/check` and paste `corrected`, or to `/v1/rewrite` with the app's style for a fuller rewrite. Refine then works offline, at no cost, and with the same per-app styles.
-2. **One tray, one model.** OpenWhisper can start `openproof.exe` as a Tauri sidecar (it already ships `binaries/`), so users install one thing. Both apps share one loaded model through the API.
+1. **OpenProof refine.** OpenWhisper's worker currently "refines" each transcript with an OpenAI chat call (`openai_client.polish`). Add an "OpenProof" refine option: POST the transcript to `/v1/check` and paste `corrected`, or to `/v1/rewrite` with the app's style for a fuller rewrite. Refine then uses the same guards, dictionary and per-app styles as typed text.
+2. **One tray.** OpenWhisper can start `openproof.exe` as a Tauri sidecar (it already ships `binaries/`), so users install one thing.
 3. **Android.** See [android.md](android.md). The accessibility service OpenWhisper already has is the right place to host the check-as-you-type pill.
 
 Note: in OpenWhisper, every push to `main` is a full signed production release. These steps should land deliberately, with their own testing.

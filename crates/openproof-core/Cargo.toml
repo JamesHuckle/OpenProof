@@ -1,6 +1,6 @@
 [package]
 name = "openproof-core"
-description = "Sentence-level spelling, grammar and style engine built on a small local LLM"
+description = "Sentence-level spelling, grammar and style engine built on a hosted LLM"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

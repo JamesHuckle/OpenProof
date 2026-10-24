@@ -6,9 +6,8 @@ Nothing here is built yet. The desktop app comes first; this is how the same eng
 
 `openproof-core` is plain Rust with no Windows dependencies, so it builds for Android unchanged:
 
-- **Engine.** Build it with `cargo ndk -t arm64-v8a build --release` and call it from Kotlin through a small JNI shim (`check(text, app) -> json`). Without a rule engine it is tiny (a few MB).
-- **Model.** llama.cpp builds for Android (CPU, with optional OpenCL on Adreno). Use the same GGUF files, ideally the q4_0 variant (llama.cpp repacks q4_0 for ARM's matrix instructions). **Gemma 4 E2B** is the default on the phone too: Qualcomm's published llama.cpp speed on the Galaxy S26 Ultra's chip (Snapdragon 8 Elite Gen 5) is about 32 tokens/s, so a typical short sentence takes 0.3-0.4 s and a 20-word sentence about 1 s, faster than a laptop CPU. Its 3 GB file is memory-mapped and mostly embedding tables that are only looked up, so the app holds about 300 MB while checking. Load the model only while the user is typing and unload it after a minute or two idle. Android kills background apps that hold memory. See `bench/phone_projection.py` for the numbers.
-- `LocalLlm` already handles start-on-demand and idle unload. On Android, link llama.cpp in-process through JNI instead of spawning a server, because spawning is awkward there.
+- **Engine.** Build it with `cargo ndk -t arm64-v8a build --release` and call it from Kotlin through a small JNI shim (`check(text, app) -> json`). It is tiny (a few MB) and keeps the same prompt, guards and per-sentence cache as the desktop.
+- **Model.** The same hosted model as the desktop (`gemini-flash-latest` through Gemini's OpenAI-compatible endpoint), so the phone needs no model download and gets the desktop's accuracy. The API key comes from OpenWhisper's settings.
 
 ## Getting at the text
 
@@ -23,7 +22,6 @@ The accessibility event carries the package name (`com.Slack`, `com.whatsapp`, `
 
 ## Order of work
 
-1. JNI build of `openproof-core` and llama.cpp in-process, behind a setting in OpenWhisper Android.
-2. The Gemma 4 E2B download (3 GB) offered on first use over Wi-Fi.
-3. Bottom-sheet review UI and the pill count.
-4. Optional `SpellCheckerService`.
+1. JNI build of `openproof-core`, behind a setting in OpenWhisper Android, with the Gemini key in its settings.
+2. Bottom-sheet review UI and the pill count.
+3. Optional `SpellCheckerService`.

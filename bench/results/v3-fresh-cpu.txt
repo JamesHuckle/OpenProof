@@ -1,9 +1,0 @@
-gemma-4-E2B-it-Q4_K_M.gguf         fixed 29/30 ( 97%)  false alarms  0/20 (  0%)
-                                   5101 ms/sentence (p95 31752 ms), load 2848 ms, RAM 1588 MB ws / 286 MB private | 24 prompt + 12 generated tok/sentence at 8 / 5.6 tok/s
-Qwen3.5-4B-Q4_K_M.gguf             fixed 27/30 ( 90%)  false alarms  0/20 (  0%)
-                                   2348 ms/sentence (p95 3574 ms), load 5275 ms, RAM 3002 MB ws / 674 MB private | 26 prompt + 11 generated tok/sentence at 21 / 10.6 tok/s
-gemma-4-E4B-it-Q4_K_M.gguf         fixed 30/30 (100%)  false alarms  1/20 (  5%)
-                                   2062 ms/sentence (p95 3116 ms), load 3880 ms, RAM 3097 MB ws / 365 MB private | 24 prompt + 12 generated tok/sentence at 23 / 11.4 tok/s
-Qwen3.5-2B-Q4_K_M.gguf             fixed 25/30 ( 83%)  false alarms  2/20 ( 10%)
-                                   934 ms/sentence (p95 1429 ms), load 1936 ms, RAM 1436 MB ws / 428 MB private | 26 prompt + 11 generated tok/sentence at 57 / 24.6 tok/s
-wrote bench/results/v3-fresh-cpu.json

@@ -15,7 +15,6 @@ It sends real keystrokes, so run it while you are not typing:
 #>
 param(
     [string]$Exe = "$PSScriptRoot\..\target\release\openproof.exe",
-    [string]$Model = 'gemma-4-E2B-it-Q4_K_M.gguf',
     [string[]]$Sentences = @(
         'hi Sarah, i recieved you''re email about the padel tournament. ',
         'Me and Tom was planning to come but we has a problem with the booking. ',
@@ -77,20 +76,13 @@ $page = Join-Path $work 'demo.html'
 </div></body></html>
 '@ | Set-Content -Path $page -Encoding UTF8
 
-$realHome = Join-Path $env:LOCALAPPDATA 'OpenProof'
+# Isolated settings; the default model (Gemini, key in GEMINI_API_KEY).
 $testHome = Join-Path $work 'home'
 New-Item -ItemType Directory -Path $testHome | Out-Null
-$modelPath = (Join-Path $realHome "models\$Model").Replace('\', '/')
-$server = (Join-Path $realHome 'runtime\cpu\llama-server.exe').Replace('\', '/')
 @"
 auto_check = true
 hotkey = "Ctrl+Alt+Shift+F9"
 app = []
-
-[llm]
-mode = "local"
-model = "$modelPath"
-server = "$server"
 "@ | Set-Content -Path (Join-Path $testHome 'config.toml') -Encoding ASCII
 
 function Get-MessageBox($hwnd) {

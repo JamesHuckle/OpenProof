@@ -79,8 +79,8 @@ pub fn run() -> Result<(), String> {
 
 /// Takes a variable missing from this process's environment (the API key)
 /// from the user's saved environment variables. A program started before
-/// the key was saved passes on its old environment, and OpenProof would
-/// quietly fall back to the slower offline model.
+/// the key was saved passes on its old environment, and every check would
+/// fail without it.
 fn load_user_variable(name: &str) {
     use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegGetValueW};
     if name.is_empty() || std::env::var_os(name).is_some() {
@@ -272,9 +272,6 @@ fn run_inner() -> Result<(), String> {
                     }
                     open_file(&paths.dictionary());
                 } else if ev.id == quit.id() {
-                    if let Some(llm) = engine.llm() {
-                        llm.unload();
-                    }
                     super::cardhost::stop();
                     PostQuitMessage(0);
                 }

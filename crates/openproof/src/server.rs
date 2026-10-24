@@ -82,7 +82,7 @@ fn route(engine: &Engine, method: &Method, url: &str, body: &str) -> (u16, Value
     match (method, url) {
         (Method::Get, "/v1/status") => (200, STATUS.lock().unwrap().clone().unwrap_or(json!({}))),
         (Method::Get, "/v1/underlines") => (200, UNDERLINES.lock().unwrap().clone().unwrap_or(json!([]))),
-        (Method::Get, "/health") => (200, json!({"ok": true, "model": engine.llm().map(|l| l.describe()), "loaded": engine.llm().map(|l| l.is_loaded())})),
+        (Method::Get, "/health") => (200, json!({"ok": true, "model": engine.llm().map(|l| l.describe())})),
         (Method::Post, "/v1/check") => match serde_json::from_str::<CheckRequest>(body) {
             Ok(req) => (200, serde_json::to_value(engine.check(&req)).unwrap()),
             Err(e) => (400, json!({"error": e.to_string()})),

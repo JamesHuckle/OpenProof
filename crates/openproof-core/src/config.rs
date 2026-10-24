@@ -35,35 +35,17 @@ pub struct Config {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LlmConfig {
-    /// "local" runs llama-server on demand, "remote" calls `endpoint`,
-    /// "off" disables checking.
+    /// "off" disables checking; anything else calls `endpoint`.
     pub mode: String,
-    /// GGUF file name (inside the models folder) or absolute path.
-    pub model: String,
-    /// llama-server executable; empty means the bundled runtime.
-    pub server: String,
-    /// Offload layers to the GPU (Vulkan build). About 25% faster on an
-    /// integrated GPU but needs ~5x the private RAM, so it is off by default.
-    pub gpu: bool,
-    /// Unload the model after this many idle seconds, freeing its RAM.
-    pub idle_unload_secs: u64,
-    /// OpenAI-compatible base URL used when mode = "remote".
+    /// OpenAI-compatible base URL.
     pub endpoint: String,
-    /// Model name sent to the remote endpoint.
+    /// Model name sent to the endpoint.
     pub remote_model: String,
-    /// Environment variable holding the remote API key.
+    /// Environment variable holding the API key.
     pub api_key_env: String,
-    /// `reasoning_effort` sent to the remote model ("none", "minimal",
-    /// "low"...); empty sends nothing. Thinking costs seconds per sentence.
+    /// `reasoning_effort` sent to the model ("none", "minimal", "low"...);
+    /// empty sends nothing. Thinking costs seconds per sentence.
     pub reasoning_effort: String,
-    /// In remote mode, use the local model while the endpoint can't be
-    /// reached (offline, or a bad key).
-    pub offline_fallback: bool,
-    pub threads: u32,
-    /// Context window in tokens (one sentence needs a few hundred).
-    pub ctx: u32,
-    /// Extra llama-server arguments.
-    pub extra_args: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -100,19 +82,11 @@ impl Default for Config {
 impl Default for LlmConfig {
     fn default() -> Self {
         Self {
-            mode: "local".into(),
-            model: crate::models::DEFAULT_MODEL.file.into(),
-            server: String::new(),
-            gpu: false,
-            idle_unload_secs: 600,
-            endpoint: "https://api.openai.com/v1".into(),
-            remote_model: "gpt-5-mini".into(),
-            api_key_env: "OPENAI_API_KEY".into(),
-            reasoning_effort: String::new(),
-            offline_fallback: true,
-            threads: 4,
-            ctx: 2048,
-            extra_args: Vec::new(),
+            mode: "remote".into(),
+            endpoint: "https://generativelanguage.googleapis.com/v1beta/openai".into(),
+            remote_model: "gemini-flash-latest".into(),
+            api_key_env: "GEMINI_API_KEY".into(),
+            reasoning_effort: "low".into(),
         }
     }
 }
@@ -230,34 +204,10 @@ impl Paths {
     pub fn rejected(&self) -> PathBuf {
         self.root.join("rejected.txt")
     }
-    pub fn models(&self) -> PathBuf {
-        self.root.join("models")
-    }
-    pub fn runtime(&self) -> PathBuf {
-        self.root.join("runtime")
-    }
     pub fn logs(&self) -> PathBuf {
         self.root.join("logs")
     }
 
-    pub fn model_path(&self, model: &str) -> PathBuf {
-        let p = PathBuf::from(model);
-        if p.is_absolute() { p } else { self.models().join(model) }
-    }
-
-    /// The llama-server binary: configured path, else the GPU (Vulkan) build
-    /// when wanted and present, else the CPU build.
-    pub fn server_path(&self, cfg: &LlmConfig) -> PathBuf {
-        if !cfg.server.is_empty() {
-            return PathBuf::from(&cfg.server);
-        }
-        let exe = if cfg!(windows) { "llama-server.exe" } else { "llama-server" };
-        let gpu = self.runtime().join("vulkan").join(exe);
-        if cfg.gpu && gpu.exists() {
-            return gpu;
-        }
-        self.runtime().join("cpu").join(exe)
-    }
 }
 
 #[cfg(test)]

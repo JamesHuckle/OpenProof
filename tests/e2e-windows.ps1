@@ -141,22 +141,15 @@ if ('$Tall' -eq 'True') {
 "@ | Set-Content -Path $targetScript -Encoding UTF8
 }
 
-# Isolated settings and dictionary; reuse the installed model and runtime.
-$realHome = Join-Path $env:LOCALAPPDATA 'OpenProof'
+# Isolated settings and dictionary; the default model (Gemini, key in
+# GEMINI_API_KEY).
 $testHome = Join-Path $work 'home'
 New-Item -ItemType Directory -Path $testHome | Out-Null
-$model = (Join-Path $realHome 'models\gemma-4-E2B-it-Q4_K_M.gguf').Replace('\', '/')
-$server = (Join-Path $realHome 'runtime\cpu\llama-server.exe').Replace('\', '/')
 @"
 auto_check = true
 hotkey = "Ctrl+Alt+Shift+F9"
 highlighting = "$(if ($Chunk) { 'chunk' } else { 'word' })"
 app = []
-
-[llm]
-mode = "local"
-model = "$model"
-server = "$server"
 "@ | Set-Content -Path (Join-Path $testHome 'config.toml') -Encoding ASCII
 
 $started = @()
@@ -337,9 +330,6 @@ finally {
     foreach ($p in @(Get-Process openproof -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $app.Id -and $_.StartTime -gt $app.StartTime })) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
     foreach ($p in $started) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
     Start-Sleep -Milliseconds 500
-    # Only the test's own model server; yours keeps running.
-    $leftover = Get-Process llama-server -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '*OpenProof*' -and $app -and $_.StartTime -gt $app.StartTime }
-    if ($leftover) { Write-Host "llama-server still running: $($leftover.Id)"; $result = 'FAIL' } else { Write-Host 'llama-server stopped with the app' }
     $log = Join-Path $testHome 'logs\openproof.log'
     if (Test-Path $log) { Get-Content $log | ForEach-Object { Write-Host "log: $_" } }
     Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue

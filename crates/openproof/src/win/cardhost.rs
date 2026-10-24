@@ -121,7 +121,7 @@ pub fn hide() {
     send(&card::Command::Hide);
 }
 
-/// Stops the helper (frees its memory), e.g. when the model unloads.
+/// Stops the helper (frees its memory), e.g. when OpenProof quits.
 pub fn stop() {
     send(&card::Command::Quit);
     *HELPER.lock().unwrap() = None;

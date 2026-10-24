@@ -110,7 +110,7 @@ $port = Get-Random -Minimum 39000 -Maximum 39900
 $llm = if ($Model -eq 'gemini') {
     @('endpoint = "https://generativelanguage.googleapis.com/v1beta/openai"', 'remote_model = "gemini-flash-latest"', 'reasoning_effort = "low"', "api_key_env = `"$KeyEnv`"") -join "`n"
 } else {
-    @("endpoint = `"http://127.0.0.1:$port/v1`"", 'remote_model = "fake"', 'api_key_env = ""') -join "`n"
+    @("endpoint = `"http://127.0.0.1:$port/v1`"", 'remote_model = "fake"', 'api_key_env = ""', 'reasoning_effort = ""') -join "`n"
 }
 @"
 auto_check = true
@@ -122,7 +122,6 @@ app = []
 [llm]
 mode = "remote"
 $llm
-offline_fallback = false
 "@ | Set-Content (Join-Path $home_ 'config.toml') -Encoding ASCII
 $cardFile = Join-Path $work 'card.json'
 

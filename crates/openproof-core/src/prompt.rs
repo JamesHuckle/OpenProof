@@ -1,4 +1,4 @@
-//! Prompts for the small model and clean-up of what it returns.
+//! Prompts for the model and clean-up of what it returns.
 
 pub fn correction_system(dialect: &str, style: &str, keep_words: &[String]) -> String {
     let mut s = format!(
@@ -109,7 +109,7 @@ pub fn clean_passage(output: &str) -> String {
     out.trim().to_string()
 }
 
-/// Strips wrappers small models sometimes add: thinking blocks, labels,
+/// Strips wrappers models sometimes add: thinking blocks, labels,
 /// code fences and quotes the original did not have.
 pub fn clean_output(original: &str, output: &str) -> String {
     let mut out = output.to_string();

@@ -1,9 +1,0 @@
-gemma-4-E2B-it-Q4_K_M.gguf         fixed 29/30 ( 97%)  false alarms  0/20 (  0%)
-                                   1158 ms/sentence (p95 1959 ms), load 2765 ms, RAM 1588 MB ws / 286 MB private | 22 prompt + 10 generated tok/sentence at 39 / 18.1 tok/s
-Qwen3.5-4B-Q4_K_M.gguf             fixed 27/30 ( 90%)  false alarms  0/20 (  0%)
-                                   2690 ms/sentence (p95 4610 ms), load 2759 ms, RAM 3002 MB ws / 674 MB private | 25 prompt + 10 generated tok/sentence at 18 / 8.1 tok/s
-gemma-4-E4B-it-Q4_K_M.gguf         fixed 30/30 (100%)  false alarms  0/20 (  0%)
-                                   2437 ms/sentence (p95 4133 ms), load 3875 ms, RAM 3097 MB ws / 364 MB private | 22 prompt + 10 generated tok/sentence at 18 / 8.7 tok/s
-Qwen3.5-2B-Q4_K_M.gguf             fixed 25/30 ( 83%)  false alarms  0/20 (  0%)
-                                   1063 ms/sentence (p95 1700 ms), load 2139 ms, RAM 1437 MB ws / 429 MB private | 25 prompt + 10 generated tok/sentence at 46 / 19.9 tok/s
-wrote bench/results/v3-dev-cpu.json
