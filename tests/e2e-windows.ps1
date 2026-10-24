@@ -189,6 +189,19 @@ try {
     }
     [Microsoft.VisualBasic.Interaction]::AppActivate($target.Id) | Out-Null
     Start-Sleep -Milliseconds 400
+    # Windows refuses the foreground to a window started from a background
+    # job (the test VM's): click its title bar, as a person would.
+    $fgPid = 0; [OpenProofE2E.W]::GetWindowThreadProcessId([OpenProofE2E.W]::GetForegroundWindow(), [ref]$fgPid) | Out-Null
+    if ($fgPid -ne $target.Id) {
+        Add-Type -Namespace OpenProofE2E -Name R -MemberDefinition '[StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; } [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);'
+        $wr = New-Object OpenProofE2E.R+RECT
+        if ([OpenProofE2E.R]::GetWindowRect((Get-Process -Id $target.Id).MainWindowHandle, [ref]$wr)) {
+            [OpenProofIdle]::SetCursorPos([int](($wr.L + $wr.R) / 2), $wr.T + 12) | Out-Null
+            Start-Sleep -Milliseconds 60
+            [OpenProofIdle]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); [OpenProofIdle]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+            Start-Sleep -Milliseconds 400
+        }
+    }
     Assert-TargetInFront
     if (-not $Prefill) { [Windows.Forms.SendKeys]::SendWait($Text) }
 
@@ -220,7 +233,8 @@ try {
         # One mark for the whole sentence, not one per word.
         $deadline = (Get-Date).AddSeconds(10)
         while ($true) {
-            $marks = @(Invoke-RestMethod "$api/v1/underlines" -TimeoutSec 5)
+            # (An empty answer until the first marks are drawn.)
+            $marks = @(Invoke-RestMethod "$api/v1/underlines" -TimeoutSec 5 | Where-Object { $_.original })
             if ($marks.Count -eq 1 -and $marks[0].original.Trim() -eq $Text.Trim()) { break }
             if ((Get-Date) -gt $deadline) { throw "expected one passage mark over the sentence, got: $(($marks | ForEach-Object { $_.original }) -join ' | ')" }
             Start-Sleep -Milliseconds 200

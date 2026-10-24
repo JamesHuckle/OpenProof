@@ -87,10 +87,11 @@ $steps = @(
     @('recieved', 'received')
 )
 
-if ($Target -eq 'chrome-gmail-pasted') {
+if ($Target -eq 'chrome-gmail-pasted' -and $Scenario -eq 'accept-each') {
     # James's Gmail draft of 2026-10-24 as Gmail holds it (pasted paragraphs,
     # curly and straight apostrophes), with mistakes after the first
-    # paragraph, where Chrome's character offsets used to drift.
+    # paragraph, where Chrome's character offsets used to drift. Other
+    # scenarios keep their own drafts, laid out the same way.
     $q = [char]0x2019
     $draft = "Thanks for the intro, Rohin.`n`nAnkush and Rajan, it${q}s a plesure. I'm looking forward to chatting and learning more about what your working on. Please let me know a few times that work for you to connect, or feel free to send over a calender link.`n`nBest regards,`n`nJames"
     $rules.fix = @{ 'plesure' = 'pleasure'; 'your working' = "you're working"; 'calender' = 'calendar' }
