@@ -549,7 +549,7 @@ impl Engine {
                                 && (clarity_cached() || budget.checked_sub(1).map(|b| budget = b).is_some())
                             {
                                 let corrected = diff::apply_edits(s, &edits);
-                                match self.clarify_sentence(llm.as_ref(), s, &corrected, dialect, &style, helpful) {
+                                match self.clarify_sentence(llm.as_ref(), s, &|| corrected.clone(), dialect, &style, helpful) {
                                     Ok(Some(rewrite))
                                         if protected.iter().filter(|p| text::overlaps(&sentence.range, p)).all(|p| rewrite.contains(&text[p.clone()]))
                                             && keep.iter().all(|w| rewrite.contains(w.as_str())) =>
@@ -677,16 +677,23 @@ impl Engine {
 
     /// A clearer rewrite of `sentence` if the model finds it hard to follow,
     /// or with `helpful`, if clearer or more precise wording would improve it
-    /// (`corrected` is the sentence with its word-level fixes applied).
-    fn clarify_sentence(&self, llm: &dyn Llm, sentence: &str, corrected: &str, dialect: &str, style: &str, helpful: bool) -> Result<Option<String>, String> {
+    /// (`corrected` gives the sentence with its word-level fixes applied; it
+    /// is worked out while the model is asked, so the two calls a sentence
+    /// needs can run at the same time).
+    fn clarify_sentence(&self, llm: &dyn Llm, sentence: &str, corrected: &(dyn Fn() -> String + Sync), dialect: &str, style: &str, helpful: bool) -> Result<Option<String>, String> {
         let key = clarity_key(sentence, dialect, style, helpful);
         if let Some(cached) = self.clarity_cache.lock().unwrap().get(&key) {
             return Ok(cached.clone());
         }
         let ask = || -> Result<Option<String>, String> {
             let system = if helpful { prompt::polish_system(dialect, style) } else { prompt::clarity_system(dialect, style) };
-            let raw = llm.complete_in(1, &system, sentence, (sentence.len() / 2 + 64) as u32)?;
-            let rewrite = accept_clarity(sentence, corrected, &prompt::clean_output(sentence, &raw), helpful);
+            let (raw, corrected) = std::thread::scope(|scope| {
+                let asked = scope.spawn(|| llm.complete_in(1, &system, sentence, (sentence.len() / 2 + 64) as u32));
+                let corrected = corrected();
+                (asked.join().unwrap_or_else(|_| Err("the model call failed".into())), corrected)
+            });
+            let raw = raw?;
+            let rewrite = accept_clarity(sentence, &corrected, &prompt::clean_output(sentence, &raw), helpful);
             let mut cache = self.clarity_cache.lock().unwrap();
             if cache.len() > CACHE_LIMIT {
                 cache.clear();
@@ -800,12 +807,14 @@ impl Engine {
         ProofreadResult { text: result.text, chunks, model_error: result.model_error, millis: started.elapsed().as_millis() as u64, check_millis }
     }
 
-    /// Asks the model about every sentence that isn't cached yet, several
-    /// at a time (corrections first, then wording), so a fresh text takes
-    /// about as long as its slowest sentence rather than all of them.
-    /// Honours `only_complete` and `clarity`; `check` then reads the cache.
+    /// Asks the model about every sentence that isn't cached yet, all at
+    /// once (up to `AT_ONCE` calls in flight), so a fresh text takes about
+    /// as long as its slowest sentence rather than all of them. With
+    /// helpful suggestions a sentence's two calls (corrections and wording)
+    /// also run at the same time. Honours `only_complete` and `clarity`;
+    /// `check` then reads the cache.
     pub fn prefetch(&self, req: &CheckRequest) {
-        const AT_ONCE: usize = 8;
+        const AT_ONCE: usize = 16;
         let Some(llm) = &self.llm else { return };
         let text = req.text.as_str();
         let (style, fix_style) = (self.style_for(req), self.fix_style(req));
@@ -814,41 +823,41 @@ impl Engine {
             (c.dialect_name(), c.clarity && req.clarity)
         };
         let helpful = self.helpful_suggestions();
-        let sentences: Vec<(&str, bool)> = text::split_sentences(text)
+        let fixed = |s: &str| self.cache.lock().unwrap().contains_key(&self.correction_key(s, dialect, &fix_style));
+        let worded = |s: &str| self.clarity_cache.lock().unwrap().contains_key(&clarity_key(s, dialect, &style, helpful));
+        // (sentence, whether its wording may need a look)
+        let todo: Vec<(&str, bool)> = text::split_sentences(text)
             .into_iter()
             .filter(|s| s.complete || !req.only_complete)
-            .map(|s| (&text[s.range], s.complete))
+            .map(|s| (&text[s.range.clone()], clarity && s.complete))
             .filter(|(s, _)| s.split_whitespace().count() >= 2 && s.chars().any(char::is_alphabetic))
+            .map(|(s, w)| (s, w && s.split_whitespace().count() >= 5))
+            .filter(|(s, w)| !fixed(s) || (*w && !worded(s)))
             .collect();
-        let uncached: Vec<&str> = sentences.iter().map(|(s, _)| *s).filter(|s| !self.cache.lock().unwrap().contains_key(&self.correction_key(s, dialect, &fix_style))).collect();
-        for batch in uncached.chunks(AT_ONCE) {
-            std::thread::scope(|scope| {
-                for s in batch {
-                    let fix_style = &fix_style;
-                    scope.spawn(move || self.correct_sentence(llm.as_ref(), s, dialect, fix_style));
-                }
-            });
-        }
-        if !clarity {
-            return;
-        }
-        let wording: Vec<(&str, String)> = sentences
-            .iter()
-            .filter(|(s, complete)| *complete && s.split_whitespace().count() >= 5)
-            .filter(|(s, _)| !self.clarity_cache.lock().unwrap().contains_key(&clarity_key(s, dialect, &style, helpful)))
-            .filter_map(|(s, _)| {
-                let fixes = self.cache.lock().unwrap().get(&self.correction_key(s, dialect, &fix_style)).cloned()?;
-                (helpful || looks_garbled(&fixes)).then(|| (*s, diff::apply_edits(s, &fixes.unwrap_or_default())))
-            })
-            .collect();
-        for batch in wording.chunks(AT_ONCE) {
-            std::thread::scope(|scope| {
-                for (s, corrected) in batch {
-                    let style = &style;
-                    scope.spawn(move || self.clarify_sentence(llm.as_ref(), s, corrected, dialect, style, helpful));
-                }
-            });
-        }
+        let one = |s: &str, wording: bool| {
+            let correct = || self.correct_sentence(llm.as_ref(), s, dialect, &fix_style);
+            let corrected = || diff::apply_edits(s, &correct().ok().flatten().unwrap_or_default());
+            if wording && helpful && !worded(s) {
+                // Both calls at once: the wording call starts while the corrections come back.
+                let _ = self.clarify_sentence(llm.as_ref(), s, &corrected, dialect, &style, helpful);
+            } else if let Ok(fixes) = correct()
+                && wording
+                && looks_garbled(&fixes)
+            {
+                let corrected = diff::apply_edits(s, &fixes.unwrap_or_default());
+                let _ = self.clarify_sentence(llm.as_ref(), s, &|| corrected.clone(), dialect, &style, helpful);
+            }
+        };
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..todo.len().min(AT_ONCE) {
+                scope.spawn(|| {
+                    while let Some(&(s, wording)) = todo.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                        one(s, wording);
+                    }
+                });
+            }
+        });
     }
 
     /// One passage proofread as a whole, cached by content and context.
@@ -1181,6 +1190,23 @@ mod tests {
         assert_eq!(r.suggestions.len(), 4);
         assert!(started.elapsed() < std::time::Duration::from_millis(900), "took {:?}", started.elapsed());
         assert_eq!(llm.0.load(std::sync::atomic::Ordering::Relaxed), 4);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn helpful_wording_is_asked_alongside_the_corrections() {
+        use super::*;
+        let llm = Arc::new(SlowLlm(Default::default()));
+        let dir = std::env::temp_dir().join(format!("openproof-alongside-{}", std::process::id()));
+        let config = Config { suggestions: "helpful".into(), ..Config::default() };
+        let engine = Engine::with_llm(config, Paths { root: dir.clone() }, Some(llm.clone()));
+        let text = "I saw teh cat in the garden today. Then teh dog came home after the walk.";
+        let started = std::time::Instant::now();
+        let r = engine.check(&CheckRequest { text: text.into(), ..Default::default() });
+        // Four calls (two per sentence), all at once: about one call's time.
+        assert_eq!(llm.0.load(std::sync::atomic::Ordering::Relaxed), 4);
+        assert!(started.elapsed() < std::time::Duration::from_millis(550), "took {:?}", started.elapsed());
+        assert_eq!(r.suggestions.iter().filter(|s| s.category != Category::Clarity).count(), 2);
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -75,6 +75,8 @@ pub struct RemoteLlm {
     /// Set once the model rejected `reasoning_effort` (an alias such as
     /// gemini-flash-latest moved to a model without that level).
     skip_reasoning: std::sync::atomic::AtomicBool,
+    /// Seconds since the epoch of the last request (calls or warm-ups).
+    last_call: std::sync::atomic::AtomicU64,
     agent: ureq::Agent,
 }
 
@@ -82,10 +84,15 @@ impl RemoteLlm {
     pub fn new(base_url: &str, model: &str, api_key: Option<String>, reasoning_effort: &str) -> Self {
         // A short deadline: a check that waits longer is no use, and an
         // offline laptop should fall back to the local model quickly.
+        // Sentences are checked many at a time: keep that many connections
+        // open between checks, so the next ones skip the TLS handshake.
         let agent = ureq::Agent::config_builder()
             .timeout_connect(Some(Duration::from_secs(3)))
             .timeout_global(Some(Duration::from_secs(15)))
             .http_status_as_error(false)
+            .max_idle_connections(32)
+            .max_idle_connections_per_host(16)
+            .max_idle_age(Duration::from_secs(120))
             .build()
             .into();
         Self {
@@ -94,6 +101,7 @@ impl RemoteLlm {
             api_key,
             reasoning_effort: reasoning_effort.trim().into(),
             skip_reasoning: Default::default(),
+            last_call: Default::default(),
             agent,
         }
     }
@@ -113,8 +121,50 @@ impl RemoteLlm {
     }
 }
 
+/// Appends one line per model call to `OPENPROOF_TRACE_FILE`, when set
+/// (tests and performance work): when it started, how long it took, which
+/// prompt, how long the sentence was and whether it worked. Never the text.
+fn trace(system: &str, user: &str, started: std::time::SystemTime, took: Duration, ok: bool) {
+    static FILE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    let Some(path) = FILE.get_or_init(|| std::env::var_os("OPENPROOF_TRACE_FILE").map(PathBuf::from)) else { return };
+    let at = started.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let prompt: String = system.split_whitespace().take(3).collect::<Vec<_>>().join(" ");
+    let line = json!({"at_ms": at, "ms": took.as_millis() as u64, "prompt": prompt, "chars": user.chars().count(), "ok": ok}).to_string();
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
 impl Llm for RemoteLlm {
     fn complete(&self, system: &str, user: &str, max_tokens: u32) -> Result<String, String> {
+        let (started, clock) = (std::time::SystemTime::now(), Instant::now());
+        self.last_call.store(started.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()), std::sync::atomic::Ordering::Relaxed);
+        let out = self.complete_untraced(system, user, max_tokens);
+        trace(system, user, started, clock.elapsed(), out.is_ok());
+        out
+    }
+    fn describe(&self) -> String {
+        format!("{} at {}", self.model, self.base_url)
+    }
+    /// Opens a connection ahead of the first check (a text box was just
+    /// focused): listing the models costs no tokens.
+    fn preload(&self) {
+        // A connection used in the last minute is still open.
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        if now.saturating_sub(self.last_call.swap(now, std::sync::atomic::Ordering::Relaxed)) < 60 {
+            return;
+        }
+        let mut req = self.agent.get(&format!("{}/models", self.base_url));
+        if let Some(key) = &self.api_key {
+            req = req.header("Authorization", &format!("Bearer {key}"));
+        }
+        let _ = req.call().map(|mut r| r.body_mut().read_to_vec());
+    }
+}
+
+impl RemoteLlm {
+    fn complete_untraced(&self, system: &str, user: &str, max_tokens: u32) -> Result<String, String> {
         use std::sync::atomic::Ordering::Relaxed;
         let reasoning = !self.reasoning_effort.is_empty() && !self.skip_reasoning.load(Relaxed);
         match self.request(system, user, max_tokens, reasoning) {
@@ -125,9 +175,6 @@ impl Llm for RemoteLlm {
             }
             other => other,
         }
-    }
-    fn describe(&self) -> String {
-        format!("{} at {}", self.model, self.base_url)
     }
 }
 
@@ -185,9 +232,13 @@ impl Llm for FallbackLlm {
         self.local.is_loaded()
     }
     /// Loads the local model only while the remote is failing.
+    /// Loads the local model while the remote is failing; otherwise opens
+    /// a connection to the remote.
     fn preload(&self) {
         if self.remote_down() {
             self.local.preload();
+        } else {
+            self.remote.preload();
         }
     }
 }

@@ -19,8 +19,12 @@ param(
     [Parameter(Mandatory)][string]$Exe,
     [Parameter(Mandatory)][string]$Out,
     [ValidateSet('chrome-textarea', 'chrome-editable', 'wpf')][string]$Target = 'chrome-textarea',
-    [ValidateSet('accept-each', 'accept-while-busy', 'type-then-accept', 'chunk-accept', 'duplicates')][string]$Scenario = 'accept-each',
+    [ValidateSet('accept-each', 'accept-while-busy', 'type-then-accept', 'chunk-accept', 'duplicates', 'accept-all', 'typing')][string]$Scenario = 'accept-each',
     [int]$DelayMs = 1500,
+    # gemini: the real hosted model, set up as James runs it; the key comes
+    # from the environment variable named by -KeyEnv (never from a file).
+    [ValidateSet('fake', 'gemini')][string]$Model = 'fake',
+    [string]$KeyEnv = 'OPENPROOF_TEST_KEY',
     [int]$TimeoutSec = 90
 )
 $ErrorActionPreference = 'Stop'
@@ -82,6 +86,16 @@ if ($Scenario -eq 'duplicates') {
     $rules.polish = @{}
     $steps = @(, @('teh', 'the', 1))
 }
+if ($Scenario -in 'accept-all', 'typing') {
+    # A real email: accept whatever the model suggests (accept-all), or type
+    # it at a person's pace and time each sentence's underlines (typing).
+    $draft = "Hi Sam, thanks for sending the report over. I recieved it yesterday and had a quick look at teh numbers. Their are a few figures I want to check with you before Friday. Could you let me know wich version is the latest one? Of course we can still meet on Thursday if that suits you better."
+    $rules.fix['Their are'] = 'There are'
+    $mistakes = @('recieved', 'teh ', 'Their are', 'wich')
+    $steps = @()
+}
+$typed = $null
+if ($Scenario -eq 'typing') { $typed = $draft; $draft = '' }
 if ($Scenario -eq 'accept-while-busy') {
     # A longer draft: accept the first fix while the rest is still checking.
     $draft = $draft + " We should look at the numbers again before the call. I will bring the printed copies with me. Let me know if anything else comes up. Thanks again for all your help this week."
@@ -93,6 +107,11 @@ New-Item -ItemType Directory -Force $home_ | Out-Null
 $rulesFile = Join-Path $work 'rules.json'
 $rules | ConvertTo-Json -Depth 4 | Set-Content $rulesFile -Encoding UTF8
 $port = Get-Random -Minimum 39000 -Maximum 39900
+$llm = if ($Model -eq 'gemini') {
+    @('endpoint = "https://generativelanguage.googleapis.com/v1beta/openai"', 'remote_model = "gemini-flash-latest"', 'reasoning_effort = "low"', "api_key_env = `"$KeyEnv`"") -join "`n"
+} else {
+    @("endpoint = `"http://127.0.0.1:$port/v1`"", 'remote_model = "fake"', 'api_key_env = ""') -join "`n"
+}
 @"
 auto_check = true
 hotkey = "Ctrl+Alt+Shift+F9"
@@ -103,20 +122,19 @@ app = []
 
 [llm]
 mode = "remote"
-endpoint = "http://127.0.0.1:$port/v1"
-remote_model = "fake"
-api_key_env = ""
+$llm
 offline_fallback = false
 "@ | Set-Content (Join-Path $home_ 'config.toml') -Encoding ASCII
 $cardFile = Join-Path $work 'card.json'
 
 $started = @()
-$result = [ordered]@{ target = $Target; scenario = $Scenario; delayMs = $DelayMs; pass = $false; steps = @(); problems = @() }
+$result = [ordered]@{ target = $Target; scenario = $Scenario; model = $Model; delayMs = $DelayMs; pass = $false; steps = @(); problems = @() }
 function Problem([string]$m) { $script:result.problems += $m; Note 'PROBLEM' $m }
 
 try {
-    $fake = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'fake-llm.ps1'), '-Port', $port, '-Rules', $rulesFile, '-Log', (Join-Path $Out 'model-requests.jsonl') -WindowStyle Hidden -PassThru
-    $started += $fake
+    if ($Model -eq 'gemini' -and -not [Environment]::GetEnvironmentVariable($KeyEnv)) { throw "no API key in `$env:$KeyEnv" }
+    if ($Model -eq 'fake') { $fake = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'fake-llm.ps1'), '-Port', $port, '-Rules', $rulesFile, '-Log', (Join-Path $Out 'model-requests.jsonl') -WindowStyle Hidden -PassThru
+    $started += $fake }
 
     # --- The text box --------------------------------------------------------
     $chromeProfile = Join-Path $work 'chrome'
@@ -161,16 +179,17 @@ Add-Type -AssemblyName PresentationFramework
     $deadline = (Get-Date).AddSeconds(30)
     while (-not (Box-Window) -or $null -eq (Read-Text)) { if ((Get-Date) -gt $deadline) { throw 'the text box did not open' }; Start-Sleep -Milliseconds 200 }
     Start-Sleep -Milliseconds 800
-    if ((Read-Text) -ne $draft) { throw "the text box holds '$(Read-Text)', not the draft" }
+    if ($draft -and (Read-Text) -ne $draft) { throw "the text box holds '$(Read-Text)', not the draft" }
     Note 'box ready'
 
     # --- OpenProof -----------------------------------------------------------
     $env:OPENPROOF_HOME = $home_
     $env:OPENPROOF_ACCEPT_INJECTED = '1'
     $env:OPENPROOF_CARD_DEBUG_FILE = $cardFile
+    $env:OPENPROOF_TRACE_FILE = Join-Path $Out 'model-calls.jsonl'
     $app = Start-Process $Exe -PassThru
     $started += $app
-    Remove-Item Env:\OPENPROOF_HOME, Env:\OPENPROOF_ACCEPT_INJECTED, Env:\OPENPROOF_CARD_DEBUG_FILE
+    Remove-Item Env:\OPENPROOF_HOME, Env:\OPENPROOF_ACCEPT_INJECTED, Env:\OPENPROOF_CARD_DEBUG_FILE, Env:\OPENPROOF_TRACE_FILE
     $portFile = Join-Path $home_ 'api-port.txt'
     $deadline = (Get-Date).AddSeconds(20)
     while ($true) {
@@ -225,6 +244,88 @@ Add-Type -AssemblyName PresentationFramework
         Shot $shotName
         $card
     }
+    # Waits until checking is over: no "checking" badge and the same
+    # underlines for 3 s. Returns ms from now until the last change.
+    function Wait-Settled([int]$ms) {
+        $sw = [Diagnostics.Stopwatch]::StartNew(); $key = $null; $since = 0
+        while ($sw.ElapsedMilliseconds -lt $ms) {
+            $s = Sample
+            $k = "$($s.badge)|" + (@($s.underlines | ForEach-Object { $_.original }) -join '|')
+            if ($k -ne $key) { $key = $k; $since = $sw.ElapsedMilliseconds }
+            if ($s.badge -notlike 'Checking*' -and $sw.ElapsedMilliseconds - $since -ge 3000) { return $since }
+            Start-Sleep -Milliseconds 80
+        }
+        throw "checking did not settle within $ms ms"
+    }
+    # Accepts whatever is underlined, top to bottom, until nothing is.
+    function Run-AcceptAll {
+        $script:result.settledMs = $script:result.firstUnderlineMs + (Wait-Settled 60000)
+        Shot 'settled'
+        $script:result.suggested = @((Sample).underlines | ForEach-Object { $_.original })
+        Note 'suggestions' @{ n = $script:result.suggested.Count; them = $script:result.suggested }
+        foreach ($round in 1..15) {
+            $marks = @((Sample).underlines | Sort-Object { $_.rects[0][1] }, { $_.rects[0][0] })
+            if (-not $marks) { break }
+            $m = $marks[0]
+            Assert-BoxInFront
+            $card = Open-Card $m "card-$round"
+            $before = Read-Text
+            [UiTest]::Click([int]$card.accept[0], [int]$card.accept[1])
+            $step = [ordered]@{ original = $m.original; category = $card.category }
+            try { $step.textChangedMs = Wait-For { param($s) (Read-Text) -ne $before } 20000 'the text to change' }
+            catch { Problem "accepting '$($m.original)' never changed the text"; $step.textChangedMs = $null }
+            # Anything left re-checks; the next card should not wait long.
+            try { $step.settledMs = Wait-Settled 30000 } catch { Problem "no settling after accepting '$($m.original)'" }
+            $step.after = Read-Text
+            $step.stillMarked = [bool](@((Sample).underlines | Where-Object { $_.original -eq $m.original }).Count)
+            $script:result.steps += [pscustomobject]$step
+            Note 'accepted' $step
+        }
+    }
+    # Types the draft at a person's pace and notes, for each finished
+    # sentence, how long until its mistakes are underlined.
+    function Run-Typing {
+        $watch = @{ 'recieved' = $null; 'teh' = $null; 'Their' = $null; 'wich' = $null }
+        $ends = @{}
+        $look = {
+            $s = Sample
+            foreach ($w in @($watch.Keys)) {
+                if (-not $watch[$w] -and ($s.underlines | Where-Object { $_.original -like "*$w*" })) { $watch[$w] = $clock.ElapsedMilliseconds }
+            }
+        }
+        $chars = $typed.ToCharArray()
+        for ($i = 0; $i -lt $chars.Count; $i++) {
+            if ($i % 20 -eq 0) { Assert-BoxInFront }
+            $c = [string]$chars[$i]
+            [Windows.Forms.SendKeys]::SendWait($(if ('+^%~(){}[]'.Contains($c)) { "{$c}" } else { $c }))
+            if ('.?!'.Contains($c)) { $ends[$i] = $clock.ElapsedMilliseconds }
+            if ($i % 4 -eq 0) { & $look }
+            Start-Sleep -Milliseconds 45   # with SendWait, about 6-8 characters a second
+        }
+        $doneTyping = $clock.ElapsedMilliseconds
+        $deadline = $doneTyping + 60000
+        while (@($watch.Values | Where-Object { -not $_ }).Count -and $clock.ElapsedMilliseconds -lt $deadline) {
+            & $look
+            Start-Sleep -Milliseconds 80
+        }
+        Shot 'typed'
+        # Each mistake: from the end of its sentence to its underline.
+        foreach ($w in @($watch.Keys)) {
+            $at = $typed.IndexOf($w)
+            $end = $ends.Keys | Where-Object { $_ -ge $at } | Sort-Object | Select-Object -First 1
+            $sentenceAt = if ($null -ne $end) { $ends[$end] } else { $doneTyping }
+            $script:result.steps += [pscustomobject]@{
+                mistake = $w; sentenceEndMs = $sentenceAt; underlinedMs = $watch[$w]
+                afterSentenceMs = $(if ($watch[$w]) { $watch[$w] - $sentenceAt } else { $null })
+                afterTypingMs = $(if ($watch[$w]) { $watch[$w] - $doneTyping } else { $null })
+            }
+            if (-not $watch[$w]) { Problem "'$w' was never underlined" }
+        }
+        $script:result.typingMs = $doneTyping
+        try { $script:result.settledAfterTypingMs = Wait-Settled 60000 } catch { Problem "$_" }
+        $script:result.finalText = Read-Text
+        $script:result.pass = ($script:result.problems.Count -eq 0)
+    }
     function Assert-BoxInFront {
         $w = Box-Window
         $fgPid = 0; [UiTest]::GetWindowThreadProcessId([UiTest]::GetForegroundWindow(), [ref]$fgPid) | Out-Null
@@ -247,16 +348,17 @@ Add-Type -AssemblyName PresentationFramework
     Assert-BoxInFront
 
     $expectN = $steps.Count
+    if ($Scenario -eq 'typing') { Run-Typing; return }
     $ms = Wait-For { param($s) $s.underlines.Count -ge 1 } ($TimeoutSec * 1000) 'the first underline'
     $result.firstUnderlineMs = $ms
-    if ($Scenario -notin 'accept-while-busy', 'chunk-accept') {
+    if ($Scenario -notin 'accept-while-busy', 'chunk-accept', 'accept-all') {
         $ms2 = Wait-For { param($s) $s.underlines.Count -ge $expectN } ($TimeoutSec * 1000) "$expectN underlines"
         $result.allUnderlinesMs = $ms + $ms2
     }
     Shot 'underlined'
     $s = Sample
     $extra = @($s.underlines | Where-Object { $o = $_.original; -not ($steps | Where-Object { $_[0] -eq $o }) })
-    if ($extra -and $Scenario -ne 'chunk-accept') { Problem "unexpected underlines: $(($extra | ForEach-Object { $_.original }) -join ' | ')" }
+    if ($extra -and $Scenario -notin 'chunk-accept', 'accept-all') { Problem "unexpected underlines: $(($extra | ForEach-Object { $_.original }) -join ' | ')" }
 
     if ($Scenario -eq 'type-then-accept') {
         # Keep typing at the end while the first checks are still coming in.
@@ -266,6 +368,7 @@ Add-Type -AssemblyName PresentationFramework
         Note 'typed a new sentence'
     }
 
+    if ($Scenario -eq 'accept-all') { Run-AcceptAll; $steps = @() }
     if ($Scenario -eq 'chunk-accept') {
         # Passage marks: let the whole-passage proofread land, then accept
         # each passage until none is left.
@@ -352,8 +455,10 @@ Add-Type -AssemblyName PresentationFramework
     if ($Scenario -eq 'duplicates') { $want = "I saw teh cat at noon. Then the dog barked at it." }
     if ($Scenario -eq 'type-then-accept') { $want = $want + ' Let me know which day suits.' }
     $result.expectedText = $want
-    if ($Scenario -eq 'chunk-accept') {
-        foreach ($bad in 'recieved', 'teh ', 'Their going') { if ($final.Contains($bad)) { Problem "'$bad' is still in the text" } }
+    if ($Scenario -eq 'accept-all') {
+        foreach ($bad in $mistakes) { if ($final.Contains($bad)) { Problem "'$bad' is still in the text" } }
+    } elseif ($Scenario -eq 'chunk-accept') {
+        foreach ($bad in 'recieved', 'teh ', 'Their going', 'Their are', 'wich') { if ($final.Contains($bad)) { Problem "'$bad' is still in the text" } }
         if (@((Sample).underlines).Count) { Problem 'passages are still marked after accepting them all' }
     } elseif ($final -ne $want) { Problem "final text differs" }
     $result.pass = ($result.problems.Count -eq 0)

@@ -362,6 +362,8 @@ struct Worker {
     review: Option<OpenReview>,
     /// Field text whose check panicked; not checked again until it changes.
     skip: Option<String>,
+    /// The field's text at the previous poll (see `prefetch_finished`).
+    polled: String,
     /// The field's passages proofread as a whole (chunk-level highlighting).
     passages: Option<ProofreadResult>,
     /// Passage cards the user ignored.
@@ -403,6 +405,7 @@ impl Worker {
             tx,
             review: None,
             skip: None,
+            polled: String::new(),
             passages: None,
             dismissed: Default::default(),
         }
@@ -551,16 +554,79 @@ impl Worker {
         if f.text.trim().is_empty() {
             return;
         }
+        self.prefetch_finished(&f);
         let key_idle = input::now_ms().saturating_sub(input::LAST_KEY_MS.load(Ordering::Relaxed));
         let unchanged = self.seen.as_ref().map_or(0, |(_, since)| since.elapsed().as_millis() as u64);
         let stable = key_idle.min(unchanged);
         let settled = stable >= SETTLED_MS;
         let done = self.checked.as_ref().is_some_and(|(t, whole)| *t == f.text && (*whole || !settled));
-        if done || stable < TYPING_PAUSE_MS {
+        if done {
+            return;
+        }
+        if stable < TYPING_PAUSE_MS {
+            self.draw_cached(f);
             return;
         }
         let req = field_request(&f, !settled);
         self.check_and_draw(f, req);
+    }
+
+    /// While the user types: underlines for the finished sentences whose
+    /// answers are already in (asked by `prefetch_finished`), the way
+    /// Grammarly marks earlier sentences as you write the next. Reads the
+    /// cache only, and touches the screen only when something new comes in.
+    fn draw_cached(&mut self, f: Focused) {
+        if self.engine.config().chunk_mode() {
+            return; // passages wait for the text to settle
+        }
+        let result = self.engine.check(&CheckRequest { model_budget: Some(0), ..field_request(&f, true) });
+        if result.suggestions.is_empty() || result.model_error.is_some() {
+            return;
+        }
+        let ids = |r: &CheckResult| r.suggestions.iter().map(|s| s.id.clone()).collect::<Vec<_>>();
+        // Typing after the marks leaves them where they are; any other edit redraws.
+        let end = result.suggestions.iter().map(|s| s.end).max().unwrap_or(0);
+        let same = matches!(&self.last, Some((Source::Field(l), r))
+            if self.uia.same_element(&l.element, &f.element) && ids(r) == ids(&result) && r.text.get(..end) == result.text.get(..end));
+        let n = result.suggestions.len();
+        self.last = Some((Source::Field(f.clone()), result));
+        if !same {
+            self.badge_on(BadgeState::Issues(n), &f);
+            self.draw_marks(None);
+        }
+    }
+
+    /// While the user is still typing: finished sentences that have stayed
+    /// the same since the last poll go to the model now, in the background,
+    /// so their underlines are ready the moment typing stops instead of a
+    /// model call later. A sentence being edited changes between polls and
+    /// waits until it settles.
+    fn prefetch_finished(&mut self, f: &Focused) {
+        static RUNNING: AtomicBool = AtomicBool::new(false);
+        let before = std::mem::replace(&mut self.polled, f.text.clone());
+        if before == f.text || RUNNING.load(Ordering::Relaxed) {
+            return;
+        }
+        let finished = |t: &str| -> Vec<String> { text::split_sentences(t).into_iter().filter(|s| s.complete).map(|s| t[s.range].to_string()).collect() };
+        let was: std::collections::HashSet<String> = finished(&before).into_iter().collect();
+        let steady: Vec<String> = finished(&f.text).into_iter().filter(|s| was.contains(s)).collect();
+        let cfg = self.engine.config();
+        if steady.is_empty() || cfg.profile_for(&f.process, &f.title).is_some_and(|p| p.disabled || p.auto_check == Some(false)) {
+            return;
+        }
+        let req = CheckRequest { text: steady.join("\n"), app: f.process.clone(), title: f.title.clone(), only_complete: true, ..Default::default() };
+        if !self.engine.needs_model(&req) {
+            return;
+        }
+        RUNNING.store(true, Ordering::Relaxed);
+        let engine = self.engine.clone();
+        let spawned = std::thread::Builder::new().name("openproof-ahead".into()).spawn(move || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.prefetch(&req)));
+            RUNNING.store(false, Ordering::Relaxed);
+        });
+        if spawned.is_err() {
+            RUNNING.store(false, Ordering::Relaxed);
+        }
     }
 
     /// Starts loading the model in the background, so the first check
