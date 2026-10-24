@@ -23,7 +23,8 @@ pub struct Config {
     pub suggestions: String,
     /// How suggestions are shown: "word" (an underline per mistake, accepted
     /// one by one) or "chunk" (one mark per passage of about `chunk_words`
-    /// words, shown as a before-and-after diff and accepted as a whole).
+    /// words, shown as a before-and-after diff and accepted as a whole; the
+    /// default, so OpenProof proofreads rather than spell-checks).
     pub highlighting: String,
     /// Words per passage in chunk-level highlighting and the proofreader.
     pub chunk_words: usize,
@@ -91,7 +92,7 @@ impl Default for Config {
             default_style: "Polite, direct and easy to understand. Keep my voice.".into(),
             clarity: true,
             suggestions: "garbled".into(),
-            highlighting: "word".into(),
+            highlighting: "chunk".into(),
             chunk_words: 100,
             llm: LlmConfig::default(),
             apps: default_apps(),

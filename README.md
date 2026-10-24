@@ -43,7 +43,7 @@ It is built to sit next to [OpenWhisper](https://github.com/JamesHuckle/OpenWhis
 - **Every sentence is checked, but nothing interrupts you.** Click into a draft and it is checked straight away; edit it anywhere and it is checked again once you pause. There are no pop-ups while you type, just the count on the badge inside the box. Click the count for every suggestion found so far.
 - **Manual trigger.** Ctrl+Alt+Q checks the focused field, or just the selection if you have one. In apps that UI Automation can't read, it falls back to copying the selection or the whole field, then restores your clipboard. The tray menu has "Check now" too.
 - **Dictionary and ignore.** "Add word" means a word is never flagged or changed again. "Ignore" hides that suggestion in that sentence for good. Both are plain text files you can edit.
-- **Chunk-level highlighting (a proofreader, not just a spell checker).** Switch it on in the tray. Instead of a mark per word, each passage of about 100 words that would change gets one mark; hover it to see the passage as a diff (struck-through red, new wording in green) and accept it in one go. Once the text settles, each passage of two or more sentences is also proofread as a whole in the background, so changes can join, reorder or tidy sentences, not only fix them one at a time.
+- **Chunk-level highlighting (a proofreader, not just a spell checker).** On by default; untick it in the tray for an underline per mistake. Instead of a mark per word, each passage of about 100 words that would change gets one mark; hover it to see the passage as a diff (struck-through red, new wording in green) and accept it in one go. Once the text settles, each passage of two or more sentences is also proofread as a whole in the background, so changes can join, reorder or tidy sentences, not only fix them one at a time.
 - **Proofread tab.** The review panel (badge or Ctrl+Alt+Q) opens on a Proofread tab in chunk mode: the whole text as diffs, passage by passage. Click any change to keep your own wording there, keep a passage as it was, or type how you want it changed ("friendlier", "keep my sign-off") and press Redo. The Suggestions tab still lists every single fix.
 - **Style memory.** Tick "Remember this for next time" and the instruction is saved to `style-notes.txt` and followed in every later proofread, rewrite and wording suggestion. When you keep your own wording, "Remember" makes OpenProof never suggest that change again (`rejected.txt`). Both are plain text files (tray: Style memory…).
 - **Per-app styles.** Each app can have its own writing style. It shapes the corrections (Slack: lowercase starts are fine) and the **Rewrite** button (Outlook: professional and warm).
@@ -73,7 +73,7 @@ hotkey = "Ctrl+Alt+Q"
 default_style = "Polite, direct and easy to understand. Keep my voice."
 clarity = true                 # offer a rewrite when a whole sentence is hard to follow
 suggestions = "garbled"        # "helpful": also offer clearer, more precise wording for any sentence (a second model call; best with a hosted model)
-highlighting = "word"          # "chunk": one mark per passage, shown as a diff and accepted whole (tray: Chunk-level highlighting)
+highlighting = "chunk"         # one mark per passage, shown as a diff and accepted whole; "word": a mark per mistake (tray: Chunk-level highlighting)
 chunk_words = 100              # words per passage in chunk mode and on the Proofread tab
 
 [llm]
