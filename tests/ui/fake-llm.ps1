@@ -30,8 +30,10 @@ $handler = {
         }
         $buf = New-Object char[] $length
         $read = 0
-        while ($read -lt $length) { $n = $reader.Read($buf, $read, $length - $read); if ($n -le 0) { break }; $read += $n }
-        $body = (-join $buf) | ConvertFrom-Json
+        # Content-Length counts UTF-8 bytes, not characters (curly quotes are 3).
+        $bytes = 0
+        while ($bytes -lt $length) { $n = $reader.Read($buf, $read, 1); if ($n -le 0) { break }; $bytes += [Text.Encoding]::UTF8.GetByteCount($buf, $read, 1); $read += $n }
+        $body = (-join $buf[0..($read - 1)]) | ConvertFrom-Json
         $system = $body.messages[0].content
         $user = $body.messages[1].content
         $started = Get-Date

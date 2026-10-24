@@ -31,6 +31,18 @@ const WEBVIEWS_FOR: Duration = Duration::from_secs(5);
 /// is using it, so an unreadable window is asked again after this long.
 const REWAKE_AFTER: Duration = Duration::from_secs(10);
 
+/// Tests set OPENPROOF_TEST_FLAKY_UIA=1 to act like Chromium at its worst:
+/// character offsets one off from the text, selections never reported,
+/// pastes that do not land.
+pub fn test_flaky() -> bool {
+    static FLAKY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FLAKY.get_or_init(|| std::env::var_os("OPENPROOF_TEST_FLAKY_UIA").is_some())
+}
+
+fn test_skew() -> usize {
+    usize::from(test_flaky())
+}
+
 /// Why the focused control could not be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unreadable {
@@ -224,57 +236,73 @@ impl Uia {
 
     /// Selects the first occurrence of `needle` inside `element` and checks
     /// the selection really landed. The caller then pastes over it.
-    pub fn select_text(&self, element: &IUIAutomationElement, needle: &str, full_text: &str) -> Result<(), String> {
+    pub fn select_text(&self, element: &IUIAutomationElement, needle: &str, full_text: &str) -> Result<&'static str, String> {
+        let at = full_text.find(needle).ok_or("text not found")?;
+        let (range, _) = self.find_range(element, full_text, at, needle)?;
+        self.select_checked(element, &range, needle)
+    }
+
+    /// The text range holding `needle`, which starts at byte `at` of
+    /// `full_text` (the field's text as just read), and whether the field's
+    /// character offsets found it. Chromium has counted those offsets
+    /// differently from the text it reports (seen in Gmail), so when they
+    /// hold something else the same copy of `needle` is found by searching
+    /// for its text instead.
+    pub fn find_range(&self, element: &IUIAutomationElement, full_text: &str, at: usize, needle: &str) -> Result<(IUIAutomationTextRange, bool), String> {
+        let norm = |s: &str| s.replace("\r\n", "\n");
         unsafe {
             let tp = element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).map_err(|e| format!("no TextPattern: {e}"))?;
             let doc = tp.DocumentRange().map_err(|e| format!("DocumentRange: {e}"))?;
-            let _ = element.SetFocus();
-            let mut why = String::new();
-            // 1. Let the provider search for the text.
-            match doc.FindText(&BSTR::from(needle), false, false) {
-                Ok(range) => match range.Select() {
-                    Ok(()) if self.selection_is(&tp, needle) => return Ok(()),
-                    Ok(()) => why.push_str("FindText selection did not stick; "),
-                    Err(e) => why.push_str(&format!("Select: {e}; ")),
-                },
-                Err(e) => why.push_str(&format!("FindText: {e}; ")),
-            }
-            // 2. Walk character offsets from the start of the document.
-            let Some(byte) = full_text.find(needle) else { return Err(format!("{why}text not found")) };
-            let start = full_text[..byte].encode_utf16().count() as i32;
+            let start = (full_text[..at].encode_utf16().count() + test_skew()) as i32;
             let len = needle.encode_utf16().count() as i32;
-            let range = doc.Clone().map_err(|e| format!("{why}Clone: {e}"))?;
-            range.MoveEndpointByRange(TextPatternRangeEndpoint_End, &range, TextPatternRangeEndpoint_Start).map_err(|e| format!("{why}collapse: {e}"))?;
-            range.MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Character, start + len).map_err(|e| format!("{why}move end: {e}"))?;
-            range.MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, start).map_err(|e| format!("{why}move start: {e}"))?;
-            range.Select().map_err(|e| format!("{why}offset Select: {e}"))?;
-            if self.selection_is(&tp, needle) { Ok(()) } else { Err(format!("{why}offset selection did not stick")) }
+            let range = doc.Clone().map_err(|e| format!("Clone: {e}"))?;
+            let _ = range.MoveEndpointByRange(TextPatternRangeEndpoint_End, &range, TextPatternRangeEndpoint_Start);
+            let _ = range.MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Character, start + len);
+            let _ = range.MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, start);
+            let held = range.GetText(MAX_CHARS).map(|b| b.to_string()).unwrap_or_default();
+            if norm(&held) == norm(needle) && !needle.is_empty() {
+                return Ok((range, true));
+            }
+            if needle.is_empty() {
+                return Err("nothing to find".into());
+            }
+            // The n-th copy of the text in the field is the n-th the provider finds.
+            let n = full_text.match_indices(needle).take_while(|(i, _)| *i < at).count();
+            let search = doc.Clone().map_err(|e| format!("Clone: {e}"))?;
+            for i in 0..=n {
+                let found = search
+                    .FindText(&BSTR::from(needle), false, false)
+                    .map_err(|e| format!("offsets {start}..{} hold {held:?}; FindText found {i} of {} copies: {e}", start + len, n + 1))?;
+                if i == n {
+                    return Ok((found, false));
+                }
+                search.MoveEndpointByRange(TextPatternRangeEndpoint_Start, &found, TextPatternRangeEndpoint_End).map_err(|e| format!("FindText: {e}"))?;
+            }
+            unreachable!()
         }
     }
 
-    /// Selects UTF-16 offsets `start..end` of the field, after checking they
-    /// hold `expect`, and checks the selection landed there (not on the
-    /// same word elsewhere). The caller then pastes over it.
-    pub fn select_range(&self, element: &IUIAutomationElement, start: usize, end: usize, expect: &str) -> Result<(), String> {
+    /// Selects `range`, which holds `expect`, and makes sure the selection
+    /// really is there before anything is pasted over it: UI Automation
+    /// says so, or else copying it gives `expect` (Chromium can report a
+    /// selection late, or not at all). Returns which of the two said so.
+    pub fn select_checked(&self, element: &IUIAutomationElement, range: &IUIAutomationTextRange, expect: &str) -> Result<&'static str, String> {
         unsafe {
             let tp = element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).map_err(|e| format!("no TextPattern: {e}"))?;
-            let range = tp.DocumentRange().map_err(|e| format!("DocumentRange: {e}"))?;
-            range.MoveEndpointByRange(TextPatternRangeEndpoint_End, &range, TextPatternRangeEndpoint_Start).map_err(|e| format!("collapse: {e}"))?;
-            range.MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Character, end as i32).map_err(|e| format!("move end: {e}"))?;
-            range.MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, start as i32).map_err(|e| format!("move start: {e}"))?;
-            let got = range.GetText(MAX_CHARS).map(|b| b.to_string()).unwrap_or_default();
-            if got.replace("\r\n", "\n") != expect.replace("\r\n", "\n") {
-                return Err(format!("offsets {start}..{end} hold {} chars, not the {} expected", got.chars().count(), expect.chars().count()));
+            // Focusing a field that has focus already can make a web editor
+            // (Gmail's) put back the caret it remembered, over this selection.
+            if !element.CurrentHasKeyboardFocus().is_ok_and(|b| b.as_bool()) {
+                let _ = element.SetFocus();
             }
-            let _ = element.SetFocus();
             range.Select().map_err(|e| format!("Select: {e}"))?;
-            if !self.selection_is(&tp, expect) {
-                return Err("the selection did not stick".into());
+            if !test_flaky() && self.selection_is(&tp, expect) {
+                return Ok("selected");
             }
-            match self.caret_offset(element) {
-                Some(at) if at == start => Ok(()),
-                Some(at) => Err(format!("the selection starts at {at}, not {start}")),
-                None => Ok(()),
+            let norm = |s: &str| s.replace("\r\n", "\n").replace('\u{a0}', " ").trim().to_string();
+            match super::input::copy_selection() {
+                Some(c) if norm(&c) == norm(expect) => Ok("selected, checked by copying"),
+                Some(c) => Err(format!("the selection holds {:?}, not {expect:?}", c.chars().take(60).collect::<String>())),
+                None => Err("nothing was selected".into()),
             }
         }
     }
@@ -291,6 +319,28 @@ impl Uia {
             }
             if Instant::now() > deadline {
                 return None;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    /// Waits up to `ms` for the field to hold `expected` (typed text lands a
+    /// character at a time); returns its text once it does, or else what it
+    /// changed to (`None` if it never changed from `before`).
+    pub fn wait_for_text(&self, element: &IUIAutomationElement, before: &str, expected: &str, ms: u64) -> Option<String> {
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        let mut changed = None;
+        loop {
+            if let Some(now) = self.read_focused().filter(|n| self.same_element(&n.element, element)) {
+                if now.text == expected {
+                    return Some(now.text);
+                }
+                if now.text != before {
+                    changed = Some(now.text);
+                }
+            }
+            if Instant::now() > deadline {
+                return changed;
             }
             std::thread::sleep(Duration::from_millis(25));
         }

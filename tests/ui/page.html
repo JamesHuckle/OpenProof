@@ -34,6 +34,24 @@
   box.id = 't';
   let lines = null; // gmail: the lines being written (the signature stays out)
   if (kind === 'textarea') box.value = text;
+  else if (kind === 'gmail-pasted') {
+    // A Gmail draft written elsewhere and pasted in (James's of 2026-10-24,
+    // copied from real Gmail): each paragraph a styled <span>, a
+    // <div><br></div> between them, no wrapper and no signature.
+    Object.assign(box, { className: 'Am aiL aO9 Al editable LW-avf tS-tW', contentEditable: 'true', tabIndex: 1 });
+    for (const [k, v] of Object.entries({ hidefocus: 'true', 'aria-label': 'Message Body', writingsuggestions: 'false', g_editable: 'true', role: 'textbox', 'aria-multiline': 'true', spellcheck: 'false' })) box.setAttribute(k, v);
+    box.style.cssText = 'direction: ltr; min-height: 85px;';
+    const style = 'will-change: clip-path; color: rgb(68, 71, 70); font-family: "Google Sans", Roboto, Arial, sans-serif; font-size: 14px; font-variant-ligatures: no-contextual;';
+    text.split(/\n\n/).forEach((p, i) => {
+      if (i) { const d = document.createElement('div'); d.className = 'gmail-gWqWw gmail-rnc2Gd'; d.style.cssText = style; d.appendChild(document.createElement('br')); box.appendChild(d); }
+      const s = document.createElement('span'); s.className = 'gmail-rnc2Gd'; s.style.cssText = style; s.textContent = p; box.appendChild(s);
+    });
+    document.body.className = 'gmail';
+    const reply = document.createElement('div'); reply.className = 'reply'; reply.setAttribute('role', 'region'); reply.setAttribute('aria-label', 'Reply');
+    reply.innerHTML = '<div class="to">To: Ankush, Rajan</div>';
+    reply.appendChild(box);
+    host.appendChild(reply);
+  }
   else if (kind === 'gmail') {
     document.body.className = 'gmail';
     // Gmail's compose body: a contenteditable "Message Body" textbox, one
@@ -62,16 +80,18 @@
     wrap.append(nav, main);
     host.appendChild(wrap);
   } else { box.contentEditable = 'true'; box.textContent = text; }
-  if (kind !== 'gmail') host.appendChild(box);
+  if (kind !== 'gmail' && kind !== 'gmail-pasted') host.appendChild(box);
   // Gmail: what is written above the signature (Enter makes sibling <div>s).
   const read = () => {
     if (kind === 'textarea') return box.value;
     const t = box.innerText;
+    // Paragraphs come out with one or more line breaks between them.
+    if (kind === 'gmail-pasted') return t.replace(/\n{2,}/g, '\n\n').replace(/\s+$/, '');
     const sig = lines ? t.lastIndexOf('\n--') : -1;
     return (sig >= 0 ? t.slice(0, sig) : t).replace(/\s+$/, '');
   };
   // Gmail's own windows are titled "... - Gmail"; OpenProof's Gmail profile matches on it.
-  const show = () => { document.title = 'OPT|' + read().replace(/\n/g, '\\n') + (kind === 'gmail' ? ' - Gmail' : ''); };
+  const show = () => { document.title = 'OPT|' + read().replace(/\n/g, '\\n') + (kind.startsWith('gmail') ? ' - Gmail' : ''); };
   box.addEventListener('input', show);
   new MutationObserver(show).observe(box, { childList: true, subtree: true, characterData: true });
   show();

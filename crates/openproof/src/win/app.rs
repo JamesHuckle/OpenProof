@@ -1054,12 +1054,15 @@ impl Worker {
             let _ = self.engine.accept(&req, result, std::slice::from_ref(s));
         }
         let f = f.clone();
-        input::restore_focus(f.hwnd);
+        if !input::restore_focus(f.hwnd) {
+            log(&format!("accept: could not bring {} back to the front", f.process));
+        }
         let current = self.read_same(&f.element).map_or(text.clone(), |n| n.text);
         // Where the mistake is now: typing elsewhere may have moved its
         // sentence since the check.
         let Some(at) = locate(&text, &current, sentence.clone()) else {
             log(&format!("accept: the sentence changed in {}; nothing done", f.process));
+            badge::show(BadgeState::Error, f.rect);
             return;
         };
         let (start, end) = (at + s.start - sentence.start, at + s.end - sentence.start);
@@ -1071,38 +1074,66 @@ impl Worker {
             return;
         }
         let caret = self.uia.caret_offset(&f.element);
-        let (start16, end16) = (text::utf16_offset(&current, start), text::utf16_offset(&current, end));
-        // Replace just the flagged words; if the app's offsets can't be
-        // trusted, the whole sentence (found by its text) instead.
-        let how = match self.uia.select_range(&f.element, start16, end16, &s.original) {
-            Ok(()) => {
-                let _ = input::paste_text(&s.replacements[0]);
-                "words"
-            }
+        // Replace the flagged words with enough of their neighbours to be
+        // found by their text (a missing comma has none of its own); failing
+        // that, the whole sentence.
+        let span = widen(&current, start..end, at..at + old.len());
+        let (old_words, new_words) = (&current[span.clone()], format!("{}{}{}", &current[span.start..start], s.replacements[0], &current[end..span.end]));
+        let done = match self.replace_in_field(&f, &current, span.start, old_words, &new_words) {
+            Ok(r) => Ok(r),
             Err(why) => {
-                log(&format!("accept: precise selection failed in {} ({why}); replacing the sentence", f.process));
-                match self.uia.select_text(&f.element, &old, &current) {
-                    Ok(()) => {
-                        let _ = input::paste_text(&new);
-                        "sentence"
-                    }
-                    Err(e) => {
-                        log(&format!("accept: select failed in {}: {e}", f.process));
-                        return;
-                    }
-                }
+                log(&format!("accept: replacing the words failed in {} ({why}); replacing the sentence", f.process));
+                self.replace_in_field(&f, &current, at, &old, &new)
             }
         };
-        let now = self.uia.wait_for_change(&f.element, &current, 1500);
-        if let Some(c) = caret {
-            let (old16, new16) = (end16 - start16, s.replacements[0].encode_utf16().count());
-            let target = if c >= end16 { c + new16 - old16 } else if c <= start16 { c } else { start16 + new16 };
-            self.uia.set_caret(&f.element, target);
+        match done {
+            Ok((how, now, by_offsets)) => {
+                // Put the caret back where the user left it (offsets are only
+                // trusted when they found the words).
+                if let Some(c) = caret.filter(|_| by_offsets) {
+                    let (start16, end16) = (text::utf16_offset(&current, start), text::utf16_offset(&current, end));
+                    let (old16, new16) = (end16 - start16, s.replacements[0].encode_utf16().count());
+                    let target = if c >= end16 { c + new16 - old16 } else if c <= start16 { c } else { start16 + new16 };
+                    self.uia.set_caret(&f.element, target);
+                }
+                let note = if now == expected { "" } else { ", but the text is not quite what was expected" };
+                log(&format!("accepted one {:?} fix in {} ({how}){note}", s.category, f.process));
+            }
+            Err(e) => {
+                log(&format!("accept: FAILED in {}: {e}", f.process));
+                badge::show(BadgeState::Error, f.rect);
+            }
         }
-        match now {
-            Some(t) if t == expected => log(&format!("accepted one {:?} fix in {} ({how})", s.category, f.process)),
-            Some(_) => log(&format!("accepted one {:?} fix in {} ({how}), but the text is not what was expected", s.category, f.process)),
-            None => log(&format!("accept: the text in {} did not change ({how})", f.process)),
+    }
+
+    /// Replaces `old`, which starts at byte `at` of `current` (the field's
+    /// text now), with `new`, and makes sure the field really changed:
+    /// selects it (checked), pastes, and if the paste does not land types
+    /// it instead. Returns how, the field's new text, and whether the
+    /// field's character offsets could be trusted.
+    fn replace_in_field(&self, f: &Focused, current: &str, at: usize, old: &str, new: &str) -> Result<(String, String, bool), String> {
+        let (range, by_offsets) = self.uia.find_range(&f.element, current, at, old)?;
+        let found = if by_offsets { "" } else { "found by its text, " };
+        let how = self.uia.select_checked(&f.element, &range, old)?;
+        if !super::uia::test_flaky()
+            && let Err(e) = input::paste_text(new)
+        {
+            log(&format!("accept: the clipboard is busy ({e}); typing instead"));
+        }
+        let expected = format!("{}{new}{}", &current[..at], &current[at + old.len()..]);
+        if let Some(now) = self.uia.wait_for_text(&f.element, current, &expected, if super::uia::test_flaky() { 0 } else { 1500 }) {
+            return Ok((format!("{found}{how}, pasted"), now, by_offsets));
+        }
+        // Nothing changed: type it over the selection, once it is certain
+        // the words are still there and selected (never twice).
+        if new.contains('\n') {
+            return Err("the paste did not change the text".into());
+        }
+        let how = self.uia.select_checked(&f.element, &range, old).map_err(|e| format!("the paste did not change the text, then {e}"))?;
+        input::type_text(new);
+        match self.uia.wait_for_text(&f.element, current, &expected, 1500) {
+            Some(now) => Ok((format!("{found}{how}, typed"), now, by_offsets)),
+            None => Err("neither pasting nor typing changed the text".into()),
         }
     }
 
@@ -1302,13 +1333,13 @@ impl Worker {
                     let mut done = 0;
                     for (old, new) in &blocks {
                         // Re-read: earlier replacements shift the text.
-                        let current = self.uia.read_focused().map(|n| n.text).unwrap_or_else(|| original.to_string());
-                        match self.uia.select_text(&f.element, old, &current) {
-                            Ok(()) => {
-                                let _ = input::paste_text(new);
-                                std::thread::sleep(Duration::from_millis(80));
-                                done += 1;
-                            }
+                        let current = self.read_same(&f.element).map(|n| n.text).unwrap_or_else(|| original.to_string());
+                        let result = match current.find(old.as_str()) {
+                            Some(at) => self.replace_in_field(f, &current, at, old, new),
+                            None => Err("the sentence is no longer there".into()),
+                        };
+                        match result {
+                            Ok(_) => done += 1,
                             Err(e) => {
                                 log(&format!("select failed in {}: {e}", f.process));
                                 break;
@@ -1394,6 +1425,7 @@ impl Worker {
 fn log(line: &str) {
     use std::io::Write;
     let path = Paths::discover().logs().join("openproof.log");
+    let _ = std::fs::create_dir_all(Paths::discover().logs());
     if std::fs::metadata(&path).map(|m| m.len() > 1_000_000).unwrap_or(false) {
         let _ = std::fs::remove_file(&path);
     }
@@ -1479,6 +1511,37 @@ fn locate(old: &str, now: &str, range: std::ops::Range<usize>) -> Option<usize> 
         return Some(range.start);
     }
     now.match_indices(needle).map(|(i, _)| i).min_by_key(|i| i.abs_diff(range.start))
+}
+
+/// A short or empty mistake ("a", a missing comma) grown to whole words,
+/// and then by a word either side (within `bounds`) until it holds a few
+/// letters, so it can be found in the field by its text. Longer ones stay
+/// as they are (pasting over neighbours could lose their formatting).
+fn widen(text: &str, range: std::ops::Range<usize>, bounds: std::ops::Range<usize>) -> std::ops::Range<usize> {
+    if text[range.clone()].trim().chars().count() >= 3 {
+        return range;
+    }
+    let (mut s, mut e) = (range.start, range.end);
+    let back = |mut i: usize, ws: bool| {
+        while i > bounds.start && text[..i].chars().next_back().is_some_and(|c| c.is_whitespace() == ws) {
+            i -= text[..i].chars().next_back().unwrap().len_utf8();
+        }
+        i
+    };
+    let fwd = |mut i: usize, ws: bool| {
+        while i < bounds.end && text[i..].chars().next().is_some_and(|c| c.is_whitespace() == ws) {
+            i += text[i..].chars().next().unwrap().len_utf8();
+        }
+        i
+    };
+    // Whole words first.
+    s = back(s, false);
+    e = fwd(e, false);
+    while text[s..e].trim().chars().count() < 8 && (s > bounds.start || e < bounds.end) {
+        s = back(back(s, true), false);
+        e = fwd(fwd(e, true), false);
+    }
+    s..e
 }
 
 /// Byte offset where the sentence containing the first change starts.
@@ -1606,6 +1669,23 @@ mod tests {
         assert_eq!(moved_caret(o, f, 2), 2); // before the change
         assert_eq!(moved_caret(o, f, 15), 19); // at the end, after it
         assert_eq!(moved_caret(o, f, 5), 10); // inside: the end of the change
+    }
+
+    #[test]
+    fn short_fixes_are_found_by_their_neighbours() {
+        use super::widen;
+        let t = "Hi Sam. Of course we can meet a day later.";
+        let all = 8..t.len();
+        // A missing comma after "course": grown to whole words around it.
+        let at = t.find(" we").unwrap();
+        assert_eq!(&t[widen(t, at..at, all.clone())], "Of course we");
+        // "a" is short too; a real word stays as it is.
+        let a = t.find(" a ").unwrap() + 1;
+        assert_eq!(&t[widen(t, a..a + 1, all.clone())], "meet a day");
+        let m = t.find("meet").unwrap();
+        assert_eq!(widen(t, m..m + 4, all.clone()), m..m + 4);
+        // Never past the sentence.
+        assert_eq!(&t[widen(t, 8..8, 8..10)], "Of");
     }
 
     #[test]

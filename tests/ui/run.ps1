@@ -19,7 +19,10 @@ using (the cloud test VM), never on your own.
 param(
     [Parameter(Mandatory)][string]$Exe,
     [Parameter(Mandatory)][string]$Out,
-    [ValidateSet('chrome-textarea', 'chrome-editable', 'chrome-gmail', 'wpf')][string]$Target = 'chrome-textarea',
+    # Add "+flaky" to make OpenProof see the field the way Chrome has at its
+    # worst (character offsets off by one, selections never reported), so
+    # Accept must use its fallbacks.
+    [ValidatePattern('^(chrome-textarea|chrome-editable|chrome-gmail|chrome-gmail-pasted|wpf)(\+flaky)?$')][string]$Target = 'chrome-textarea',
     [ValidateSet('accept-each', 'accept-while-busy', 'type-then-accept', 'chunk-accept', 'duplicates', 'accept-all', 'typing', 'email', 'ignore-all')][string]$Scenario = 'accept-each',
     [int]$DelayMs = 1500,
     # gemini: the real hosted model, set up as James runs it; the key comes
@@ -29,6 +32,8 @@ param(
     [int]$TimeoutSec = 90
 )
 $ErrorActionPreference = 'Stop'
+$Flaky = $Target.EndsWith('+flaky')
+$Target = $Target -replace '\+flaky$', ''
 $ProgressPreference = 'SilentlyContinue'
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 Add-Type @'
@@ -82,6 +87,16 @@ $steps = @(
     @('recieved', 'received')
 )
 
+if ($Target -eq 'chrome-gmail-pasted') {
+    # James's Gmail draft of 2026-10-24 as Gmail holds it (pasted paragraphs,
+    # curly and straight apostrophes), with mistakes after the first
+    # paragraph, where Chrome's character offsets used to drift.
+    $q = [char]0x2019
+    $draft = "Thanks for the intro, Rohin.`n`nAnkush and Rajan, it${q}s a plesure. I'm looking forward to chatting and learning more about what your working on. Please let me know a few times that work for you to connect, or feel free to send over a calender link.`n`nBest regards,`n`nJames"
+    $rules.fix = @{ 'plesure' = 'pleasure'; 'your working' = "you're working"; 'calender' = 'calendar' }
+    $rules.clarity = @{}
+    $steps = @(@('calender', 'calendar'), @('your', "you're"), @('plesure', 'pleasure'))
+}
 if ($Scenario -eq 'duplicates') {
     # The same mistake twice: accepting the second must not fix the first.
     $draft = "I saw teh cat at noon. Then teh dog barked at it."
@@ -130,7 +145,7 @@ hotkey = "Ctrl+Alt+Shift+F9"
 show_fixes = "right_click"
 clarity = true
 highlighting = "$(if ($Scenario -eq 'chunk-accept') { 'chunk' } else { 'word' })"
-$(if ($Target -eq 'chrome-gmail') { "[[app]]`nprocess = `"chrome`"`ntitle_contains = `"Gmail`"`nstyle = `"Professional email. Clear, warm and concise.`"`n" } else { 'app = []' })
+$(if ($Target -like 'chrome-gmail*') { "[[app]]`nprocess = `"chrome`"`ntitle_contains = `"Gmail`"`nstyle = `"Professional email. Clear, warm and concise.`"`n" } else { 'app = []' })
 
 [llm]
 mode = "remote"
@@ -139,7 +154,7 @@ $llm
 $cardFile = Join-Path $work 'card.json'
 
 $started = @()
-$result = [ordered]@{ target = $Target; scenario = $Scenario; model = $Model; delayMs = $DelayMs; pass = $false; steps = @(); problems = @() }
+$result = [ordered]@{ target = $Target; flaky = $Flaky; scenario = $Scenario; model = $Model; delayMs = $DelayMs; pass = $false; steps = @(); problems = @() }
 function Problem([string]$m) { $script:result.problems += $m; Note 'PROBLEM' $m }
 
 try {
@@ -150,7 +165,7 @@ try {
     # --- The text box --------------------------------------------------------
     $chromeProfile = Join-Path $work 'chrome'
     if ($Target -like 'chrome-*') {
-        $kind = @{ 'chrome-textarea' = 'textarea'; 'chrome-editable' = 'editable'; 'chrome-gmail' = 'gmail' }[$Target]
+        $kind = @{ 'chrome-textarea' = 'textarea'; 'chrome-editable' = 'editable'; 'chrome-gmail' = 'gmail'; 'chrome-gmail-pasted' = 'gmail-pasted' }[$Target]
         $url = ([Uri](Join-Path $PSScriptRoot 'page.html')).AbsoluteUri + "?kind=$kind&text=" + [Uri]::EscapeDataString($draft)
         $chrome = 'C:\Program Files\Google\Chrome\Application\chrome.exe'
         $b = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea
@@ -198,9 +213,10 @@ Add-Type -AssemblyName PresentationFramework
     $env:OPENPROOF_ACCEPT_INJECTED = '1'
     $env:OPENPROOF_CARD_DEBUG_FILE = $cardFile
     $env:OPENPROOF_TRACE_FILE = Join-Path $Out 'model-calls.jsonl'
+    if ($Flaky) { $env:OPENPROOF_TEST_FLAKY_UIA = '1' }
     $app = Start-Process $Exe -PassThru
     $started += $app
-    Remove-Item Env:\OPENPROOF_HOME, Env:\OPENPROOF_ACCEPT_INJECTED, Env:\OPENPROOF_CARD_DEBUG_FILE, Env:\OPENPROOF_TRACE_FILE
+    Remove-Item Env:\OPENPROOF_HOME, Env:\OPENPROOF_ACCEPT_INJECTED, Env:\OPENPROOF_CARD_DEBUG_FILE, Env:\OPENPROOF_TRACE_FILE, Env:\OPENPROOF_TEST_FLAKY_UIA -ErrorAction SilentlyContinue
     $portFile = Join-Path $home_ 'api-port.txt'
     $deadline = (Get-Date).AddSeconds(20)
     while ($true) {
@@ -424,12 +440,25 @@ Add-Type -AssemblyName PresentationFramework
     $w = Box-Window
     $wr = New-Object UiTest+RECT
     [UiTest]::GetWindowRect($w.MainWindowHandle, [ref]$wr) | Out-Null
-    if ($Target -eq 'chrome-gmail') { [UiTest]::Click([int]($wr.Left + ($wr.Right - $wr.Left) * 0.6), [int]($wr.Top + 14)) }
+    if ($Target -like 'chrome-gmail*') { [UiTest]::Click([int]($wr.Left + ($wr.Right - $wr.Left) * 0.6), [int]($wr.Top + 14)) }
     else { [UiTest]::Click([int]($wr.Left + ($wr.Right - $wr.Left) * 0.85), [int]($wr.Top + ($wr.Bottom - $wr.Top) * 0.45)) }
     Start-Sleep -Milliseconds 400
     Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
     $focused = [Windows.Automation.AutomationElement]::FocusedElement
     Note 'focused element' @{ type = $focused.Current.ControlType.ProgrammaticName; rect = "$($focused.Current.BoundingRectangle)" }
+    # Do the field's character offsets reach the text it reports? (Chrome
+    # has counted line breaks between blocks differently.)
+    $tpat = $null
+    if ($focused.TryGetCurrentPattern([Windows.Automation.TextPattern]::Pattern, [ref]$tpat)) {
+        $doc = $tpat.DocumentRange; $all = $doc.GetText(20000); $drift = $null
+        for ($k = 1; $k -le $all.Length; $k++) {
+            $r = $doc.Clone()
+            $r.MoveEndpointByRange([Windows.Automation.Text.TextPatternRangeEndpoint]::End, $r, [Windows.Automation.Text.TextPatternRangeEndpoint]::Start)
+            [void]$r.MoveEndpointByUnit([Windows.Automation.Text.TextPatternRangeEndpoint]::End, [Windows.Automation.Text.TextUnit]::Character, $k)
+            if ($r.GetText(20000) -ne $all.Substring(0, $k)) { $drift = $k; break }
+        }
+        Note 'offsets' @{ text = $all; driftAt = $drift }
+    }
     Assert-BoxInFront
 
     $expectN = $steps.Count

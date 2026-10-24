@@ -266,6 +266,24 @@ pub fn press(vk: VIRTUAL_KEY) {
     }
 }
 
+/// Types `text` as if on the keyboard (over the selection, if any). For
+/// when a paste does not land: the clipboard was busy, or the page ignored it.
+pub fn type_text(text: &str) {
+    let mut inputs = Vec::new();
+    for unit in text.encode_utf16() {
+        for up in [false, true] {
+            let flags = if up { KEYEVENTF_UNICODE | KEYEVENTF_KEYUP } else { KEYEVENTF_UNICODE };
+            inputs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(0), wScan: unit, dwFlags: flags, time: 0, dwExtraInfo: OUR_INPUT } },
+            });
+        }
+    }
+    unsafe {
+        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
 /// Copies the current selection without disturbing the clipboard.
 pub fn copy_selection() -> Option<String> {
     let mut cb = arboard::Clipboard::new().ok()?;
@@ -307,14 +325,15 @@ pub fn wait_for_modifiers_released() {
     }
 }
 
-/// Brings `hwnd` back to the front with keyboard focus.
-pub fn restore_focus(hwnd: HWND) {
+/// Brings `hwnd` back to the front with keyboard focus. False if it
+/// could not be (keys sent now would go to another window).
+pub fn restore_focus(hwnd: HWND) -> bool {
     unsafe {
         if hwnd.0.is_null() || !IsWindow(Some(hwnd)).as_bool() {
-            return;
+            return false;
         }
         if GetForegroundWindow() == hwnd {
-            return;
+            return true;
         }
         let target = GetWindowThreadProcessId(hwnd, None);
         let me = GetCurrentThreadId();
@@ -324,6 +343,7 @@ pub fn restore_focus(hwnd: HWND) {
             let _ = AttachThreadInput(me, target, false);
         }
         std::thread::sleep(Duration::from_millis(60));
+        GetForegroundWindow() == hwnd
     }
 }
 
