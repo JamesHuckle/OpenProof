@@ -150,11 +150,23 @@ mod tests {
     }
 }
 
+/// The right button went down on an underline: its release is ours too.
+static SWALLOW_RIGHT_UP: AtomicBool = AtomicBool::new(false);
+
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         let msg = wparam.0 as u32;
+        let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+        // A right-click on an underline opens its card instead of the
+        // app's menu.
+        if msg == WM_RBUTTONDOWN && super::underline::right_click(info.pt) {
+            SWALLOW_RIGHT_UP.store(true, Ordering::Relaxed);
+            return LRESULT(1);
+        }
+        if msg == WM_RBUTTONUP && SWALLOW_RIGHT_UP.swap(false, Ordering::Relaxed) {
+            return LRESULT(1);
+        }
         if msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN {
-            let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
             // A click inside the window being typed in may move the caret.
             let under = unsafe { GetAncestor(WindowFromPoint(info.pt), GA_ROOT) };
             let typed_in = TYPED_TEXT.lock().unwrap().hwnd;
@@ -178,6 +190,7 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
         let injected = ours || info.flags.0 & LLKHF_INJECTED.0 != 0 && !ACCEPT_INJECTED.load(Ordering::Relaxed);
         if !injected && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
             LAST_KEY_MS.store(now_ms(), Ordering::Relaxed);
+            super::underline::key_pressed();
             TYPED.store(true, Ordering::Relaxed);
             let vk = VIRTUAL_KEY(info.vkCode as u16);
             track_key(vk, info.scanCode);

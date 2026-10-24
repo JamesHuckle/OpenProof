@@ -82,6 +82,7 @@ New-Item -ItemType Directory -Path $testHome | Out-Null
 @"
 auto_check = true
 hotkey = "Ctrl+Alt+Shift+F9"
+show_fixes = "hover"
 app = []
 "@ | Set-Content -Path (Join-Path $testHome 'config.toml') -Encoding ASCII
 

@@ -367,6 +367,11 @@ impl Uia {
         out
     }
 
+    /// The text a range covers now (it follows edits around it).
+    pub fn range_text(&self, range: &IUIAutomationTextRange) -> Option<String> {
+        unsafe { range.GetText(MAX_CHARS).ok().map(|t| t.to_string()) }
+    }
+
     /// Identifies an element across threads (each thread has its own `Uia`).
     pub fn runtime_id(&self, element: &IUIAutomationElement) -> Vec<i32> {
         use windows::Win32::System::Ole::{SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetUBound, SafeArrayUnaccessData};

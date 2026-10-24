@@ -1,6 +1,6 @@
 # OpenProof
 
-An open-source Grammarly for every app. OpenProof checks each sentence as you finish it with a hosted language model (Google's `gemini-flash-latest` by default, or any OpenAI-compatible endpoint). It flags spelling and grammar mistakes only, never wording or style: mistakes are underlined in place; hover one to see the fix and accept or ignore it, as in Grammarly. A sentence that makes no sense as written gets an optional corrected version. Press **Ctrl+Alt+Q** for the full list, then **Enter** to accept every fix. Each sentence it checks is sent to the model's endpoint.
+An open-source Grammarly for every app. OpenProof checks each sentence as you finish it with a hosted language model (Google's `gemini-flash-latest` by default, or any OpenAI-compatible endpoint). It flags spelling and grammar mistakes only, never wording or style: mistakes are underlined in place; right-click one to see the fix and accept or ignore it, as in Grammarly. A sentence that makes no sense as written gets an optional corrected version. Press **Ctrl+Alt+Q** for the full list, then **Enter** to accept every fix. Each sentence it checks is sent to the model's endpoint.
 
 It is built to sit next to [OpenWhisper](https://github.com/JamesHuckle/OpenWhisper): dictate with one, polish with the other. See [docs/openwhisper.md](docs/openwhisper.md).
 
@@ -44,7 +44,7 @@ It is built to sit next to [OpenWhisper](https://github.com/JamesHuckle/OpenWhis
 - **Manual trigger.** Ctrl+Alt+Q checks the focused field, or just the selection if you have one. In apps that UI Automation can't read, it falls back to copying the selection or the whole field, then restores your clipboard. The tray menu has "Check now" too.
 - **Dictionary and ignore.** "Add word" means a word is never flagged or changed again. "Ignore" hides that suggestion in that sentence for good. Both are plain text files you can edit.
 - **Mistakes only.** OpenProof fixes spelling, grammar, punctuation and capitalisation and leaves your wording alone: it never suggests clearer, shorter or more formal phrasing. Only a sentence that falls apart (jumbled, or so many mistakes a reader couldn't tell what it means) gets a corrected version on offer.
-- **Chunk-level highlighting.** Off by default; tick it in the tray. Instead of a mark per word, each passage of about 100 words with mistakes gets one mark; hover it to see the passage as a diff (struck-through red, fixes in green) and accept it in one go.
+- **Chunk-level highlighting.** Off by default; tick it in the tray. Instead of a mark per word, each passage of about 100 words with mistakes gets one mark; right-click it to see the passage as a diff (struck-through red, fixes in green) and accept it in one go.
 - **Proofread tab.** The review panel (badge or Ctrl+Alt+Q) opens on a Proofread tab in chunk mode: the whole text as diffs, passage by passage. Click any change to keep your own wording there, or keep a passage as it was. Passages are only reworded if you type how you want them changed ("friendlier", "keep my sign-off") and press Redo. The Suggestions tab still lists every single fix.
 - **Style memory.** Tick "Remember this for next time" and the instruction is saved to `style-notes.txt` and followed in every later instructed proofread and rewrite. When you keep your own wording, "Remember" makes OpenProof never suggest that change again (`rejected.txt`). Both are plain text files (tray: Style memory…).
 - **Per-app styles.** Each app can have its own writing style. It shapes the corrections (Slack: lowercase starts are fine) and the **Rewrite** button (Outlook: professional and warm).
@@ -59,7 +59,7 @@ setx GEMINI_API_KEY <your key>              # from Google AI Studio
 .\target\release\openproof.exe              # starts the tray app
 ```
 
-Tray menu: Check now · Check as I type · Chunk-level highlighting · Start with Windows · Settings and app styles… · Dictionary… · Style memory… · Quit.
+Tray menu: Check now · Check as I type · Chunk-level highlighting · Show fixes on hover · Start with Windows · Settings and app styles… · Dictionary… · Style memory… · Quit.
 
 ## Settings
 
@@ -72,6 +72,7 @@ hotkey = "Ctrl+Alt+Q"
 default_style = "Polite, direct and easy to understand. Keep my voice."
 clarity = true                 # offer a corrected version when a sentence makes no sense as written
 highlighting = "word"          # a mark per mistake; "chunk": one mark per passage, shown as a diff and accepted whole (tray: Chunk-level highlighting)
+show_fixes = "right_click"     # right-click an underline for its card; "hover": rest the mouse on it (tray: Show fixes on hover)
 chunk_words = 100              # words per passage in chunk mode and on the Proofread tab
 
 [llm]
@@ -102,11 +103,15 @@ disabled = true                # terminals, code editors and password managers a
    - **Wavy underlines** appear under mistakes: red for spelling, blue for grammar, orange for capitalisation, purple for punctuation.
    - A **thin straight teal line** under a whole sentence means it makes no sense as written, and a corrected version is on offer.
    - A small **badge** at the bottom-right of the field shows the count: grey `…` checking, green `✓` no problems (fades), red number = suggestions, orange `!` the model couldn't run. The tick only appears once everything is checked, including the sentence you are still typing (checked after a 2.5 s pause).
-3. **Hover** an underline for a moment and a card appears below it, like Grammarly's:
+3. **Right-click** an underline and a card appears below it, like Grammarly's. The click goes to OpenProof only, so the app's own menu (Chrome's, Word's) doesn't open over it; anywhere else right-click works as usual. Prefer hovering? Tick "Show fixes on hover" in the tray (cards then never pop up while you type, only once the mouse rests on a mark):
    - a single word shows ~~recieved~~ → **received**; a restructured phrase shows the sentence with the change marked; a "hard to follow" card shows the whole corrected sentence;
    - **Accept** fixes just that, in place, and leaves your cursor where it was; **Ignore** hides it for good; **Add to dictionary** (spelling) means the word is never flagged again.
-   The card never takes focus, so you can carry on typing.
-4. Press **Ctrl+Alt+Q**, or click the badge, for the full list. **Enter** (or "Accept all") applies every word-level fix; sentence rewrites are only applied when you accept them one by one. **Esc** closes the list without changes. **Rewrite…** rewrites the whole text in the app's style.
+   - **Ignore all** hides every suggestion in that text box at once, for when you're in a rush.
+   The card never takes focus and closes as soon as you type.
+4. Press **Ctrl+Alt+Q**, or click the badge, for the full list. **Enter** (or "Accept all") applies every word-level fix; sentence rewrites are only applied when you accept them one by one. **Delete** (or "Ignore all") ignores everything left. **Esc** closes the list without changes. **Rewrite…** rewrites the whole text in the app's style.
+5. **Right-click the badge** to ignore every suggestion in the box in one go.
+
+Underlines follow your edits: delete or retype a flagged word and its underline goes straight away, without waiting for the next check.
 
 Fixes go straight back into the field and your clipboard is put back as it was. Select some text first and Ctrl+Alt+Q checks only the selection. The tray menu has Check now, Check as I type (on/off), Start with Windows, Settings and app styles, and Dictionary.
 
@@ -160,7 +165,7 @@ crates/openproof-core   engine: sentences, LLM backends and guards, diff, dictio
 crates/openproof        CLI, local API, review panel (egui), Windows app (win/)
 bench/                  benchmark cases and results
 tests/e2e-windows.ps1   end-to-end test against a throwaway window
-tests/ui/               UI robustness test: hovers each underline, clicks Accept, times it
+tests/ui/               UI robustness test: right-clicks each underline, clicks Accept, times it
 tests/demo-chrome.ps1   visible demo in a throwaway Chrome window, optionally recorded
 ```
 

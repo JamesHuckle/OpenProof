@@ -8,7 +8,8 @@
 //!   optionally, remember that for next time.
 //! - Suggestions: every single mistake, accepted or ignored one by one.
 //!
-//! Enter applies, Esc closes without changing your text.
+//! Enter applies, Delete ignores everything left, Esc closes without
+//! changing your text.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -437,6 +438,17 @@ impl App {
         }
     }
 
+    /// Ignores every suggestion not yet accepted, for good ("Ignore all").
+    fn ignore_all(&mut self) {
+        for (s, st) in self.input.result.suggestions.iter().zip(self.states.iter_mut()) {
+            if *st == State::Pending {
+                *st = State::Ignored;
+                self.output.lock().unwrap().ignored.push(s.id.clone());
+                let _ = crate::server::post(self.input.port, "/v1/ignore", &json!({"id": s.id}));
+            }
+        }
+    }
+
     fn pending(&self) -> usize {
         self.states.iter().filter(|s| **s == State::Pending).count()
     }
@@ -454,7 +466,7 @@ impl App {
             match state {
                 State::Pending => {
                     let data = crate::card::CardData::from_suggestion(&self.input.result.text, &s);
-                    match crate::card::card_body(ui, &data, dark) {
+                    match crate::card::card_body(ui, &data, dark, false) {
                         Some(crate::card::Choice::Accept) => self.states[i] = State::Accepted(0),
                         Some(crate::card::Choice::Ignore) => {
                             self.states[i] = State::Ignored;
@@ -467,7 +479,7 @@ impl App {
                             self.output.lock().unwrap().words.push(word.clone());
                             let _ = crate::server::post(self.input.port, "/v1/words", &json!({"word": word}));
                         }
-                        Some(crate::card::Choice::Review) | None => {}
+                        Some(crate::card::Choice::Review | crate::card::Choice::IgnoreAll) | None => {}
                     }
                 }
                 State::Accepted(k) => {
@@ -524,6 +536,14 @@ impl eframe::App for App {
         }
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.finish(&ctx, None);
+            return;
+        }
+        // Delete: ignore everything left (keeping any fixes already accepted).
+        let typing_here = ctx.memory(|m| m.focused().is_some());
+        if ctx.input(|i| i.key_pressed(Key::Delete)) && !self.show_rewrite && !typing_here && self.pending() > 0 {
+            self.ignore_all();
+            let t = self.final_text();
+            self.finish(&ctx, t);
             return;
         }
         self.receive_proofread();
@@ -604,6 +624,11 @@ impl eframe::App for App {
                     ui.horizontal(|ui| {
                         if ui.button("Rewrite\u{2026}").on_hover_text("Rewrite the text in this app's style").clicked() {
                             self.show_rewrite = true;
+                        }
+                        if self.pending() > 0 && ui.button("Ignore all").on_hover_text("Hide every suggestion left, for good (Delete)").clicked() {
+                            self.ignore_all();
+                            let t = self.final_text();
+                            self.finish(&ctx, t);
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let accepted = self.accepted();

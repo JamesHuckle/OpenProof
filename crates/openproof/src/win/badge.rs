@@ -27,6 +27,8 @@ static PENDING: Mutex<Option<(BadgeState, RECT)>> = Mutex::new(None);
 static CURRENT: Mutex<BadgeState> = Mutex::new(BadgeState::Hidden);
 /// Set when the user clicks the badge; the app polls it.
 pub static CLICKED: AtomicBool = AtomicBool::new(false);
+/// Set when the badge is right-clicked ("ignore all").
+pub static RIGHT_CLICKED: AtomicBool = AtomicBool::new(false);
 const CLEAN_HIDE_TIMER: usize = 1;
 /// Drives the "checking" animation (about 30 frames a second).
 const ANIM_TIMER: usize = 2;
@@ -158,6 +160,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_LBUTTONUP => {
             CLICKED.store(true, Ordering::Relaxed);
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            RIGHT_CLICKED.store(true, Ordering::Relaxed);
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },

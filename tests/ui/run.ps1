@@ -4,9 +4,10 @@ in a real text box, and measures what they would notice.
 
   1. Starts a scripted stand-in model (fake-llm.ps1) with a realistic delay,
      OpenProof with its own settings folder, and a text box holding a draft
-     with known mistakes (Chrome textarea, Chrome contenteditable or WPF).
-  2. Waits for the underlines, then for each mistake: hovers it, waits for
-     the card, clicks Accept and times how long until the text box really
+     with known mistakes (Chrome textarea, Chrome contenteditable, a
+     Gmail-style reply box in a long thread, or WPF).
+  2. Waits for the underlines, then for each mistake: right-clicks it, waits
+     for the card, clicks Accept and times how long until the text box really
      changes and the underline goes, noting any flicker (the badge going
      back to "checking", other underlines vanishing and coming back).
   3. Checks the final text exactly, and writes result.json, events.jsonl,
@@ -18,8 +19,8 @@ using (the cloud test VM), never on your own.
 param(
     [Parameter(Mandatory)][string]$Exe,
     [Parameter(Mandatory)][string]$Out,
-    [ValidateSet('chrome-textarea', 'chrome-editable', 'wpf')][string]$Target = 'chrome-textarea',
-    [ValidateSet('accept-each', 'accept-while-busy', 'type-then-accept', 'chunk-accept', 'duplicates', 'accept-all', 'typing')][string]$Scenario = 'accept-each',
+    [ValidateSet('chrome-textarea', 'chrome-editable', 'chrome-gmail', 'wpf')][string]$Target = 'chrome-textarea',
+    [ValidateSet('accept-each', 'accept-while-busy', 'type-then-accept', 'chunk-accept', 'duplicates', 'accept-all', 'typing', 'email', 'ignore-all')][string]$Scenario = 'accept-each',
     [int]$DelayMs = 1500,
     # gemini: the real hosted model, set up as James runs it; the key comes
     # from the environment variable named by -KeyEnv (never from a file).
@@ -42,6 +43,7 @@ public class UiTest {
   [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
   public static void Click(int x, int y) { SetCursorPos(x, y); System.Threading.Thread.Sleep(60); mouse_event(2, 0, 0, 0, UIntPtr.Zero); mouse_event(4, 0, 0, 0, UIntPtr.Zero); }
+  public static void RightClick(int x, int y) { SetCursorPos(x, y); System.Threading.Thread.Sleep(60); mouse_event(8, 0, 0, 0, UIntPtr.Zero); mouse_event(16, 0, 0, 0, UIntPtr.Zero); }
 }
 '@
 [UiTest]::SetProcessDPIAware() | Out-Null
@@ -94,8 +96,18 @@ if ($Scenario -in 'accept-all', 'typing') {
     $mistakes = @('recieved', 'teh ', 'Their are', 'wich')
     $steps = @()
 }
+if ($Scenario -eq 'email') {
+    # James's reply from 2026-10-24, typed into the Gmail-style box. Gemini
+    # turns the "?" after "robotsss" into "." while fixing the word, which
+    # used to make OpenProof drop the whole fix. The P.S. line is for the
+    # delete test: its underline must go as soon as the word is deleted.
+    $draft = "Thanks for the intro, Rohin!`n`nGreat to meet you, Chris.`n`nIf you want to learn more about the capabilities of state-of-the-art humanoids in London, you are more than welcome to meet our robotsss in our lab at King's Cross? A video call also works if that's easier.`n`nBest,`nJames`n`nP.S. I have attached teh slides from the demo."
+    $rules.fix['robotsss in our lab at King''s Cross?'] = "robots in our lab at King's Cross."
+    $mistakes = @('robotsss', 'teh')
+    $steps = @()
+}
 $typed = $null
-if ($Scenario -eq 'typing') { $typed = $draft; $draft = '' }
+if ($Scenario -in 'typing', 'email') { $typed = $draft; $draft = '' }
 if ($Scenario -eq 'accept-while-busy') {
     # A longer draft: accept the first fix while the rest is still checking.
     $draft = $draft + " We should look at the numbers again before the call. I will bring the printed copies with me. Let me know if anything else comes up. Thanks again for all your help this week."
@@ -115,9 +127,10 @@ $llm = if ($Model -eq 'gemini') {
 @"
 auto_check = true
 hotkey = "Ctrl+Alt+Shift+F9"
+show_fixes = "right_click"
 clarity = true
 highlighting = "$(if ($Scenario -eq 'chunk-accept') { 'chunk' } else { 'word' })"
-app = []
+$(if ($Target -eq 'chrome-gmail') { "[[app]]`nprocess = `"chrome`"`ntitle_contains = `"Gmail`"`nstyle = `"Professional email. Clear, warm and concise.`"`n" } else { 'app = []' })
 
 [llm]
 mode = "remote"
@@ -137,7 +150,7 @@ try {
     # --- The text box --------------------------------------------------------
     $chromeProfile = Join-Path $work 'chrome'
     if ($Target -like 'chrome-*') {
-        $kind = if ($Target -eq 'chrome-textarea') { 'textarea' } else { 'editable' }
+        $kind = @{ 'chrome-textarea' = 'textarea'; 'chrome-editable' = 'editable'; 'chrome-gmail' = 'gmail' }[$Target]
         $url = ([Uri](Join-Path $PSScriptRoot 'page.html')).AbsoluteUri + "?kind=$kind&text=" + [Uri]::EscapeDataString($draft)
         $chrome = 'C:\Program Files\Google\Chrome\Application\chrome.exe'
         $b = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea
@@ -146,7 +159,7 @@ try {
         function Read-Text {
             $w = Get-Process chrome -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -like 'OPT|*' } | Select-Object -First 1
             if (-not $w) { return $null }
-            ($w.MainWindowTitle -replace '^OPT\|', '' -replace ' - Google Chrome$', '').Replace('\n', "`n")
+            ($w.MainWindowTitle -replace '^OPT\|', '' -replace ' - Google Chrome$', '' -replace ' - Gmail$', '').Replace('\n', "`n")
         }
         function Box-Window { (Get-Process chrome -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -like 'OPT|*' } | Select-Object -First 1) }
     } else {
@@ -222,14 +235,14 @@ Add-Type -AssemblyName PresentationFramework
         }
         throw "timed out after $ms ms waiting for $what"
     }
-    # Rests the mouse on an underline until its card shows (after ~0.2 s);
-    # returns where the card's Accept button is.
+    # Right-clicks an underline until its card shows; returns where the
+    # card's Accept (and Ignore all) buttons are.
     function Open-Card($mark, [string]$shotName) {
         $rect = $mark.rects[0]
         Remove-Item $cardFile -ErrorAction SilentlyContinue
         $card = $null
         foreach ($try in 1..4) {
-            [UiTest]::SetCursorPos([int](($rect[0] + $rect[2]) / 2) + $try, [int]$rect[3] - 3) | Out-Null
+            [UiTest]::RightClick([int](($rect[0] + $rect[2]) / 2) + $try, [int]$rect[3] - 3)
             $sw = [Diagnostics.Stopwatch]::StartNew()
             while ($sw.ElapsedMilliseconds -lt 2500 -and -not $card) {
                 if (Test-Path $cardFile) { try { $card = Get-Content $cardFile -Raw | ConvertFrom-Json } catch { } }
@@ -283,7 +296,8 @@ Add-Type -AssemblyName PresentationFramework
     # Types the draft at a person's pace and notes, for each finished
     # sentence, how long until its mistakes are underlined.
     function Run-Typing {
-        $watch = @{ 'recieved' = $null; 'teh' = $null; 'Their' = $null; 'wich' = $null }
+        $watch = @{}
+        foreach ($w in $mistakes) { $watch[$w.Trim() -replace ' .*$', ''] = $null }
         $ends = @{}
         $look = {
             $s = Sample
@@ -295,7 +309,7 @@ Add-Type -AssemblyName PresentationFramework
         for ($i = 0; $i -lt $chars.Count; $i++) {
             if ($i % 20 -eq 0) { Assert-BoxInFront }
             $c = [string]$chars[$i]
-            [Windows.Forms.SendKeys]::SendWait($(if ('+^%~(){}[]'.Contains($c)) { "{$c}" } else { $c }))
+            [Windows.Forms.SendKeys]::SendWait($(if ($c -eq "`n") { '{ENTER}' } elseif ('+^%~(){}[]'.Contains($c)) { "{$c}" } else { $c }))
             if ('.?!'.Contains($c)) { $ends[$i] = $clock.ElapsedMilliseconds }
             if ($i % 4 -eq 0) { & $look }
             Start-Sleep -Milliseconds 45   # with SendWait, about 6-8 characters a second
@@ -324,6 +338,76 @@ Add-Type -AssemblyName PresentationFramework
         $script:result.finalText = Read-Text
         $script:result.pass = ($script:result.problems.Count -eq 0)
     }
+    # James's email: "robotsss" must be underlined and fixed with its "?"
+    # kept; the right-click must open the card, not Chrome's menu; deleting
+    # a flagged word must take its underline away at once.
+    function Run-Email {
+        Run-Typing
+        $marks = @((Sample).underlines)
+        $robots = $marks | Where-Object { $_.original -like '*robotsss*' } | Select-Object -First 1
+        if ($robots) {
+            Assert-BoxInFront
+            $card = Open-Card $robots 'card-robots'
+            $before = Read-Text
+            [UiTest]::Click([int]$card.accept[0], [int]$card.accept[1])
+            try { Wait-For { param($s) (Read-Text) -ne $before } 20000 'the text to change' | Out-Null } catch { Problem 'accepting robotsss never changed the text' }
+            Start-Sleep -Milliseconds 400
+            $now = Read-Text
+            $script:result.afterAccept = $now
+            if (-not $now.Contains("meet our robots in our lab at King's Cross?")) { Problem "after accepting, the sentence reads wrong: $now" }
+            # Chrome's own context menu must not have opened over the card.
+            Assert-BoxInFront
+        }
+        Start-Sleep -Milliseconds 1500
+        $teh = @((Sample).underlines) | Where-Object { $_.original -eq 'teh' } | Select-Object -First 1
+        if (-not $teh) { Problem "'teh' is not underlined before the delete test"; return }
+        # Click just inside the end of "teh" (caret after it), then delete it.
+        Assert-BoxInFront
+        [UiTest]::Click([int]$teh.rects[0][2] - 1, [int](($teh.rects[0][1] + $teh.rects[0][3]) / 2))
+        Start-Sleep -Milliseconds 300
+        $before = Read-Text
+        [Windows.Forms.SendKeys]::SendWait('{BACKSPACE}{BACKSPACE}{BACKSPACE}')
+        $deletedAt = $clock.ElapsedMilliseconds
+        try { Wait-For { param($s) (Read-Text) -ne $before } 5000 'the word to be deleted' | Out-Null } catch { Problem 'Backspace did not change the text' }
+        try {
+            Wait-For { param($s) -not ($s.underlines | Where-Object { $_.original -eq 'teh' }) } 10000 "the underline on 'teh' to go" | Out-Null
+            $script:result.underlineGoneAfterDeleteMs = $clock.ElapsedMilliseconds - $deletedAt
+        } catch { Problem "the underline on 'teh' stayed after deleting the word" }
+        Note 'delete test' @{ goneMs = $script:result.underlineGoneAfterDeleteMs; text = (Read-Text) }
+        Shot 'deleted'
+        $script:result.finalText = Read-Text
+        $script:result.pass = ($script:result.problems.Count -eq 0)
+    }
+    # Ignore all: the card's link hides every underline at once, the text
+    # stays as it is and the badge shows clean.
+    function Run-IgnoreAll {
+        $ms = Wait-For { param($s) $s.underlines.Count -ge $steps.Count } ($TimeoutSec * 1000) "$($steps.Count) underlines"
+        $script:result.allUnderlinesMs = $ms
+        $m = @((Sample).underlines)[0]
+        Assert-BoxInFront
+        $card = Open-Card $m 'card-ignore-all'
+        if (-not $card.ignore_all) { Problem 'the card has no Ignore all button'; return }
+        $before = Read-Text
+        [UiTest]::Click([int]$card.ignore_all[0], [int]$card.ignore_all[1])
+        $at = $clock.ElapsedMilliseconds
+        try { Wait-For { param($s) $s.underlines.Count -eq 0 } 10000 'every underline to go' | Out-Null; $script:result.ignoreAllMs = $clock.ElapsedMilliseconds - $at } catch { Problem 'underlines stayed after Ignore all' }
+        Start-Sleep -Milliseconds 3000
+        $s = Sample
+        if ($s.underlines.Count) { Problem "underlines came back: $(@($s.underlines | ForEach-Object { $_.original }) -join ', ')" }
+        if ((Read-Text) -ne $before) { Problem 'Ignore all changed the text' }
+        Shot 'ignored'
+        # A new mistake afterwards is still flagged; a right-click on the badge ignores it too.
+        Assert-BoxInFront
+        [Windows.Forms.SendKeys]::SendWait(' Let me know wich day suits.')
+        try { Wait-For { param($s) $s.underlines | Where-Object { $_.original -eq 'wich' } } 30000 "an underline on 'wich'" | Out-Null } catch { Problem "'wich' was not flagged after Ignore all"; return }
+        $st = try { Invoke-RestMethod "$api/v1/status" -TimeoutSec 3 } catch { $null }
+        if (-not $st.rect) { Problem 'no badge to right-click'; return }
+        [UiTest]::RightClick([int](($st.rect[0] + $st.rect[2]) / 2), [int](($st.rect[1] + $st.rect[3]) / 2))
+        try { Wait-For { param($s) $s.underlines.Count -eq 0 } 10000 'the badge right-click to clear the underline' | Out-Null } catch { Problem 'a right-click on the badge did not ignore all' }
+        Shot 'badge-ignored'
+        $script:result.finalText = Read-Text
+        $script:result.pass = ($script:result.problems.Count -eq 0)
+    }
     function Assert-BoxInFront {
         $w = Box-Window
         $fgPid = 0; [UiTest]::GetWindowThreadProcessId([UiTest]::GetForegroundWindow(), [ref]$fgPid) | Out-Null
@@ -332,13 +416,16 @@ Add-Type -AssemblyName PresentationFramework
     }
 
     # Focus the box the way a person does: close any shell flyout, then click
-    # into the box below its text (the caret goes to the end).
+    # into the box below its text (the caret goes to the end). The Gmail box
+    # keeps the caret the page put before the signature: click the empty tab
+    # strip to bring the window forward instead.
     [Windows.Forms.SendKeys]::SendWait('{ESC}')
     Start-Sleep -Milliseconds 300
     $w = Box-Window
     $wr = New-Object UiTest+RECT
     [UiTest]::GetWindowRect($w.MainWindowHandle, [ref]$wr) | Out-Null
-    [UiTest]::Click([int]($wr.Left + ($wr.Right - $wr.Left) * 0.85), [int]($wr.Top + ($wr.Bottom - $wr.Top) * 0.45))
+    if ($Target -eq 'chrome-gmail') { [UiTest]::Click([int]($wr.Left + ($wr.Right - $wr.Left) * 0.6), [int]($wr.Top + 14)) }
+    else { [UiTest]::Click([int]($wr.Left + ($wr.Right - $wr.Left) * 0.85), [int]($wr.Top + ($wr.Bottom - $wr.Top) * 0.45)) }
     Start-Sleep -Milliseconds 400
     Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
     $focused = [Windows.Automation.AutomationElement]::FocusedElement
@@ -347,6 +434,8 @@ Add-Type -AssemblyName PresentationFramework
 
     $expectN = $steps.Count
     if ($Scenario -eq 'typing') { Run-Typing; return }
+    if ($Scenario -eq 'email') { Run-Email; return }
+    if ($Scenario -eq 'ignore-all') { Run-IgnoreAll; return }
     $ms = Wait-For { param($s) $s.underlines.Count -ge 1 } ($TimeoutSec * 1000) 'the first underline'
     $result.firstUnderlineMs = $ms
     if ($Scenario -notin 'accept-while-busy', 'chunk-accept', 'accept-all') {

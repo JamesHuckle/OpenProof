@@ -24,6 +24,10 @@ const EVERY: Duration = Duration::from_millis(33);
 const SETTLE: Duration = Duration::from_millis(200);
 /// With nothing on screen to follow, re-measure everything this often.
 const NO_ANCHOR_EVERY: Duration = Duration::from_millis(150);
+/// For this long after a key press, check every tick that each underlined
+/// word is still there, so an underline goes as soon as its word is
+/// deleted or retyped instead of at the next check.
+const WATCH_EDITS_MS: u64 = 3000;
 
 /// The underlines being followed: each mistake's range and where it was last seen.
 struct Followed {
@@ -65,6 +69,21 @@ impl Followed {
             self.moved = Some(Instant::now());
         }
         true
+    }
+
+    /// Drops the underlines whose words have changed (deleted, retyped or
+    /// fixed by hand). True if any went.
+    fn drop_edited(&mut self, uia: &Uia) -> bool {
+        let mut dropped = false;
+        for (i, spot) in self.tracked.spots.iter().enumerate() {
+            let Some(range) = &self.ranges[i] else { continue };
+            if uia.range_text(range).is_none_or(|now| now.trim() != spot.original.trim()) {
+                self.ranges[i] = None;
+                self.rects[i].clear();
+                dropped = true;
+            }
+        }
+        dropped
     }
 
     /// The underlines inside the visible part of the field.
@@ -136,8 +155,12 @@ impl State {
             self.followed = None;
             return;
         };
+        let typing = super::input::now_ms().saturating_sub(super::input::LAST_KEY_MS.load(std::sync::atomic::Ordering::Relaxed)) < WATCH_EDITS_MS;
         let f = match &mut self.followed {
             Some(f) if f.tracked.generation == tracked.generation => {
+                if typing {
+                    f.drop_edited(uia);
+                }
                 let anchored = f.follow(uia);
                 let settled = f.moved.is_some_and(|t| t.elapsed() >= SETTLE);
                 // Without an anchor, measure everything, but not on every tick.

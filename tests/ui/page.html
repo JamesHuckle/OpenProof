@@ -6,31 +6,80 @@
 <style>
   body { font: 18px/1.5 "Segoe UI", sans-serif; margin: 24px; background: #fafafa; }
   #t { box-sizing: border-box; width: 100%; height: 260px; padding: 12px; font: inherit; border: 1px solid #bbb; border-radius: 8px; background: #fff; overflow: auto; white-space: pre-wrap; }
+  /* kind=gmail: Gmail's reply box in a long thread, the way Gmail builds it */
+  body.gmail { margin: 0; font: 14px/1.45 Arial, sans-serif; background: #f6f8fc; }
+  .gmail .wrap { display: flex; height: 100vh; }
+  .gmail nav { width: 180px; padding: 8px; overflow: hidden; color: #444; }
+  .gmail nav div { padding: 3px 10px; border-radius: 12px; }
+  .gmail main { flex: 1; overflow: auto; background: #fff; border-radius: 16px; margin: 0 12px 12px 0; padding: 12px 24px; }
+  .gmail .msg { border-bottom: 1px solid #eee; padding: 8px 0; }
+  .gmail .msg b { display: block; }
+  .gmail .reply { border: 1px solid #ddd; border-radius: 8px; box-shadow: 0 1px 3px #0002; margin: 12px 0 40vh; }
+  .gmail .reply .to { padding: 6px 12px; color: #555; border-bottom: 1px solid #eee; }
+  .gmail #t { border: 0; border-radius: 0; height: auto; min-height: 220px; padding: 8px 12px; white-space: normal; font: 14px/1.45 Arial, sans-serif; overflow: visible; }
+  .gmail .gmail_signature { color: #777; }
 </style>
 </head>
 <body>
 <div id="host"></div>
 <script>
-  // ?kind=textarea|editable&text=... : the box under test. The window title
-  // mirrors its text ("OPT|" + text) so the test can read it without UI
-  // Automation, the channel OpenProof itself uses.
+  // ?kind=textarea|editable|gmail&text=... : the box under test. The window
+  // title mirrors its text ("OPT|" + text) so the test can read it without
+  // UI Automation, the channel OpenProof itself uses.
   const q = new URLSearchParams(location.search);
   const kind = q.get('kind') || 'textarea';
   const text = q.get('text') || '';
   const host = document.getElementById('host');
   const box = document.createElement(kind === 'textarea' ? 'textarea' : 'div');
   box.id = 't';
-  if (kind === 'textarea') box.value = text; else { box.contentEditable = 'true'; box.textContent = text; }
-  host.appendChild(box);
-  const read = () => kind === 'textarea' ? box.value : box.innerText;
-  const show = () => { document.title = 'OPT|' + read().replace(/\n/g, '\\n'); };
+  let lines = null; // gmail: the lines being written (the signature stays out)
+  if (kind === 'textarea') box.value = text;
+  else if (kind === 'gmail') {
+    document.body.className = 'gmail';
+    // Gmail's compose body: a contenteditable "Message Body" textbox, one
+    // <div> per line, <div><br></div> for blank lines, the signature after.
+    Object.assign(box, { className: 'Am aiL Al editable LW-avf tS-tW', contentEditable: 'true', tabIndex: 1 });
+    for (const [k, v] of Object.entries({ hidefocus: 'true', 'aria-label': 'Message Body', g_editable: 'true', role: 'textbox', 'aria-multiline': 'true', spellcheck: 'false' })) box.setAttribute(k, v);
+    lines = document.createElement('div');
+    lines.dir = 'ltr';
+    const parts = text ? text.split('\n') : [];
+    if (parts.length) lines.appendChild(document.createTextNode(parts[0]));
+    for (const p of parts.slice(1)) { const d = document.createElement('div'); if (p) d.textContent = p; else d.appendChild(document.createElement('br')); lines.appendChild(d); }
+    if (!parts.length) lines.appendChild(document.createElement('br'));
+    box.appendChild(lines);
+    box.insertAdjacentHTML('beforeend', '<br clear="all"><div><br></div><span class="gmail_signature_prefix">-- </span><br><div dir="ltr" class="gmail_signature" data-smartmail="gmail_signature">James Huckle<div>Zoon Robotics</div></div>');
+    // The thread around it: labels on the left, earlier messages above.
+    const wrap = document.createElement('div'); wrap.className = 'wrap';
+    const nav = document.createElement('nav');
+    for (const l of ['Inbox', 'Starred', 'Snoozed', 'Sent', 'Drafts', 'Purchases', 'Social', 'Updates', 'Forums', 'Promotions', ...Array.from({ length: 30 }, (_, i) => 'Label ' + (i + 1))]) { const d = document.createElement('div'); d.textContent = l; nav.appendChild(d); }
+    const main = document.createElement('main');
+    main.insertAdjacentHTML('beforeend', '<h2 role="heading">Intro: Chris &lt;&gt; James</h2>');
+    for (let i = 0; i < 12; i++) main.insertAdjacentHTML('beforeend', `<div class="msg" role="listitem"><b>Rohin ${i}</b>${'Hi both, great to connect you. Chris is building humanoid deployments and James runs a robotics lab in London. '.repeat(4)}</div>`);
+    const reply = document.createElement('div'); reply.className = 'reply'; reply.setAttribute('role', 'region'); reply.setAttribute('aria-label', 'Reply');
+    reply.innerHTML = '<div class="to">To: Chris, Rohin</div>';
+    reply.appendChild(box);
+    main.appendChild(reply);
+    wrap.append(nav, main);
+    host.appendChild(wrap);
+  } else { box.contentEditable = 'true'; box.textContent = text; }
+  if (kind !== 'gmail') host.appendChild(box);
+  // Gmail: what is written above the signature (Enter makes sibling <div>s).
+  const read = () => {
+    if (kind === 'textarea') return box.value;
+    const t = box.innerText;
+    const sig = lines ? t.lastIndexOf('\n--') : -1;
+    return (sig >= 0 ? t.slice(0, sig) : t).replace(/\s+$/, '');
+  };
+  // Gmail's own windows are titled "... - Gmail"; OpenProof's Gmail profile matches on it.
+  const show = () => { document.title = 'OPT|' + read().replace(/\n/g, '\\n') + (kind === 'gmail' ? ' - Gmail' : ''); };
   box.addEventListener('input', show);
   new MutationObserver(show).observe(box, { childList: true, subtree: true, characterData: true });
   show();
   box.focus();
-  // Caret at the end, as when you click into a draft to finish it.
+  // Caret at the end of the draft, as when you click into it to finish it.
   if (kind === 'textarea') box.setSelectionRange(text.length, text.length);
-  else { const r = document.createRange(); r.selectNodeContents(box); r.collapse(false); const s = getSelection(); s.removeAllRanges(); s.addRange(r); }
+  else { const r = document.createRange(); r.selectNodeContents(lines || box); r.collapse(false); const s = getSelection(); s.removeAllRanges(); s.addRange(r); }
+  if (lines) lines.closest('.reply').scrollIntoView({ block: 'start' });
 </script>
 </body>
 </html>

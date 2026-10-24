@@ -26,6 +26,10 @@ pub struct Config {
     pub highlighting: String,
     /// Words per passage in chunk-level highlighting and the proofreader.
     pub chunk_words: usize,
+    /// How a mistake's card opens: "right_click" on its underline (the
+    /// default; the app's own menu is skipped there) or "hover" (rest the
+    /// mouse on it).
+    pub show_fixes: String,
     pub llm: LlmConfig,
     /// Per-application overrides, matched in order.
     #[serde(rename = "app")]
@@ -73,6 +77,7 @@ impl Default for Config {
             clarity: true,
             highlighting: "word".into(),
             chunk_words: 100,
+            show_fixes: "right_click".into(),
             llm: LlmConfig::default(),
             apps: default_apps(),
         }
@@ -146,6 +151,11 @@ impl Config {
     }
 
     /// Chunk-level highlighting: passages, not single words.
+    /// Cards open when the mouse rests on an underline, not on a right-click.
+    pub fn hover_cards(&self) -> bool {
+        self.show_fixes == "hover"
+    }
+
     pub fn chunk_mode(&self) -> bool {
         self.highlighting.eq_ignore_ascii_case("chunk")
     }

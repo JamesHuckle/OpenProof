@@ -44,6 +44,8 @@ enum Job {
     ReloadConfig,
     /// Accept / Ignore / Add to dictionary clicked in a hover card.
     Card(Event),
+    /// The badge was right-clicked: ignore everything in its field.
+    IgnoreAll,
 }
 
 /// Where checked text came from, so fixes go back to the same place.
@@ -159,6 +161,7 @@ fn run_inner() -> Result<(), String> {
     // UI thread: badge window, tray icon and shortcut.
     badge::create().map_err(|e| e.to_string())?;
     underline::create().map_err(|e| e.to_string())?;
+    underline::set_hover_mode(config.hover_cards());
     {
         let tx = tx.clone();
         super::cardhost::on_event(move |ev| {
@@ -172,6 +175,7 @@ fn run_inner() -> Result<(), String> {
     let check_now = MenuItem::new(format!("Check now\t{}", config.hotkey), true, None);
     let auto_item = CheckMenuItem::new("Check as I type", true, config.auto_check, None);
     let chunk_item = CheckMenuItem::new("Chunk-level highlighting", true, config.chunk_mode(), None);
+    let hover_item = CheckMenuItem::new("Show fixes on hover (else right-click)", true, config.hover_cards(), None);
     let startup_item = CheckMenuItem::new("Start with Windows", true, autostart_enabled(), None);
     let settings = MenuItem::new("Settings and app styles\u{2026}", true, None);
     let dictionary = MenuItem::new("Dictionary\u{2026}", true, None);
@@ -187,6 +191,7 @@ fn run_inner() -> Result<(), String> {
         &check_now,
         &auto_item,
         &chunk_item,
+        &hover_item,
         &startup_item,
         &PredefinedMenuItem::separator(),
         &settings,
@@ -254,6 +259,13 @@ fn run_inner() -> Result<(), String> {
                     let _ = cfg.save(&paths.config());
                     config_mtime = std::fs::metadata(paths.config()).and_then(|m| m.modified()).ok();
                     let _ = tx.send(Job::ReloadConfig);
+                } else if ev.id == hover_item.id() {
+                    let mut cfg = engine.config();
+                    cfg.show_fixes = if hover_item.is_checked() { "hover" } else { "right_click" }.into();
+                    underline::set_hover_mode(cfg.hover_cards());
+                    let _ = cfg.save(&paths.config());
+                    config_mtime = std::fs::metadata(paths.config()).and_then(|m| m.modified()).ok();
+                    let _ = tx.send(Job::ReloadConfig);
                 } else if ev.id == memory.id() {
                     if !paths.notes().exists() {
                         let _ = std::fs::write(
@@ -279,6 +291,9 @@ fn run_inner() -> Result<(), String> {
             while tray_icon::TrayIconEvent::receiver().try_recv().is_ok() {}
             if badge::CLICKED.swap(false, Ordering::Relaxed) {
                 let _ = tx.send(Job::Review);
+            }
+            if badge::RIGHT_CLICKED.swap(false, Ordering::Relaxed) {
+                let _ = tx.send(Job::IgnoreAll);
             }
             // Pick up edits to config.toml (styles, dialect), the dictionary
             // and the style memory without a restart.
@@ -361,6 +376,8 @@ struct Worker {
     skip: Option<String>,
     /// The field's text at the previous poll (see `prefetch_finished`).
     polled: String,
+    /// Finished sentences already sent ahead to the model (see `prefetch_finished`).
+    asked: std::collections::HashSet<String>,
     /// The field's passages proofread as a whole (chunk-level highlighting).
     passages: Option<ProofreadResult>,
     /// Passage cards the user ignored.
@@ -403,6 +420,7 @@ impl Worker {
             review: None,
             skip: None,
             polled: String::new(),
+            asked: Default::default(),
             passages: None,
             dismissed: Default::default(),
         }
@@ -465,6 +483,7 @@ impl Worker {
             Job::ReviewClosed => self.review_closed(),
             Job::Passages(r) => self.passages_done(r),
             Job::Card(ev) => self.card_event(ev),
+            Job::IgnoreAll => self.ignore_all(),
             Job::SetAuto(on) => {
                 self.auto = on;
                 if !on {
@@ -476,6 +495,7 @@ impl Worker {
                 let paths = self.engine.paths().clone();
                 if let Ok(cfg) = Config::load(&paths.config()) {
                     self.auto = cfg.auto_check;
+                    underline::set_hover_mode(cfg.hover_cards());
                     self.engine.set_config(cfg);
                     self.draw_marks(None); // word or chunk-level highlighting
                 }
@@ -599,14 +619,15 @@ impl Worker {
     /// model call later. A sentence being edited changes between polls and
     /// waits until it settles.
     fn prefetch_finished(&mut self, f: &Focused) {
-        static RUNNING: AtomicBool = AtomicBool::new(false);
         let before = std::mem::replace(&mut self.polled, f.text.clone());
-        if before == f.text || RUNNING.load(Ordering::Relaxed) {
+        if before == f.text {
             return;
         }
         let finished = |t: &str| -> Vec<String> { text::split_sentences(t).into_iter().filter(|s| s.complete).map(|s| t[s.range].to_string()).collect() };
         let was: std::collections::HashSet<String> = finished(&before).into_iter().collect();
-        let steady: Vec<String> = finished(&f.text).into_iter().filter(|s| was.contains(s)).collect();
+        // Each sentence is sent once, as soon as it is steady: a second
+        // sentence doesn't wait for the first one's answer.
+        let steady: Vec<String> = finished(&f.text).into_iter().filter(|s| was.contains(s) && !self.asked.contains(s)).collect();
         let cfg = self.engine.config();
         if steady.is_empty() || cfg.profile_for(&f.process, &f.title).is_some_and(|p| p.disabled || p.auto_check == Some(false)) {
             return;
@@ -615,15 +636,14 @@ impl Worker {
         if !self.engine.needs_model(&req) {
             return;
         }
-        RUNNING.store(true, Ordering::Relaxed);
-        let engine = self.engine.clone();
-        let spawned = std::thread::Builder::new().name("openproof-ahead".into()).spawn(move || {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.prefetch(&req)));
-            RUNNING.store(false, Ordering::Relaxed);
-        });
-        if spawned.is_err() {
-            RUNNING.store(false, Ordering::Relaxed);
+        if self.asked.len() > 2000 {
+            self.asked.clear();
         }
+        self.asked.extend(steady);
+        let engine = self.engine.clone();
+        let _ = std::thread::Builder::new().name("openproof-ahead".into()).spawn(move || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.prefetch(&req)));
+        });
     }
 
     /// Starts loading the model in the background, so the first check
@@ -923,10 +943,33 @@ impl Worker {
         self.check_and_draw(now, req);
     }
 
+    /// "Ignore all" (the card's link or a right-click on the badge): every
+    /// suggestion in the badge's field is ignored for good, its passages
+    /// dismissed, and the field shows as clean.
+    fn ignore_all(&mut self) {
+        underline::close_card();
+        let Some((source, result)) = &self.last else { return };
+        let ids: Vec<String> = result.suggestions.iter().map(|s| s.id.clone()).collect();
+        let field = matches!(source, Source::Field(_));
+        let passages: Vec<String> = if field { self.chunk_marks(result).iter().map(|c| CardData::from_chunk(c).id).collect() } else { Vec::new() };
+        for id in &ids {
+            let _ = self.engine.ignore(id);
+        }
+        self.dismissed.extend(passages);
+        log(&format!("ignored all {} suggestion(s)", ids.len()));
+        if field {
+            self.recheck_field();
+        } else {
+            underline::hide();
+            badge::hide();
+        }
+    }
+
     fn card_event(&mut self, ev: Event) {
         underline::close_card();
         let id = match &ev {
             Event::Accept { id } | Event::Ignore { id } | Event::Word { id, .. } | Event::Review { id } => id.clone(),
+            Event::IgnoreAll { .. } => return self.ignore_all(),
             Event::Size { .. } => return,
         };
         if matches!(ev, Event::Review { .. }) {
@@ -968,7 +1011,7 @@ impl Worker {
             Event::Word { word, .. } => {
                 let _ = self.engine.add_word(&word);
             }
-            Event::Size { .. } | Event::Review { .. } => {}
+            Event::Size { .. } | Event::Review { .. } | Event::IgnoreAll { .. } => {}
         }
         self.recheck_field();
     }

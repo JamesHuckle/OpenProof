@@ -1,9 +1,10 @@
 //! Grammarly-style wavy underlines under each mistake, drawn in a
-//! transparent, click-through window over the field, and the hover logic
-//! that opens the suggestion card when the mouse rests on one.
+//! transparent, click-through window over the field, and the logic that
+//! opens the suggestion card: a right-click on an underline (the default),
+//! or the mouse resting on one (`show_fixes = "hover"`).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -90,6 +91,51 @@ static HOVER: Mutex<Hover> = Mutex::new(Hover { candidate: None, shown: None, ou
 
 const SHOW_AFTER: Duration = Duration::from_millis(220);
 const HIDE_AFTER: Duration = Duration::from_millis(450);
+/// Hover mode: no card this soon after a key press, so one doesn't pop up
+/// under a mouse left resting on the text while typing.
+const QUIET_AFTER_KEY_MS: u64 = 1500;
+
+/// Cards open on hover rather than on a right-click.
+static HOVER_MODE: AtomicBool = AtomicBool::new(false);
+/// A right-click landed on this mark (its id): open its card.
+static CLICKED: Mutex<Option<(String, RECT)>> = Mutex::new(None);
+/// A key was pressed: close the card.
+static CLOSE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_hover_mode(on: bool) {
+    HOVER_MODE.store(on, Ordering::Relaxed);
+}
+
+/// The mark under screen point `p` (a word's own mistake before the
+/// sentence-wide clarity mark), with the line it was hit on.
+fn hit(marks: &[Mark], p: POINT) -> Option<(&Mark, RECT)> {
+    let ordered = marks.iter().filter(|m| m.card.category != Category::Clarity).chain(marks.iter().filter(|m| m.card.category == Category::Clarity));
+    ordered.into_iter().find_map(|m| {
+        m.rects.iter().find_map(|r| {
+            let s = scale_at(r);
+            let grow = RECT { left: r.left - 1, top: r.top - (2.0 * s) as i32, right: r.right + 1, bottom: r.bottom + (5.0 * s) as i32 };
+            contains(&grow, p).then_some((m, *r))
+        })
+    })
+}
+
+/// A right-click at `p` (from the mouse hook). True if it was on an
+/// underline: its card opens and the click goes no further, so the app's
+/// own menu doesn't cover it. Works the same in every app, Word included.
+pub fn right_click(p: POINT) -> bool {
+    if HOVER_MODE.load(Ordering::Relaxed) {
+        return false;
+    }
+    let marks = MARKS.lock().unwrap();
+    let Some((m, r)) = hit(&marks, p) else { return false };
+    *CLICKED.lock().unwrap() = Some((m.card.id.clone(), r));
+    true
+}
+
+/// A key was pressed: the user is typing, so the card gets out of the way.
+pub fn key_pressed() {
+    CLOSE.store(true, Ordering::Relaxed);
+}
 
 /// Creates the (hidden) overlay window. Call on the UI thread.
 pub fn create() -> windows::core::Result<()> {
@@ -277,8 +323,9 @@ fn contains(r: &RECT, p: POINT) -> bool {
     p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
 }
 
-/// Called on the UI thread every 50 ms: opens the card when the mouse
-/// rests on an underline, closes it when the mouse has left both.
+/// Called on the UI thread every 50 ms: opens the card after a
+/// right-click on an underline (or when the mouse rests on one, in hover
+/// mode), and closes it when the mouse has left both, or on typing.
 pub fn poll_hover() {
     let mut p = POINT::default();
     unsafe {
@@ -286,11 +333,27 @@ pub fn poll_hover() {
     }
     let marks = MARKS.lock().unwrap();
     let mut hover = HOVER.lock().unwrap();
+    let clicked = CLICKED.lock().unwrap().take();
     if marks.is_empty() {
         if hover.shown.take().is_some() {
             cardhost::hide();
         }
         hover.candidate = None;
+        return;
+    }
+    if CLOSE.swap(false, Ordering::Relaxed) && clicked.is_none() {
+        if hover.shown.take().is_some() {
+            cardhost::hide();
+        }
+        hover.candidate = None;
+    }
+    if let Some((id, r)) = clicked
+        && let Some(m) = marks.iter().find(|m| m.card.id == id)
+    {
+        let card_rect = cardhost::show(&m.card, r);
+        hover.shown = Some((m.card.id.clone(), card_rect));
+        hover.candidate = None;
+        hover.outside_since = None;
         return;
     }
     if let Some((_, card)) = &hover.shown
@@ -299,19 +362,12 @@ pub fn poll_hover() {
         hover.outside_since = None;
         return;
     }
-    // A word's own mistake wins over the sentence-wide clarity mark.
-    let ordered = marks.iter().filter(|m| m.card.category != Category::Clarity).chain(marks.iter().filter(|m| m.card.category == Category::Clarity));
-    let hit = ordered.clone().find_map(|m| {
-        m.rects.iter().find_map(|r| {
-            let s = scale_at(r);
-            let grow = RECT { left: r.left - 1, top: r.top - (2.0 * s) as i32, right: r.right + 1, bottom: r.bottom + (5.0 * s) as i32 };
-            contains(&grow, p).then_some((m, *r))
-        })
-    });
-    match hit {
+    let hovering = HOVER_MODE.load(Ordering::Relaxed);
+    let typing = super::input::now_ms().saturating_sub(super::input::LAST_KEY_MS.load(Ordering::Relaxed)) < QUIET_AFTER_KEY_MS;
+    match hit(&marks, p) {
         Some((m, r)) => {
             hover.outside_since = None;
-            if hover.shown.as_ref().is_some_and(|(id, _)| id == &m.card.id) {
+            if !hovering || typing || hover.shown.as_ref().is_some_and(|(id, _)| id == &m.card.id) {
                 return;
             }
             match &hover.candidate {

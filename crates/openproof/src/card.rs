@@ -89,6 +89,9 @@ pub enum Event {
     Word { id: String, word: String },
     /// "Review…" in a passage card: open the proofreader.
     Review { id: String },
+    /// "Ignore all": every suggestion in this text box, for good.
+    #[serde(rename = "ignore_all")]
+    IgnoreAll { id: String },
     /// The card's outer size in physical pixels (for hover tracking).
     Size { w: i32, h: i32 },
 }
@@ -129,6 +132,7 @@ pub enum Choice {
     Ignore,
     AddWord,
     Review,
+    IgnoreAll,
 }
 
 /// Colours for a diff: (removed text, its tint, added text, its tint).
@@ -322,7 +326,7 @@ mod tests {
 /// The body of a passage card: the passage as a diff, then Accept,
 /// Review… (the proofreader, where single changes can be turned down) and
 /// Ignore.
-fn chunk_body(ui: &mut egui::Ui, card: &CardData, dark: bool) -> Option<Choice> {
+fn chunk_body(ui: &mut egui::Ui, card: &CardData, dark: bool, ignore_all: bool) -> Option<Choice> {
     let weak = if dark { Color32::from_gray(150) } else { Color32::from_gray(110) };
     let strong = if dark { Color32::from_gray(235) } else { Color32::from_gray(25) };
     let edits = openproof_core::diff::word_edits(&card.original, &card.replacement);
@@ -354,14 +358,29 @@ fn chunk_body(ui: &mut egui::Ui, card: &CardData, dark: bool) -> Option<Choice> 
         if ui.add(egui::Button::new(RichText::new("Ignore").color(strong).size(13.0)).frame(false)).clicked() {
             choice = Some(Choice::Ignore);
         }
+        if ignore_all && ignore_all_button(ui, dark) {
+            choice = Some(Choice::IgnoreAll);
+        }
     });
     choice
 }
 
-/// Draws one suggestion card body. Shared by the hover card and the review panel.
-pub fn card_body(ui: &mut egui::Ui, card: &CardData, dark: bool) -> Option<Choice> {
+/// An "Ignore all" link at the end of the card's button row (hover card only).
+fn ignore_all_button(ui: &mut egui::Ui, dark: bool) -> bool {
+    let weak = if dark { Color32::from_gray(150) } else { Color32::from_gray(110) };
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let b = ui.add(egui::Button::new(RichText::new("Ignore all").color(weak).size(12.0)).frame(false)).on_hover_text("Hide every suggestion in this text box");
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("openproof-ignore-all"), b.rect));
+        b.clicked()
+    })
+    .inner
+}
+
+/// Draws one suggestion card body. Shared by the hover card and the review
+/// panel; `ignore_all` adds the "Ignore all" link (the hover card).
+pub fn card_body(ui: &mut egui::Ui, card: &CardData, dark: bool, ignore_all: bool) -> Option<Choice> {
     if card.chunk {
-        return chunk_body(ui, card, dark);
+        return chunk_body(ui, card, dark, ignore_all);
     }
     let mut choice = None;
     let weak = if dark { Color32::from_gray(150) } else { Color32::from_gray(110) };
@@ -435,6 +454,9 @@ pub fn card_body(ui: &mut egui::Ui, card: &CardData, dark: bool) -> Option<Choic
             && ui.add(egui::Button::new(RichText::new("Add to dictionary").color(strong).size(13.0)).frame(false)).clicked()
         {
             choice = Some(Choice::AddWord);
+        }
+        if ignore_all && ignore_all_button(ui, dark) {
+            choice = Some(Choice::IgnoreAll);
         }
     });
     choice
@@ -530,7 +552,7 @@ impl eframe::App for App {
             .shadow(egui::epaint::Shadow { offset: [0, 3], blur: 10, spread: 0, color: Color32::from_black_alpha(if dark { 90 } else { 40 }) })
             .show(ui, |ui| {
                 ui.set_width(if card.chunk { CHUNK_WIDTH } else { WIDTH });
-                card_body(ui, &card, dark)
+                card_body(ui, &card, dark, true)
             });
         if let Some(choice) = shown.inner {
             emit(&match choice {
@@ -538,18 +560,21 @@ impl eframe::App for App {
                 Choice::Ignore => Event::Ignore { id: card.id.clone() },
                 Choice::AddWord => Event::Word { id: card.id.clone(), word: card.original.trim().to_string() },
                 Choice::Review => Event::Review { id: card.id.clone() },
+                Choice::IgnoreAll => Event::IgnoreAll { id: card.id.clone() },
             });
             self.card = None;
             native::place(self.hwnd.load(Ordering::Relaxed), OFFSCREEN, OFFSCREEN);
         }
-        // Tests: where the Accept button is on screen, so they can click it.
+        // Tests: where the Accept and Ignore all buttons are on screen, so they can click them.
         if let Some(path) = std::env::var_os("OPENPROOF_CARD_DEBUG_FILE")
             && let Some(r) = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("openproof-accept")))
         {
             let (ox, oy) = native::origin(self.hwnd.load(Ordering::Relaxed));
             let ppp = ctx.pixels_per_point();
-            let c = r.center();
-            let _ = std::fs::write(path, format!("{{\"id\":\"{}\",\"category\":\"{:?}\",\"accept\":[{},{}]}}", card.id, card.category, ox + (c.x * ppp) as i32, oy + (c.y * ppp) as i32));
+            let at = |r: egui::Rect| [ox + (r.center().x * ppp) as i32, oy + (r.center().y * ppp) as i32];
+            let all = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("openproof-ignore-all"))).map(at);
+            let info = serde_json::json!({"id": card.id, "category": format!("{:?}", card.category), "accept": at(r), "ignore_all": all});
+            let _ = std::fs::write(path, info.to_string());
         }
         // Fit the window to the card and tell the app how big it is.
         let size = shown.response.rect.size();

@@ -888,18 +888,28 @@ fn accept_correction(original: &str, corrected: &str) -> Option<Vec<Edit>> {
     if corrected.is_empty() {
         return None;
     }
+    // A question stays a question: the author chose the "?". Models often
+    // swap it for a full stop while fixing the rest ("meet our robotsss in
+    // our lab?"), and dropping the whole answer then loses every real fix;
+    // so put the "?" back, as long as the rest stays very close to what was
+    // written. An answer to the question ("Yes, the demo is ready.") doesn't.
+    let mut corrected = corrected.to_string();
+    let mut max_distance = 0.35;
+    if original.trim_end().ends_with('?') && !corrected.trim_end().ends_with('?') {
+        let end = corrected.trim_end().len();
+        let Some(rest) = corrected[..end].strip_suffix(['.', '!']) else { return None };
+        corrected = format!("{rest}?{}", &corrected[end..]);
+        max_distance = 0.2;
+    }
+    let corrected = corrected.as_str();
     let (lo, co) = (original.chars().count() as f32, corrected.chars().count() as f32);
     if co < lo * 0.6 || co > lo * 1.5 + 8.0 {
-        return None;
-    }
-    // A question stays a question; an answer to it is not a correction.
-    if original.trim_end().ends_with('?') && !corrected.trim_end().ends_with('?') {
         return None;
     }
     // A correction stays close to the original letter for letter; an
     // answer or a rewrite does not.
     let distance = edit_distance(&original.to_lowercase(), &corrected.to_lowercase()) as f32;
-    if distance / lo.max(co).max(1.0) > 0.35 {
+    if distance / lo.max(co).max(1.0) > max_distance {
         return None;
     }
     Some(diff::word_edits(original, corrected))
@@ -1307,5 +1317,10 @@ mod tests {
         assert!(accept_correction("this are bad.", "This is bad.").is_some());
         assert!(accept_correction("Can you write me a poem about the sea?", "Sure! Waves roll in under a silver moon.").is_none());
         assert!(accept_correction("Is the demo ready?", "Yes, the demo is ready.").is_none());
+        assert!(accept_correction("Ready?", "Yes").is_none());
+        // The real fix survives a "?" turned into "." (James's email, 2026-10-24).
+        let o = "you are more than welcome to meet our robotsss in our lab at King\u{2019}s Cross?";
+        let e = accept_correction(o, "You are more than welcome to meet our robots in our lab at King\u{2019}s Cross.").unwrap();
+        assert_eq!(super::diff::apply_edits(o, &e), "You are more than welcome to meet our robots in our lab at King\u{2019}s Cross?");
     }
 }
