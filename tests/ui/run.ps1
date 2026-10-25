@@ -23,7 +23,7 @@ param(
     # worst (character offsets off by one, selections never reported), so
     # Accept must use its fallbacks.
     [ValidatePattern('^(chrome-textarea|chrome-editable|chrome-gmail|chrome-gmail-pasted|wpf)(\+flaky)?$')][string]$Target = 'chrome-textarea',
-    [ValidateSet('accept-each', 'accept-while-busy', 'type-then-accept', 'chunk-accept', 'duplicates', 'accept-all', 'typing', 'email', 'ignore-all')][string]$Scenario = 'accept-each',
+    [ValidateSet('accept-each', 'accept-while-busy', 'type-then-accept', 'chunk-accept', 'duplicates', 'accept-all', 'typing', 'email', 'ignore-all', 'badge-drag')][string]$Scenario = 'accept-each',
     [int]$DelayMs = 1500,
     # gemini: the real hosted model, set up as James runs it; the key comes
     # from the environment variable named by -KeyEnv (never from a file).
@@ -425,6 +425,53 @@ Add-Type -AssemblyName PresentationFramework
         $script:result.finalText = Read-Text
         $script:result.pass = ($script:result.problems.Count -eq 0)
     }
+    # Badge drag: the badge moves with the mouse and stays where it is dropped
+    # (saved in badge-position.txt) while the field is edited and re-checked;
+    # a drag is not a click (no review), but a click still opens the review.
+    function Test-ReviewOpen { [bool](Get-CimInstance Win32_Process -Filter "Name='openproof.exe'" | Where-Object { $_.CommandLine -like '*openproof*review*' }) }
+    function Run-BadgeDrag {
+        Wait-For { param($s) $s.badge -like 'Issues*' } ($TimeoutSec * 1000) 'the red badge' | Out-Null
+        Start-Sleep -Milliseconds 500
+        $st = Invoke-RestMethod "$api/v1/status" -TimeoutSec 3
+        if (-not $st.rect) { Problem 'no badge on screen'; return }
+        $script:result.badgeSize = $st.rect[2] - $st.rect[0]
+        Shot 'badge-before'
+        $cx = [int](($st.rect[0] + $st.rect[2]) / 2); $cy = [int](($st.rect[1] + $st.rect[3]) / 2)
+        $dx = -360; $dy = -140
+        [UiTest]::SetCursorPos($cx, $cy) | Out-Null; Start-Sleep -Milliseconds 200
+        [UiTest]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
+        foreach ($k in 1..20) { [UiTest]::SetCursorPos($cx + [int]($dx * $k / 20), $cy + [int]($dy * $k / 20)) | Out-Null; Start-Sleep -Milliseconds 25 }
+        [UiTest]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+        Start-Sleep -Milliseconds 300
+        [UiTest]::SetCursorPos(5, 5) | Out-Null   # off the badge: back to see-through
+        Start-Sleep -Milliseconds 500
+        Shot 'badge-dropped'
+        $want = @(($st.rect[0] + $dx), ($st.rect[1] + $dy))
+        $script:result.badgeFrom = @($st.rect[0], $st.rect[1]); $script:result.badgeWant = $want
+        $moved = Invoke-RestMethod "$api/v1/status" -TimeoutSec 3
+        Note 'dragged' @{ from = $st.rect; to = $moved.rect; want = $want }
+        if ([Math]::Abs($moved.rect[0] - $want[0]) -gt 3 -or [Math]::Abs($moved.rect[1] - $want[1]) -gt 3) { Problem "the badge is at $($moved.rect -join ',') after the drag, not $($want -join ',')" }
+        $pin = Join-Path $home_ 'badge-position.txt'
+        if (-not (Test-Path $pin)) { Problem 'the dropped position was not saved' } else { $script:result.savedPosition = (Get-Content $pin -Raw).Trim() }
+        if (Test-ReviewOpen) { Problem 'dragging the badge opened the review' }
+        # Edit the field (it is re-checked and the tracker moves the badge
+        # on): the badge must stay where it was dropped.
+        Assert-BoxInFront
+        [Windows.Forms.SendKeys]::SendWait(' Thanks.')
+        Start-Sleep -Milliseconds 2500
+        $later = Invoke-RestMethod "$api/v1/status" -TimeoutSec 3
+        if ($later.rect -and ([Math]::Abs($later.rect[0] - $moved.rect[0]) -gt 1 -or [Math]::Abs($later.rect[1] - $moved.rect[1]) -gt 1)) { Problem "the badge went back to $($later.rect -join ',') after an edit" }
+        Shot 'badge-after-edit'
+        # A plain click on the moved badge still opens the review.
+        Wait-For { param($s) $s.badge -like 'Issues*' } 30000 'the red badge again' | Out-Null
+        $r = (Invoke-RestMethod "$api/v1/status" -TimeoutSec 3).rect
+        [UiTest]::Click([int](($r[0] + $r[2]) / 2), [int](($r[1] + $r[3]) / 2))
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        while (-not (Test-ReviewOpen) -and $sw.ElapsedMilliseconds -lt 10000) { Start-Sleep -Milliseconds 100 }
+        if (Test-ReviewOpen) { Start-Sleep -Milliseconds 800; Shot 'review'; [Windows.Forms.SendKeys]::SendWait('{ESC}') } else { Problem 'clicking the moved badge did not open the review' }
+        $script:result.finalText = Read-Text
+        $script:result.pass = ($script:result.problems.Count -eq 0)
+    }
     function Assert-BoxInFront {
         $w = Box-Window
         $fgPid = 0; [UiTest]::GetWindowThreadProcessId([UiTest]::GetForegroundWindow(), [ref]$fgPid) | Out-Null
@@ -466,6 +513,7 @@ Add-Type -AssemblyName PresentationFramework
     if ($Scenario -eq 'typing') { Run-Typing; return }
     if ($Scenario -eq 'email') { Run-Email; return }
     if ($Scenario -eq 'ignore-all') { Run-IgnoreAll; return }
+    if ($Scenario -eq 'badge-drag') { Run-BadgeDrag; return }
     $ms = Wait-For { param($s) $s.underlines.Count -ge 1 } ($TimeoutSec * 1000) 'the first underline'
     $result.firstUnderlineMs = $ms
     if ($Scenario -notin 'accept-while-busy', 'chunk-accept', 'accept-all') {

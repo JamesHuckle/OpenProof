@@ -159,7 +159,7 @@ fn run_inner() -> Result<(), String> {
     };
 
     // UI thread: badge window, tray icon and shortcut.
-    badge::create().map_err(|e| e.to_string())?;
+    badge::create(paths.root.join("badge-position.txt")).map_err(|e| e.to_string())?;
     underline::create().map_err(|e| e.to_string())?;
     underline::set_hover_mode(config.hover_cards());
     {
@@ -177,6 +177,7 @@ fn run_inner() -> Result<(), String> {
     let chunk_item = CheckMenuItem::new("Chunk-level highlighting", true, config.chunk_mode(), None);
     let hover_item = CheckMenuItem::new("Show fixes on hover (else right-click)", true, config.hover_cards(), None);
     let startup_item = CheckMenuItem::new("Start with Windows", true, autostart_enabled(), None);
+    let reset_badge = MenuItem::new("Reset badge position", true, None);
     let settings = MenuItem::new("Settings and app styles\u{2026}", true, None);
     let dictionary = MenuItem::new("Dictionary\u{2026}", true, None);
     let memory = MenuItem::new("Style memory\u{2026}", true, None);
@@ -195,6 +196,7 @@ fn run_inner() -> Result<(), String> {
         &chunk_item,
         &hover_item,
         &startup_item,
+        &reset_badge,
         &PredefinedMenuItem::separator(),
         &settings,
         &dictionary,
@@ -281,6 +283,8 @@ fn run_inner() -> Result<(), String> {
                         );
                     }
                     open_file(&paths.notes());
+                } else if ev.id == reset_badge.id() {
+                    badge::unpin();
                 } else if ev.id == startup_item.id() {
                     set_autostart(startup_item.is_checked());
                 } else if ev.id == spend_line.id() {

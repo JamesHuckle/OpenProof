@@ -1,7 +1,11 @@
 //! The small round indicator at the corner of the field you are typing in:
 //! grey while checking, green when clean, red with a count when there are
 //! suggestions. It never takes focus; clicking it opens the review.
+//! It is see-through until the mouse is on it, and can be dragged anywhere:
+//! once dropped it stays at that spot on screen (saved across restarts)
+//! instead of following the field, until "Reset badge position".
 
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 
@@ -9,6 +13,7 @@ use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, S
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
@@ -22,6 +27,8 @@ pub enum BadgeState {
 }
 
 const WM_APP_BADGE: u32 = WM_APP + 1;
+/// From Win32_UI_Controls, which the crate doesn't otherwise need.
+const WM_MOUSELEAVE: u32 = 0x02A3;
 static HWND_BADGE: AtomicIsize = AtomicIsize::new(0);
 static PENDING: Mutex<Option<(BadgeState, RECT)>> = Mutex::new(None);
 static CURRENT: Mutex<BadgeState> = Mutex::new(BadgeState::Hidden);
@@ -41,6 +48,19 @@ static MOVE: Mutex<Option<RECT>> = Mutex::new(None);
 static FIELD: Mutex<Option<Vec<i32>>> = Mutex::new(None);
 /// Where the badge is drawn on screen (zero when not shown).
 static DRAWN: Mutex<RECT> = Mutex::new(RECT { left: 0, top: 0, right: 0, bottom: 0 });
+/// Diameter at 96 DPI.
+const SIZE: u32 = 15;
+/// Opacity while the mouse is elsewhere, so what is underneath shows through.
+const RESTING_ALPHA: u8 = 140;
+/// The mouse is over the badge (drawn fully opaque).
+static HOVER: AtomicBool = AtomicBool::new(false);
+/// Top-left corner the user dragged the badge to, if any.
+static PINNED: Mutex<Option<POINT>> = Mutex::new(None);
+/// File that keeps `PINNED` across restarts.
+static PIN_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// A press on the badge: (cursor, badge corner) when it went down, and
+/// whether it has moved far enough to count as a drag rather than a click.
+static PRESS: Mutex<Option<(POINT, POINT, bool)>> = Mutex::new(None);
 
 /// Sets (or clears) the field the badge follows.
 pub fn follow(field: Option<Vec<i32>>) {
@@ -69,8 +89,25 @@ pub fn screen_rect() -> Option<RECT> {
     (r.right > r.left).then_some(r)
 }
 
-/// Creates the (hidden) badge window. Call on the UI thread.
-pub fn create() -> windows::core::Result<HWND> {
+/// Forgets where the badge was dragged to; it follows the field again.
+pub fn unpin() {
+    *PINNED.lock().unwrap() = None;
+    if let Some(path) = PIN_FILE.lock().unwrap().as_ref() {
+        let _ = std::fs::remove_file(path);
+    }
+    let anchor = *LAST_ANCHOR.lock().unwrap();
+    move_to(Some(anchor));
+}
+
+/// Creates the (hidden) badge window. Call on the UI thread. `pin_file`
+/// remembers where the user dragged the badge.
+pub fn create(pin_file: PathBuf) -> windows::core::Result<HWND> {
+    let saved = std::fs::read_to_string(&pin_file).ok().and_then(|s| {
+        let mut it = s.split_whitespace().map(str::parse::<i32>);
+        Some(POINT { x: it.next()?.ok()?, y: it.next()?.ok()? })
+    });
+    *PINNED.lock().unwrap() = saved;
+    *PIN_FILE.lock().unwrap() = Some(pin_file);
     unsafe {
         let instance = GetModuleHandleW(None)?;
         let class = WNDCLASSW {
@@ -158,8 +195,50 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_LBUTTONDOWN => {
+            let drawn = *DRAWN.lock().unwrap();
+            *PRESS.lock().unwrap() = Some((cursor(), POINT { x: drawn.left, y: drawn.top }, false));
+            unsafe {
+                let _ = SetCapture(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            if !HOVER.swap(true, Ordering::Relaxed) {
+                let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                unsafe {
+                    let _ = TrackMouseEvent(&mut tme);
+                }
+                redraw(hwnd);
+            }
+            drag_step(hwnd);
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            HOVER.store(false, Ordering::Relaxed);
+            redraw(hwnd);
+            LRESULT(0)
+        }
         WM_LBUTTONUP => {
-            CLICKED.store(true, Ordering::Relaxed);
+            // The last mouse move can arrive after the release: drop the
+            // badge where the cursor is now.
+            drag_step(hwnd);
+            let press = PRESS.lock().unwrap().take();
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            match press {
+                Some((_, _, true)) => save_pin(),
+                _ => CLICKED.store(true, Ordering::Relaxed),
+            }
+            redraw(hwnd);
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            // Capture taken away mid-drag (Alt+Tab, a menu): keep the spot.
+            if let Some((_, _, true)) = PRESS.lock().unwrap().take() {
+                save_pin();
+            }
             LRESULT(0)
         }
         WM_RBUTTONUP => {
@@ -167,6 +246,43 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn cursor() -> POINT {
+    let mut p = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut p);
+    }
+    p
+}
+
+/// While the badge is pressed, moves it with the cursor once it has gone
+/// further than a click's wobble.
+fn drag_step(hwnd: HWND) {
+    let moved_to = PRESS.lock().unwrap().as_mut().and_then(|(start, corner, dragging)| {
+        let now = cursor();
+        let (dx, dy) = (now.x - start.x, now.y - start.y);
+        let slop = unsafe { GetSystemMetrics(SM_CXDRAG) }.max(2);
+        *dragging |= dx.abs() > slop || dy.abs() > slop;
+        dragging.then_some(POINT { x: corner.x + dx, y: corner.y + dy })
+    });
+    if let Some(p) = moved_to {
+        *PINNED.lock().unwrap() = Some(p);
+        redraw(hwnd);
+    }
+}
+
+/// Draws the current state again (after a hover change or a drag step).
+fn redraw(hwnd: HWND) {
+    let anchor = *LAST_ANCHOR.lock().unwrap();
+    render(hwnd, current(), anchor);
+}
+
+fn save_pin() {
+    let Some(p) = *PINNED.lock().unwrap() else { return };
+    if let Some(path) = PIN_FILE.lock().unwrap().as_ref() {
+        let _ = std::fs::write(path, format!("{} {}\n", p.x, p.y));
     }
 }
 
@@ -193,15 +309,19 @@ fn render(hwnd: HWND, state: BadgeState, anchor: RECT) {
             return;
         }
         let dpi = GetDpiForWindow(hwnd).max(96);
-        let size = (22 * dpi / 96) as i32;
-        let margin = (6 * dpi / 96) as i32;
+        let size = (SIZE * dpi / 96) as i32;
+        let margin = (4 * dpi / 96) as i32;
         // A tall field scrolled partly out of view (a web page's text box)
         // reports its full size: use only the part inside the app's window.
         let anchor = visible_part(anchor);
-        // Inside the field's bottom-right corner, clamped to the visible monitor.
-        let mut x = anchor.right - size - margin;
-        let mut y = anchor.bottom - size - margin;
-        let mon = MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST);
+        // Where the user dragged it, else inside the field's bottom-right
+        // corner; clamped to the visible monitor.
+        let (mut x, mut y) = match *PINNED.lock().unwrap() {
+            Some(p) => (p.x, p.y),
+            None => (anchor.right - size - margin, anchor.bottom - size - margin),
+        };
+        let here = RECT { left: x, top: y, right: x + size, bottom: y + size };
+        let mon = MonitorFromRect(&here, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         if GetMonitorInfoW(mon, &mut info).as_bool() {
             let wa = info.rcWork;
@@ -216,7 +336,8 @@ fn render(hwnd: HWND, state: BadgeState, anchor: RECT) {
             BadgeState::Hidden => unreachable!(),
         };
         let dots = (state == BadgeState::Checking).then(|| FRAME.load(Ordering::Relaxed));
-        let _ = paint_layered(hwnd, x, y, size, color, &label, dpi, dots);
+        let alpha = if HOVER.load(Ordering::Relaxed) || PRESS.lock().unwrap().is_some() { 255 } else { RESTING_ALPHA };
+        let _ = paint_layered(hwnd, x, y, size, color, &label, dpi, dots, alpha);
         *DRAWN.lock().unwrap() = RECT { left: x, top: y, right: x + size, bottom: y + size };
         crate::server::set_status(serde_json::json!({
             "badge": format!("{state:?}"),
@@ -246,9 +367,9 @@ fn visible_part(anchor: RECT) -> RECT {
 /// Draws an anti-aliased disc with centred white text into a per-pixel
 /// alpha bitmap and hands it to the layered window.
 /// With `dots`, draws three white dots bouncing in a wave (animation frame
-/// number) instead of the label.
+/// number) instead of the label. `alpha` fades the whole badge.
 #[allow(clippy::too_many_arguments)]
-unsafe fn paint_layered(hwnd: HWND, x: i32, y: i32, size: i32, (r, g, b): (u8, u8, u8), label: &str, dpi: u32, dots: Option<u32>) -> bool {
+unsafe fn paint_layered(hwnd: HWND, x: i32, y: i32, size: i32, (r, g, b): (u8, u8, u8), label: &str, dpi: u32, dots: Option<u32>, alpha: u8) -> bool {
     unsafe {
         let Some(pixel_count) = size.checked_mul(size).filter(|&n| size > 0 && n > 0) else {
             return false;
@@ -308,7 +429,7 @@ unsafe fn paint_layered(hwnd: HWND, x: i32, y: i32, size: i32, (r, g, b): (u8, u
         // dangling pointer of an empty Vec even when its character count is 0.
         if !label.is_empty() {
             let font = CreateFontW(
-                -((if label.chars().count() > 1 { 11 } else { 13 }) * dpi as i32 / 96),
+                -((if label.chars().count() > 1 { 8 } else { 9 }) * dpi as i32 / 96),
                 0,
                 0,
                 0,
@@ -356,7 +477,7 @@ unsafe fn paint_layered(hwnd: HWND, x: i32, y: i32, size: i32, (r, g, b): (u8, u
                 .map(|k| {
                     let phase = f as f32 * 0.21 - k as f32 * 0.85;
                     let lift = phase.sin().max(0.0);
-                    (c + (k as f32 - 1.0) * 5.0 * s, c + 1.0 * s - lift * 3.2 * s, (1.6 + 0.35 * lift) * s)
+                    (c + (k as f32 - 1.0) * 3.5 * s, c + 0.7 * s - lift * 2.2 * s, (1.1 + 0.25 * lift) * s)
                 })
                 .collect()
         });
@@ -379,7 +500,7 @@ unsafe fn paint_layered(hwnd: HWND, x: i32, y: i32, size: i32, (r, g, b): (u8, u
         let dst = POINT { x, y };
         let src = POINT { x: 0, y: 0 };
         let sz = SIZE { cx: size, cy: size };
-        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: AC_SRC_ALPHA as u8 };
         let updated = UpdateLayeredWindow(hwnd, Some(screen), Some(&dst), Some(&sz), Some(mem), Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA).is_ok();
 
         cleanup();
@@ -418,10 +539,10 @@ mod tests {
             ).expect("create hidden layered test window"));
 
             for dpi in [96, 144, 192] {
-                let size = (22 * dpi / 96) as i32;
+                let size = (SIZE * dpi / 96) as i32;
                 // The original crash happened with this empty Checking label.
                 for frame in 0..120 {
-                    assert!(paint_layered(window.0, 0, 0, size, (10, 132, 255), "", dpi, Some(frame)), "Checking frame {frame}, DPI {dpi}");
+                    assert!(paint_layered(window.0, 0, 0, size, (10, 132, 255), "", dpi, Some(frame), RESTING_ALPHA), "Checking frame {frame}, DPI {dpi}");
                 }
                 // Also cover an empty mask without dots and every text shape:
                 // Clean, zero/single-digit Issues, capped Issues, and Error.
@@ -434,7 +555,7 @@ mod tests {
                     ("9+", (255, 59, 48)),
                     ("!", (255, 149, 0)),
                 ] {
-                    assert!(paint_layered(window.0, 0, 0, size, color, label, dpi, None), "label {label:?}, DPI {dpi}");
+                    assert!(paint_layered(window.0, 0, 0, size, color, label, dpi, None, 255), "label {label:?}, DPI {dpi}");
                 }
                 assert!(!IsWindowVisible(window.0).as_bool(), "test window must stay hidden");
             }
