@@ -426,7 +426,7 @@ Add-Type -AssemblyName PresentationFramework
         $script:result.pass = ($script:result.problems.Count -eq 0)
     }
     # Badge drag: the badge moves with the mouse and stays where it is dropped
-    # (saved in badge-position.txt) while the field is edited and re-checked;
+    # (saved for this app in badge-position.txt) while the field is edited and re-checked;
     # a drag is not a click (no review), but a click still opens the review.
     function Test-ReviewOpen { [bool](Get-CimInstance Win32_Process -Filter "Name='openproof.exe'" | Where-Object { $_.CommandLine -like '*openproof*review*' }) }
     function Run-BadgeDrag {
@@ -452,7 +452,13 @@ Add-Type -AssemblyName PresentationFramework
         Note 'dragged' @{ from = $st.rect; to = $moved.rect; want = $want }
         if ([Math]::Abs($moved.rect[0] - $want[0]) -gt 3 -or [Math]::Abs($moved.rect[1] - $want[1]) -gt 3) { Problem "the badge is at $($moved.rect -join ',') after the drag, not $($want -join ',')" }
         $pin = Join-Path $home_ 'badge-position.txt'
-        if (-not (Test-Path $pin)) { Problem 'the dropped position was not saved' } else { $script:result.savedPosition = (Get-Content $pin -Raw).Trim() }
+        $boxApp = (Box-Window).ProcessName.ToLower()
+        if (-not (Test-Path $pin)) { Problem 'the dropped position was not saved' }
+        else {
+            $script:result.savedPosition = (Get-Content $pin -Raw).Trim()
+            # Each app keeps its own spot.
+            if (-not ((Get-Content $pin) | Where-Object { $_ -like "$boxApp`t*" })) { Problem "the saved position is not for $boxApp`: $($script:result.savedPosition)" }
+        }
         if (Test-ReviewOpen) { Problem 'dragging the badge opened the review' }
         # Edit the field (it is re-checked and the tracker moves the badge
         # on): the badge must stay where it was dropped.

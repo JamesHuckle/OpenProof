@@ -1,9 +1,10 @@
 //! The small round indicator at the corner of the field you are typing in:
 //! grey while checking, green when clean, red with a count when there are
 //! suggestions. It never takes focus; clicking it opens the review.
-//! It is see-through until the mouse is on it, and can be dragged anywhere:
-//! once dropped it stays at that spot on screen (saved across restarts)
-//! instead of following the field, until "Reset badge position".
+//! It is see-through until the mouse is on it, and can be dragged anywhere.
+//! Each app remembers its own spot, kept relative to the nearest corner of
+//! the app's window (saved across restarts); in apps where it was never
+//! dragged it sits on the field. "Reset badge position" forgets them all.
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -54,13 +55,74 @@ const SIZE: u32 = 15;
 const RESTING_ALPHA: u8 = 140;
 /// The mouse is over the badge (drawn fully opaque).
 static HOVER: AtomicBool = AtomicBool::new(false);
-/// Top-left corner the user dragged the badge to, if any.
-static PINNED: Mutex<Option<POINT>> = Mutex::new(None);
-/// File that keeps `PINNED` across restarts.
+/// Where the user dragged the badge, per app (process name).
+static PINS: Mutex<Vec<(String, Pin)>> = Mutex::new(Vec::new());
+/// File that keeps `PINS` across restarts.
 static PIN_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// A press on the badge: (cursor, badge corner) when it went down, and
 /// whether it has moved far enough to count as a drag rather than a click.
 static PRESS: Mutex<Option<(POINT, POINT, bool)>> = Mutex::new(None);
+/// Top-left corner of the badge while it is being dragged.
+static DRAG_AT: Mutex<Option<POINT>> = Mutex::new(None);
+/// The foreground window and its process name, looked up once per window.
+static APP: Mutex<Option<(isize, String)>> = Mutex::new(None);
+
+/// A dragged badge's place in an app: the distance from the nearest
+/// left/right and top/bottom edges of the app's window to the badge, so it
+/// stays put when the window moves or is resized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Pin {
+    right: bool,
+    bottom: bool,
+    dx: i32,
+    dy: i32,
+}
+
+impl Pin {
+    fn new(at: POINT, win: RECT, size: i32) -> Self {
+        let right = at.x + size / 2 > (win.left + win.right) / 2;
+        let bottom = at.y + size / 2 > (win.top + win.bottom) / 2;
+        Pin {
+            right,
+            bottom,
+            dx: if right { win.right - size - at.x } else { at.x - win.left },
+            dy: if bottom { win.bottom - size - at.y } else { at.y - win.top },
+        }
+    }
+
+    /// Top-left corner of the badge in `win`, kept inside it.
+    fn place(&self, win: RECT, size: i32) -> POINT {
+        let x = if self.right { win.right - size - self.dx } else { win.left + self.dx };
+        let y = if self.bottom { win.bottom - size - self.dy } else { win.top + self.dy };
+        POINT { x: x.min(win.right - size).max(win.left), y: y.min(win.bottom - size).max(win.top) }
+    }
+
+    fn parse(line: &str) -> Option<(String, Pin)> {
+        let mut it = line.split('\t');
+        let (app, corner, dx, dy) = (it.next()?, it.next()?, it.next()?.trim().parse().ok()?, it.next()?.trim().parse().ok()?);
+        let pin = Pin { right: corner.contains('r'), bottom: corner.contains('b'), dx, dy };
+        (!app.is_empty()).then(|| (app.to_string(), pin))
+    }
+
+    fn line(&self, app: &str) -> String {
+        format!("{app}\t{}{}\t{}\t{}\n", if self.bottom { 'b' } else { 't' }, if self.right { 'r' } else { 'l' }, self.dx, self.dy)
+    }
+}
+
+/// The app the badge is showing for (the foreground window): its window,
+/// process name and window rectangle.
+fn app_window() -> (String, RECT) {
+    unsafe {
+        let fg = GetForegroundWindow();
+        let mut win = RECT::default();
+        let _ = GetWindowRect(fg, &mut win);
+        let mut app = APP.lock().unwrap();
+        if app.as_ref().is_none_or(|(h, _)| *h != fg.0 as isize) {
+            *app = Some((fg.0 as isize, super::uia::process_of(fg)));
+        }
+        (app.as_ref().unwrap().1.clone(), win)
+    }
+}
 
 /// Sets (or clears) the field the badge follows.
 pub fn follow(field: Option<Vec<i32>>) {
@@ -89,9 +151,10 @@ pub fn screen_rect() -> Option<RECT> {
     (r.right > r.left).then_some(r)
 }
 
-/// Forgets where the badge was dragged to; it follows the field again.
+/// Forgets where the badge was dragged to in every app; it follows the
+/// field again.
 pub fn unpin() {
-    *PINNED.lock().unwrap() = None;
+    PINS.lock().unwrap().clear();
     if let Some(path) = PIN_FILE.lock().unwrap().as_ref() {
         let _ = std::fs::remove_file(path);
     }
@@ -100,13 +163,11 @@ pub fn unpin() {
 }
 
 /// Creates the (hidden) badge window. Call on the UI thread. `pin_file`
-/// remembers where the user dragged the badge.
+/// remembers where the user dragged the badge in each app.
 pub fn create(pin_file: PathBuf) -> windows::core::Result<HWND> {
-    let saved = std::fs::read_to_string(&pin_file).ok().and_then(|s| {
-        let mut it = s.split_whitespace().map(str::parse::<i32>);
-        Some(POINT { x: it.next()?.ok()?, y: it.next()?.ok()? })
-    });
-    *PINNED.lock().unwrap() = saved;
+    // (A single "x y" line from the first version doesn't parse and is dropped.)
+    let saved = std::fs::read_to_string(&pin_file).unwrap_or_default().lines().filter_map(Pin::parse).collect();
+    *PINS.lock().unwrap() = saved;
     *PIN_FILE.lock().unwrap() = Some(pin_file);
     unsafe {
         let instance = GetModuleHandleW(None)?;
@@ -268,7 +329,7 @@ fn drag_step(hwnd: HWND) {
         dragging.then_some(POINT { x: corner.x + dx, y: corner.y + dy })
     });
     if let Some(p) = moved_to {
-        *PINNED.lock().unwrap() = Some(p);
+        *DRAG_AT.lock().unwrap() = Some(p);
         redraw(hwnd);
     }
 }
@@ -279,10 +340,23 @@ fn redraw(hwnd: HWND) {
     render(hwnd, current(), anchor);
 }
 
+/// Remembers where the badge was dropped, for the app it is showing in.
 fn save_pin() {
-    let Some(p) = *PINNED.lock().unwrap() else { return };
+    if DRAG_AT.lock().unwrap().take().is_none() {
+        return;
+    }
+    // Where it was drawn last (the drag position kept on screen).
+    let r = *DRAWN.lock().unwrap();
+    let (app, win) = app_window();
+    if app.is_empty() || r.right <= r.left {
+        return;
+    }
+    let pin = Pin::new(POINT { x: r.left, y: r.top }, win, r.right - r.left);
+    let mut pins = PINS.lock().unwrap();
+    pins.retain(|(a, _)| *a != app);
+    pins.push((app, pin));
     if let Some(path) = PIN_FILE.lock().unwrap().as_ref() {
-        let _ = std::fs::write(path, format!("{} {}\n", p.x, p.y));
+        let _ = std::fs::write(path, pins.iter().map(|(a, p)| p.line(a)).collect::<String>());
     }
 }
 
@@ -314,9 +388,14 @@ fn render(hwnd: HWND, state: BadgeState, anchor: RECT) {
         // A tall field scrolled partly out of view (a web page's text box)
         // reports its full size: use only the part inside the app's window.
         let anchor = visible_part(anchor);
-        // Where the user dragged it, else inside the field's bottom-right
-        // corner; clamped to the visible monitor.
-        let (mut x, mut y) = match *PINNED.lock().unwrap() {
+        // Where it is being dragged, else where it was dropped in this app,
+        // else inside the field's bottom-right corner; clamped to the
+        // visible monitor.
+        let pinned = DRAG_AT.lock().unwrap().or_else(|| {
+            let (app, win) = app_window();
+            PINS.lock().unwrap().iter().find(|(a, _)| *a == app).map(|(_, p)| p.place(win, size))
+        });
+        let (mut x, mut y) = match pinned {
             Some(p) => (p.x, p.y),
             None => (anchor.right - size - margin, anchor.bottom - size - margin),
         };
@@ -511,6 +590,26 @@ unsafe fn paint_layered(hwnd: HWND, x: i32, y: i32, size: i32, (r, g, b): (u8, u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pins_keep_their_corner_when_the_window_changes() {
+        let win = RECT { left: -13, top: -13, right: 2893, bottom: 1717 };
+        // Near the bottom-left (beside T3 Code's message box).
+        let pin = Pin::new(POINT { x: 667, y: 1397 }, win, 30);
+        assert!(!pin.right && pin.bottom);
+        assert_eq!(pin.place(win, 30), POINT { x: 667, y: 1397 });
+        // The window shrinks to its left half: same distance from the bottom-left.
+        let half = RECT { left: 0, top: 0, right: 1440, bottom: 900 };
+        assert_eq!(pin.place(half, 30), POINT { x: 680, y: 900 - 30 - pin.dy });
+        // Never outside the window.
+        let tiny = RECT { left: 100, top: 100, right: 300, bottom: 200 };
+        let p = pin.place(tiny, 30);
+        assert!(p.x >= 100 && p.x <= 270 && p.y >= 100 && p.y <= 170);
+        // Saved and read back, with spaces in the app's name.
+        assert_eq!(Pin::parse(pin.line("t3 code (nightly)").trim_end()), Some(("t3 code (nightly)".to_string(), pin)));
+        // The first version's "x y" file is dropped.
+        assert_eq!(Pin::parse("667 1397"), None);
+    }
 
     struct TestWindow(HWND);
 
