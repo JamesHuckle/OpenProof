@@ -23,7 +23,7 @@ param(
     # worst (character offsets off by one, selections never reported), so
     # Accept must use its fallbacks.
     [ValidatePattern('^(chrome-textarea|chrome-editable|chrome-gmail|chrome-gmail-pasted|wpf)(\+flaky)?$')][string]$Target = 'chrome-textarea',
-    [ValidateSet('accept-each', 'accept-while-busy', 'type-then-accept', 'chunk-accept', 'duplicates', 'accept-all', 'typing', 'email', 'ignore-all', 'rephrase', 'badge-drag')][string]$Scenario = 'accept-each',
+    [ValidateSet('accept-each', 'accept-while-busy', 'type-then-accept', 'chunk-accept', 'duplicates', 'accept-all', 'typing', 'email', 'ignore-all', 'rephrase', 'proofread-ignore-all', 'badge-drag')][string]$Scenario = 'accept-each',
     [int]$DelayMs = 1500,
     # gemini: the real hosted model, set up as James runs it; the key comes
     # from the environment variable named by -KeyEnv (never from a file).
@@ -461,6 +461,45 @@ Add-Type -AssemblyName PresentationFramework
         $script:result.finalText = Read-Text
         $script:result.pass = ($script:result.problems.Count -eq 0)
     }
+    # Ignore all in the Proofread view (right-click on the badge, then
+    # Delete, as the panel's Ignore all button does): the text stays as it
+    # is, every underline goes for good, and new mistakes are still flagged.
+    function Run-ProofreadIgnoreAll {
+        Wait-For { param($s) $s.underlines.Count -ge $steps.Count -and $s.badge -like 'Issues*' } ($TimeoutSec * 1000) "$($steps.Count) underlines and the red badge" | Out-Null
+        Start-Sleep -Milliseconds 300
+        $st = Invoke-RestMethod "$api/v1/status" -TimeoutSec 3
+        if (-not $st.rect) { Problem 'no badge to right-click'; return }
+        $before = Read-Text
+        [UiTest]::RightClick([int](($st.rect[0] + $st.rect[2]) / 2), [int](($st.rect[1] + $st.rect[3]) / 2))
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        while (-not (Test-ReviewOpen) -and $sw.ElapsedMilliseconds -lt 10000) { Start-Sleep -Milliseconds 100 }
+        if (-not (Test-ReviewOpen)) { Problem 'a right-click on the badge did not open the Proofread view'; return }
+        Start-Sleep -Milliseconds ([Math]::Max(3000, $DelayMs * 2))
+        Shot 'proofread-view'
+        [Windows.Forms.SendKeys]::SendWait('{DELETE}')
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        while ((Test-ReviewOpen) -and $sw.ElapsedMilliseconds -lt 10000) { Start-Sleep -Milliseconds 100 }
+        if (Test-ReviewOpen) { Problem 'Ignore all did not close the panel'; return }
+        $at = $clock.ElapsedMilliseconds
+        try { Wait-For { param($s) $s.underlines.Count -eq 0 } 15000 'every underline to go' | Out-Null; $script:result.ignoreAllMs = $clock.ElapsedMilliseconds - $at } catch { Problem 'underlines stayed after Ignore all' }
+        Start-Sleep -Milliseconds 3000
+        $s = Sample
+        if ($s.underlines.Count) { Problem "underlines came back: $(@($s.underlines | ForEach-Object { $_.original }) -join ', ')" }
+        if ($s.badge -like 'Issues*') { Problem "the badge still shows $($s.badge)" }
+        if ((Read-Text) -ne $before) { Problem "Ignore all changed the text: $(Read-Text)" }
+        $ignoredFile = Join-Path $home_ 'ignored.txt'
+        $n = if (Test-Path $ignoredFile) { @(Get-Content $ignoredFile | Where-Object { $_.Trim() }).Count } else { 0 }
+        $script:result.ignored = $n
+        if ($n -lt $steps.Count) { Problem "only $n suggestion(s) were ignored" }
+        Shot 'ignored'
+        $deadline = (Get-Date).AddSeconds(5)
+        while ((Get-Date) -lt $deadline) { try { Assert-BoxInFront; break } catch { Start-Sleep -Milliseconds 200 } }
+        Assert-BoxInFront
+        [Windows.Forms.SendKeys]::SendWait(' Thanks agian for the help.')
+        try { Wait-For { param($s) $s.underlines | Where-Object { $_.original -eq 'agian' } } 30000 "an underline on 'agian'" | Out-Null } catch { Problem "'agian' was not flagged after Ignore all" }
+        $script:result.finalText = Read-Text
+        $script:result.pass = ($script:result.problems.Count -eq 0)
+    }
     # Badge drag: the badge moves with the mouse and stays where it is dropped
     # (saved for this app in badge-position.txt) while the field is edited and re-checked;
     # a drag is not a click (no review), but a click still opens the review.
@@ -556,6 +595,7 @@ Add-Type -AssemblyName PresentationFramework
     if ($Scenario -eq 'email') { Run-Email; return }
     if ($Scenario -eq 'ignore-all') { Run-IgnoreAll; return }
     if ($Scenario -eq 'rephrase') { Run-Rephrase; return }
+    if ($Scenario -eq 'proofread-ignore-all') { Run-ProofreadIgnoreAll; return }
     if ($Scenario -eq 'badge-drag') { Run-BadgeDrag; return }
     $ms = Wait-For { param($s) $s.underlines.Count -ge 1 } ($TimeoutSec * 1000) 'the first underline'
     $result.firstUnderlineMs = $ms

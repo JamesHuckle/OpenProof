@@ -109,7 +109,7 @@ disabled = true                # terminals, code editors and password managers a
    - **Ignore all** hides every suggestion in that text box at once, for when you're in a rush.
    The card never takes focus and closes as soon as you type.
 4. Press **Ctrl+Alt+Q**, or click the badge, for the full list. **Enter** (or "Accept all") applies every word-level fix; sentence rewrites are only applied when you accept them one by one. **Delete** (or "Ignore all") ignores everything left. **Esc** closes the list without changes. **Rewrite…** rewrites the whole text in the app's style.
-5. **Right-click the badge** to rephrase the whole message: the list opens on its Proofread tab with every passage reworded (shown as a diff; click a change to keep your own words). Type a different instruction and press Redo to try again, **Enter** applies it, **Esc** leaves your text as it was. Nothing is ignored; to hide every suggestion, use **Ignore all** on a card or in the list.
+5. **Right-click the badge** to rephrase the whole message: the list opens on its Proofread tab with every passage reworded (shown as a diff; click a change to keep your own words). Type a different instruction and press Redo to try again, **Enter** applies it, **Esc** leaves your text as it was. **Ignore all** there (or **Delete**) keeps your text as it is and hides every suggestion in it for good, including any the model was still working on.
 
 Underlines follow your edits: delete or retype a flagged word and its underline goes straight away, without waiting for the next check.
 

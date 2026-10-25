@@ -119,6 +119,11 @@ pub struct ReviewOutput {
     pub final_text: Option<String>,
     pub ignored: Vec<String>,
     pub words: Vec<String>,
+    /// "Ignore all": the app also ignores whatever the rest of the text
+    /// turns up once checked (sentences still at the model when the panel
+    /// opened), so nothing comes back.
+    #[serde(default)]
+    pub ignore_all: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -383,6 +388,12 @@ impl App {
             self.start_proofread(ctx);
         }
         ui.horizontal(|ui| {
+            // Hides everything: every mistake in the text, for good, and the
+            // proposed wording; the text stays as it is.
+            if ui.button("Ignore all").on_hover_text("Keep the text as it is and hide every suggestion in it, for good (Delete)").clicked() {
+                self.ignore_all();
+                self.finish(ctx, None);
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let n = self.proofread_changes();
                 let primary = if n == 0 { "Done".to_string() } else { format!("Apply {n} change{}", if n == 1 { "" } else { "s" }) };
@@ -445,6 +456,7 @@ impl App {
 
     /// Ignores every suggestion not yet accepted, for good ("Ignore all").
     fn ignore_all(&mut self) {
+        self.output.lock().unwrap().ignore_all = true;
         for (s, st) in self.input.result.suggestions.iter().zip(self.states.iter_mut()) {
             if *st == State::Pending {
                 *st = State::Ignored;
@@ -543,11 +555,12 @@ impl eframe::App for App {
             self.finish(&ctx, None);
             return;
         }
-        // Delete: ignore everything left (keeping any fixes already accepted).
+        // Delete: ignore everything left (keeping any fixes already accepted
+        // on the Suggestions tab; the Proofread tab leaves the text as it is).
         let typing_here = ctx.memory(|m| m.focused().is_some());
-        if ctx.input(|i| i.key_pressed(Key::Delete)) && !self.show_rewrite && !typing_here && self.pending() > 0 {
+        if ctx.input(|i| i.key_pressed(Key::Delete)) && !self.show_rewrite && !typing_here && (self.tab == Tab::Proofread || self.pending() > 0) {
+            let t = if self.tab == Tab::Proofread { None } else { self.final_text() };
             self.ignore_all();
-            let t = self.final_text();
             self.finish(&ctx, t);
             return;
         }

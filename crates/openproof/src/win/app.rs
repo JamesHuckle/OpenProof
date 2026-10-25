@@ -1316,6 +1316,24 @@ impl Worker {
         let _ = std::fs::remove_file(&out_path);
         badge::hide();
         self.field = None; // check the field afresh when focus is back
+        let (app, title) = match &source {
+            Source::Field(f) | Source::Selection(f) => (f.process.clone(), f.title.clone()),
+            Source::Clipboard { hwnd, .. } | Source::Typed { hwnd, .. } => (app_of(*hwnd), super::uia::window_title(*hwnd)),
+        };
+        if output.ignore_all && output.final_text.is_none() {
+            // "Ignore all": the panel ignored what it showed; also whatever the
+            // rest of the text turns up (sentences the model hadn't answered
+            // yet when it opened), so the field ends up clean for good.
+            let r = self.check(&CheckRequest { text: original.clone(), app: app.clone(), title: title.clone(), clarity: true, ..Default::default() });
+            for s in &r.suggestions {
+                let _ = self.engine.ignore(&s.id);
+            }
+            if self.engine.config().chunk_mode() {
+                let passages: Vec<String> = self.chunk_marks(&r).iter().map(|c| CardData::from_chunk(c).id).collect();
+                self.dismissed.extend(passages);
+            }
+            log(&format!("ignored all {} suggestion(s) from the review in {app}", r.suggestions.len()));
+        }
         if let Some(final_text) = output.final_text {
             self.apply(&source, &original, &final_text);
             if let Source::Field(f) = &source
@@ -1327,10 +1345,6 @@ impl Worker {
             // The new sentences are the model's own proofreading, or what the
             // user chose from it: don't check them again (and reload) at once.
             let fresh: Vec<&str> = text::split_sentences(&final_text).into_iter().map(|s| &final_text[s.range]).filter(|s| !original.contains(s)).collect();
-            let (app, title) = match &source {
-                Source::Field(f) | Source::Selection(f) => (f.process.clone(), f.title.clone()),
-                Source::Clipboard { hwnd, .. } | Source::Typed { hwnd, .. } => (app_of(*hwnd), super::uia::window_title(*hwnd)),
-            };
             self.engine.seed_clean(&CheckRequest { app, title, ..Default::default() }, &fresh.join("\n"));
         }
         // Refresh the badge for the field we just edited.
