@@ -6,9 +6,12 @@ Like a hosted model, it answers several requests at once.
 
 Rules (JSON): { "delayMs": 1500,
                 "fix":    { "teh": "the", ... },          word -> word, case-sensitive
-                "clarity": { "substring": "rewritten sentence", ... } }
+                "clarity": { "substring": "rewritten sentence", ... },
+                "rephrase": { "text": "reworded text", ... } }
 Correction prompts get every "fix" applied to the sentence. Clarity
 prompts get the rewrite whose substring the sentence contains, else "OK".
+Passage prompts get the draft with every "fix" applied, and with an
+author's instruction (rephrase) every "rephrase" replacement too.
 Every request is appended to -Log as a JSON line (for latency checks).
 #>
 param([int]$Port = 38999, [string]$Rules, [string]$Log)
@@ -39,9 +42,13 @@ $handler = {
         $started = Get-Date
         $kind = if ($system -like 'You are a proofreader*') { 'fix' } elseif ($system -like 'You rewrite*') { 'rewrite' } elseif ($system -like 'You check*') { 'clarity' } else { 'passage' }
         $answer = $user
+        if ($kind -eq 'passage' -and $user -match '(?s)Draft:\s*<<<\r?\n(.*)\r?\n>>>\s*$') { $answer = $Matches[1] }
         if ($kind -ne 'clarity') {
             foreach ($p in $cfg.fix.PSObject.Properties) {
                 $answer = [regex]::Replace($answer, '(?<![\w''])' + [regex]::Escape($p.Name) + '(?![\w''])', $p.Value.Replace('$', '$$'))
+            }
+            if ($kind -eq 'passage' -and $system -like "*author's instruction*" -and $cfg.rephrase) {
+                foreach ($p in $cfg.rephrase.PSObject.Properties) { $answer = $answer.Replace($p.Name, $p.Value) }
             }
         } else {
             $answer = 'OK'

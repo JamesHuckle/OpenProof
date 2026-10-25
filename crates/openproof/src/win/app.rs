@@ -44,8 +44,8 @@ enum Job {
     ReloadConfig,
     /// Accept / Ignore / Add to dictionary clicked in a hover card.
     Card(Event),
-    /// The badge was right-clicked: ignore everything in its field.
-    IgnoreAll,
+    /// The badge was right-clicked: rephrase the whole text.
+    Rephrase,
 }
 
 /// Where checked text came from, so fixes go back to the same place.
@@ -308,7 +308,7 @@ fn run_inner() -> Result<(), String> {
                 let _ = tx.send(Job::Review);
             }
             if badge::RIGHT_CLICKED.swap(false, Ordering::Relaxed) {
-                let _ = tx.send(Job::IgnoreAll);
+                let _ = tx.send(Job::Rephrase);
             }
             // Pick up edits to config.toml (styles, dialect), the dictionary
             // and the style memory without a restart.
@@ -410,6 +410,10 @@ fn field_request(f: &Focused, only_complete: bool) -> CheckRequest {
     CheckRequest { text: f.text.clone(), app: f.process.clone(), title: f.title.clone(), only_complete, ..Default::default() }
 }
 
+/// What a right-click on the badge asks the proofreader to do with the
+/// whole text.
+const REPHRASE: &str = "Rephrase it so it reads clearly and naturally. Keep my meaning, facts and voice.";
+
 /// Pause after typing before an automatic check (ms).
 const TYPING_PAUSE_MS: u64 = 900;
 /// After this long without changes the unfinished last sentence is
@@ -493,12 +497,12 @@ impl Worker {
     fn handle(&mut self, job: Job) {
         match job {
             Job::Manual => self.manual(),
-            Job::Review if self.review.is_some() => {} // one panel at a time
-            Job::Review => self.review_last(),
+            Job::Review | Job::Rephrase if self.review.is_some() => {} // one panel at a time
+            Job::Review => self.review_last(None),
+            Job::Rephrase => self.review_last(Some(REPHRASE.into())),
             Job::ReviewClosed => self.review_closed(),
             Job::Passages(r) => self.passages_done(r),
             Job::Card(ev) => self.card_event(ev),
-            Job::IgnoreAll => self.ignore_all(),
             Job::SetAuto(on) => {
                 self.auto = on;
                 if !on {
@@ -958,7 +962,7 @@ impl Worker {
         self.check_and_draw(now, req);
     }
 
-    /// "Ignore all" (the card's link or a right-click on the badge): every
+    /// "Ignore all" (the card's link): every
     /// suggestion in the badge's field is ignored for good, its passages
     /// dismissed, and the field shows as clean.
     fn ignore_all(&mut self) {
@@ -988,7 +992,7 @@ impl Worker {
             Event::Size { .. } => return,
         };
         if matches!(ev, Event::Review { .. }) {
-            self.review_last();
+            self.review_last(None);
             return;
         }
         if let Some((chunk, inside)) = self.chunk_for(&id) {
@@ -1215,10 +1219,13 @@ impl Worker {
         badge::show(BadgeState::Checking, rect);
         let result = self.check(&CheckRequest { text, app: app.clone(), title: title.clone(), ..Default::default() });
         badge::show(state_for(&result), rect);
-        self.open_review(source, result, app, title, rect);
+        self.open_review(source, result, app, title, rect, None);
     }
 
-    fn review_last(&mut self) {
+    /// Opens the review panel for the badge's field (a click on the badge).
+    /// With an `instruction` (a right-click: rephrase) it opens on the
+    /// Proofread tab and rewrites every passage following it at once.
+    fn review_last(&mut self, instruction: Option<String>) {
         let Some((source, _)) = self.last.take() else { return };
         // Re-check so the review reflects edits made since (cached, so fast).
         if let Source::Typed { hwnd, .. } = source {
@@ -1227,24 +1234,31 @@ impl Worker {
                 return;
             };
             let (app, title) = (super::uia::process_of(hwnd), super::uia::window_title(hwnd));
-            let result = self.check(&CheckRequest { text: text.clone(), app: app.clone(), title: title.clone(), ..Default::default() });
-            self.open_review(Source::Typed { hwnd, text }, result, app, title, typed_anchor(hwnd));
+            let model_budget = instruction.is_some().then_some(0);
+            let result = self.check(&CheckRequest { text: text.clone(), app: app.clone(), title: title.clone(), model_budget, ..Default::default() });
+            self.open_review(Source::Typed { hwnd, text }, result, app, title, typed_anchor(hwnd), instruction);
             return;
         }
         let Source::Field(f) = source else { return };
         let Some(fresh) = self.uia.read_focused().filter(|n| self.uia.same_element(&n.element, &f.element)) else {
+            // The field can't be read just now: start afresh from the next
+            // poll (cached, so instant) rather than leave the field unwatched.
+            log(&format!("review: could not read the field in {}; checking it again", f.process));
+            self.field = None;
+            self.checked = None;
             badge::hide();
             return;
         };
         let (app, title, rect) = (fresh.process.clone(), fresh.title.clone(), fresh.rect);
-        // A red count was clicked: open at once with what has been found
-        // (every checked sentence, from the cache), not after checking the rest.
-        let model_budget = matches!(badge::current(), BadgeState::Issues(_)).then_some(0);
+        // A red count was clicked, or a rephrase asked for (the panel checks
+        // the rest itself): open at once with what has been found (every
+        // checked sentence, from the cache), not after checking the rest.
+        let model_budget = (instruction.is_some() || matches!(badge::current(), BadgeState::Issues(_))).then_some(0);
         let result = self.check(&CheckRequest { text: fresh.text.clone(), app: app.clone(), title: title.clone(), model_budget, ..Default::default() });
-        self.open_review(Source::Field(fresh), result, app, title, rect);
+        self.open_review(Source::Field(fresh), result, app, title, rect, instruction);
     }
 
-    fn open_review(&mut self, source: Source, result: CheckResult, app: String, title: String, anchor: RECT) {
+    fn open_review(&mut self, source: Source, result: CheckResult, app: String, title: String, anchor: RECT, instruction: Option<String>) {
         let hwnd = match &source {
             Source::Field(f) | Source::Selection(f) => f.hwnd,
             Source::Clipboard { hwnd, .. } | Source::Typed { hwnd, .. } => *hwnd,
@@ -1265,9 +1279,10 @@ impl Worker {
             pos: None,
             target_hwnd: hwnd.0 as isize,
             port: self.port,
-            proofread_first: cfg.chunk_mode(),
+            proofread_first: cfg.chunk_mode() || instruction.is_some(),
             chunk_words: cfg.chunk_words,
-            passages: self.passages.clone().filter(|p| p.text == result.text),
+            passages: self.passages.clone().filter(|p| p.text == result.text && instruction.is_none()),
+            instruction,
         };
         let [width, height] = crate::review::panel_size(&input);
         input.pos = review_position(anchor, width + 20.0, height + 20.0);

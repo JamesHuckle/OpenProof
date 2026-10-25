@@ -1,6 +1,7 @@
 //! The small round indicator at the corner of the field you are typing in:
 //! grey while checking, green when clean, red with a count when there are
-//! suggestions. It never takes focus; clicking it opens the review.
+//! suggestions. It never takes focus; clicking it opens the review, and
+//! right-clicking it rephrases the whole text.
 //! It is see-through until the mouse is on it, and can be dragged anywhere.
 //! Each app remembers its own spot, kept relative to the nearest corner of
 //! the app's window (saved across restarts); in apps where it was never
@@ -35,7 +36,7 @@ static PENDING: Mutex<Option<(BadgeState, RECT)>> = Mutex::new(None);
 static CURRENT: Mutex<BadgeState> = Mutex::new(BadgeState::Hidden);
 /// Set when the user clicks the badge; the app polls it.
 pub static CLICKED: AtomicBool = AtomicBool::new(false);
-/// Set when the badge is right-clicked ("ignore all").
+/// Set when the badge is right-clicked (rephrase).
 pub static RIGHT_CLICKED: AtomicBool = AtomicBool::new(false);
 const CLEAN_HIDE_TIMER: usize = 1;
 /// Drives the "checking" animation (about 30 frames a second).

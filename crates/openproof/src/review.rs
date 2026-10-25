@@ -38,6 +38,10 @@ pub struct ReviewInput {
     /// The passages already proofread as a whole in the background.
     #[serde(default)]
     pub passages: Option<ProofreadResult>,
+    /// Proofread every passage following this at once (a right-click on
+    /// the badge: rephrase); it shows in the instruction box for Redo.
+    #[serde(default)]
+    pub instruction: Option<String>,
 }
 
 fn default_chunk_words() -> usize {
@@ -181,6 +185,7 @@ impl App {
         let ready = input.passages.clone().filter(|p| p.text == input.result.text);
         let chunks = ready.as_ref().map_or_else(|| openproof_core::chunks(&input.result, input.chunk_words, false), |p| p.chunks.clone());
         let passages = chunks.into_iter().map(Passage::new).collect();
+        let instruction = input.instruction.clone().unwrap_or_default();
         let mut app = Self {
             style: input.style.clone(),
             tab: if input.proofread_first { Tab::Proofread } else { Tab::Suggestions },
@@ -195,7 +200,7 @@ impl App {
             had_focus: false,
             passages,
             proofing: Default::default(),
-            instruction: String::new(),
+            instruction,
             remember: false,
             proof_note: None,
             overflow: 0.0,

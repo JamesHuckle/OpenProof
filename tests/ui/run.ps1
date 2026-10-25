@@ -23,7 +23,7 @@ param(
     # worst (character offsets off by one, selections never reported), so
     # Accept must use its fallbacks.
     [ValidatePattern('^(chrome-textarea|chrome-editable|chrome-gmail|chrome-gmail-pasted|wpf)(\+flaky)?$')][string]$Target = 'chrome-textarea',
-    [ValidateSet('accept-each', 'accept-while-busy', 'type-then-accept', 'chunk-accept', 'duplicates', 'accept-all', 'typing', 'email', 'ignore-all', 'badge-drag')][string]$Scenario = 'accept-each',
+    [ValidateSet('accept-each', 'accept-while-busy', 'type-then-accept', 'chunk-accept', 'duplicates', 'accept-all', 'typing', 'email', 'ignore-all', 'rephrase', 'badge-drag')][string]$Scenario = 'accept-each',
     [int]$DelayMs = 1500,
     # gemini: the real hosted model, set up as James runs it; the key comes
     # from the environment variable named by -KeyEnv (never from a file).
@@ -75,10 +75,12 @@ function Shot([string]$name) {
 $draft = "Hi Sam, I recieved teh report yesterday. Of course we can meet on Friday. Their going to send the slides later. The thing we talked about is sorted."
 $rules = @{
     delayMs = $DelayMs
-    fix = @{ 'recieved' = 'received'; 'teh' = 'the'; 'Their' = "They're"; 'tomorow' = 'tomorrow'; 'wich' = 'which' }
+    fix = @{ 'recieved' = 'received'; 'teh' = 'the'; 'Their' = "They're"; 'tomorow' = 'tomorrow'; 'wich' = 'which'; 'agian' = 'again' }
     # Wording rewrites the model would offer if asked: OpenProof flags mistakes
     # only, so neither may become an underline.
     clarity = @{ 'Of course we can meet' = 'Of course, we can meet on Friday.'; 'The thing we talked about' = 'The thing we discussed is sorted now.' }
+    # How the model rephrases a passage when asked to (a right-click on the badge).
+    rephrase = @{ 'The thing we talked about is sorted.' = 'What we discussed is all sorted now.' }
 }
 # (underlined text, its replacement), in the order they are accepted.
 $steps = @(
@@ -413,15 +415,49 @@ Add-Type -AssemblyName PresentationFramework
         if ($s.underlines.Count) { Problem "underlines came back: $(@($s.underlines | ForEach-Object { $_.original }) -join ', ')" }
         if ((Read-Text) -ne $before) { Problem 'Ignore all changed the text' }
         Shot 'ignored'
-        # A new mistake afterwards is still flagged; a right-click on the badge ignores it too.
+        # A new mistake afterwards is still flagged.
         Assert-BoxInFront
         [Windows.Forms.SendKeys]::SendWait(' Let me know wich day suits.')
-        try { Wait-For { param($s) $s.underlines | Where-Object { $_.original -eq 'wich' } } 30000 "an underline on 'wich'" | Out-Null } catch { Problem "'wich' was not flagged after Ignore all"; return }
-        $st = try { Invoke-RestMethod "$api/v1/status" -TimeoutSec 3 } catch { $null }
+        try { Wait-For { param($s) $s.underlines | Where-Object { $_.original -eq 'wich' } } 30000 "an underline on 'wich'" | Out-Null } catch { Problem "'wich' was not flagged after Ignore all" }
+        $script:result.finalText = Read-Text
+        $script:result.pass = ($script:result.problems.Count -eq 0)
+    }
+    # Rephrase: a right-click on the badge opens the panel on the Proofread
+    # tab with the whole text reworded; Enter applies it. It ignores nothing,
+    # and checking carries on afterwards (James, 2026-10-25: a right-click on
+    # the badge used to "Ignore all", which looked like OpenProof had stopped).
+    function Run-Rephrase {
+        Wait-For { param($s) $s.underlines.Count -ge $steps.Count -and $s.badge -like 'Issues*' } ($TimeoutSec * 1000) "$($steps.Count) underlines and the red badge" | Out-Null
+        Start-Sleep -Milliseconds 300
+        $st = Invoke-RestMethod "$api/v1/status" -TimeoutSec 3
         if (-not $st.rect) { Problem 'no badge to right-click'; return }
+        $ignoredFile = Join-Path $home_ 'ignored.txt'
         [UiTest]::RightClick([int](($st.rect[0] + $st.rect[2]) / 2), [int](($st.rect[1] + $st.rect[3]) / 2))
-        try { Wait-For { param($s) $s.underlines.Count -eq 0 } 10000 'the badge right-click to clear the underline' | Out-Null } catch { Problem 'a right-click on the badge did not ignore all' }
-        Shot 'badge-ignored'
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        while (-not (Test-ReviewOpen) -and $sw.ElapsedMilliseconds -lt 10000) { Start-Sleep -Milliseconds 100 }
+        if (-not (Test-ReviewOpen)) { Problem 'a right-click on the badge did not open the rephrase panel'; return }
+        $script:result.panelMs = $sw.ElapsedMilliseconds
+        if ((Test-Path $ignoredFile) -and (Get-Content $ignoredFile | Where-Object { $_.Trim() })) { Problem 'the right-click ignored suggestions' }
+        # The fake model answers each passage after -DelayMs; give it time.
+        Start-Sleep -Milliseconds ([Math]::Max(4000, $DelayMs * 3))
+        Shot 'rephrase-panel'
+        $before = Read-Text
+        [Windows.Forms.SendKeys]::SendWait('{ENTER}')
+        # The panel's text goes in a sentence at a time: wait for all of it.
+        try { Wait-For { param($s) (Read-Text).Contains('What we discussed is all sorted now.') } 15000 'the rephrased text' | Out-Null } catch { }
+        Start-Sleep -Milliseconds 500
+        $now = Read-Text
+        $script:result.afterRephrase = $now
+        if (-not $now.Contains('What we discussed is all sorted now.')) { Problem "the text was not rephrased: $now" }
+        foreach ($bad in 'recieved', 'teh ', 'Their going') { if ($now.Contains($bad)) { Problem "'$bad' is still in the rephrased text" } }
+        Shot 'rephrased'
+        # Checking carries on: a new mistake is flagged.
+        $deadline = (Get-Date).AddSeconds(5)
+        while ((Get-Date) -lt $deadline) { try { Assert-BoxInFront; break } catch { Start-Sleep -Milliseconds 200 } }
+        Assert-BoxInFront
+        [Windows.Forms.SendKeys]::SendWait(' Thanks agian for the help.')
+        try { Wait-For { param($s) $s.underlines | Where-Object { $_.original -eq 'agian' } } 30000 "an underline on 'agian'" | Out-Null } catch { Problem "'agian' was not flagged after rephrasing" }
+        Shot 'checking-again'
         $script:result.finalText = Read-Text
         $script:result.pass = ($script:result.problems.Count -eq 0)
     }
@@ -519,6 +555,7 @@ Add-Type -AssemblyName PresentationFramework
     if ($Scenario -eq 'typing') { Run-Typing; return }
     if ($Scenario -eq 'email') { Run-Email; return }
     if ($Scenario -eq 'ignore-all') { Run-IgnoreAll; return }
+    if ($Scenario -eq 'rephrase') { Run-Rephrase; return }
     if ($Scenario -eq 'badge-drag') { Run-BadgeDrag; return }
     $ms = Wait-For { param($s) $s.underlines.Count -ge 1 } ($TimeoutSec * 1000) 'the first underline'
     $result.firstUnderlineMs = $ms
