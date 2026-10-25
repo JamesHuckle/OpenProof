@@ -50,6 +50,12 @@ pub struct LlmConfig {
     /// `reasoning_effort` sent to the model ("none", "minimal", "low"...);
     /// empty sends nothing. Thinking costs seconds per sentence.
     pub reasoning_effort: String,
+    /// The model's price in US dollars per million input and output
+    /// (including thinking) tokens, for the spend shown in the tray and
+    /// recorded in usage.csv. Defaults: Gemini 3.8 Flash's introductory
+    /// rate, which Google doubles to $1.50 and $7.50 on 1 January 2027.
+    pub usd_per_million_input: f64,
+    pub usd_per_million_output: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -92,7 +98,15 @@ impl Default for LlmConfig {
             remote_model: "gemini-flash-latest".into(),
             api_key_env: "GEMINI_API_KEY".into(),
             reasoning_effort: "low".into(),
+            usd_per_million_input: 0.75,
+            usd_per_million_output: 3.75,
         }
+    }
+}
+
+impl LlmConfig {
+    pub fn prices(&self) -> crate::usage::Prices {
+        crate::usage::Prices { input: self.usd_per_million_input, output: self.usd_per_million_output }
     }
 }
 
@@ -216,6 +230,10 @@ impl Paths {
     }
     pub fn logs(&self) -> PathBuf {
         self.root.join("logs")
+    }
+    /// Model calls, tokens and estimated cost per day.
+    pub fn usage(&self) -> PathBuf {
+        self.root.join("usage.csv")
     }
 
 }

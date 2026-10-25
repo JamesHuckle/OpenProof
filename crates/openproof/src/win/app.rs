@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use openproof_core::config::{Config, Paths};
-use openproof_core::{CheckRequest, CheckResult, Engine, ProofreadResult, Suggestion, diff, text};
+use openproof_core::{CheckRequest, CheckResult, Engine, ProofreadResult, Suggestion, diff, text, usage};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIconBuilder};
 use windows::Win32::Foundation::{HWND, RECT};
@@ -187,6 +187,8 @@ fn run_inner() -> Result<(), String> {
         false,
         None,
     );
+    // Clicking it opens every day's spend in usage.csv.
+    let spend_line = MenuItem::new(usage::today_line(&paths.usage()), true, None);
     menu.append_items(&[
         &check_now,
         &auto_item,
@@ -198,6 +200,7 @@ fn run_inner() -> Result<(), String> {
         &dictionary,
         &memory,
         &model_line,
+        &spend_line,
         &PredefinedMenuItem::separator(),
         &quit,
     ])
@@ -233,6 +236,10 @@ fn run_inner() -> Result<(), String> {
             if restart.is_none() && last_watch.elapsed() >= Duration::from_secs(1) {
                 last_watch = Instant::now();
                 restart = if worker.is_finished() { Some("the checker stopped".into()) } else { monitor.check() };
+                let spend = usage::today_line(&paths.usage());
+                if spend != spend_line.text() {
+                    spend_line.set_text(spend);
+                }
                 if restart.is_some() {
                     PostQuitMessage(0);
                 }
@@ -276,6 +283,10 @@ fn run_inner() -> Result<(), String> {
                     open_file(&paths.notes());
                 } else if ev.id == startup_item.id() {
                     set_autostart(startup_item.is_checked());
+                } else if ev.id == spend_line.id() {
+                    if paths.usage().exists() {
+                        open_file(&paths.usage());
+                    }
                 } else if ev.id == settings.id() {
                     open_file(&paths.config());
                 } else if ev.id == dictionary.id() {

@@ -5,6 +5,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use crate::usage::Meter;
+
 pub trait Llm: Send + Sync {
     /// Runs one chat completion and returns the assistant text.
     fn complete(&self, system: &str, user: &str, max_tokens: u32) -> Result<String, String>;
@@ -13,7 +15,7 @@ pub trait Llm: Send + Sync {
     fn preload(&self) {}
 }
 
-fn chat(agent: &ureq::Agent, url: &str, api_key: Option<&str>, body: &Value) -> Result<String, String> {
+fn chat(agent: &ureq::Agent, url: &str, api_key: Option<&str>, body: &Value, meter: Option<&Meter>) -> Result<String, String> {
     let mut req = agent.post(url).header("Content-Type", "application/json");
     if let Some(key) = api_key {
         req = req.header("Authorization", &format!("Bearer {key}"));
@@ -23,6 +25,14 @@ fn chat(agent: &ureq::Agent, url: &str, api_key: Option<&str>, body: &Value) -> 
     let v: Value = resp.body_mut().read_json().map_err(|e| format!("bad response ({status}): {e}"))?;
     if !status.is_success() {
         return Err(format!("model error {status}: {v}"));
+    }
+    if let Some(meter) = meter {
+        // Gemini leaves thinking out of completion_tokens and counts it only
+        // in total_tokens; it bills as output.
+        let usage = &v["usage"];
+        let input = usage["prompt_tokens"].as_u64().unwrap_or(0);
+        let output = usage["total_tokens"].as_u64().unwrap_or(0).saturating_sub(input);
+        meter.record(input, output.max(usage["completion_tokens"].as_u64().unwrap_or(0)));
     }
     v["choices"][0]["message"]["content"]
         .as_str()
@@ -42,6 +52,8 @@ pub struct RemoteLlm {
     skip_reasoning: std::sync::atomic::AtomicBool,
     /// Seconds since the epoch of the last request (calls or warm-ups).
     last_call: std::sync::atomic::AtomicU64,
+    /// Records each call's tokens and estimated cost, when set.
+    meter: Option<Meter>,
     agent: ureq::Agent,
 }
 
@@ -66,8 +78,14 @@ impl RemoteLlm {
             reasoning_effort: reasoning_effort.trim().into(),
             skip_reasoning: Default::default(),
             last_call: Default::default(),
+            meter: None,
             agent,
         }
+    }
+
+    pub fn with_meter(mut self, meter: Meter) -> Self {
+        self.meter = Some(meter);
+        self
     }
 
     fn request(&self, system: &str, user: &str, max_tokens: u32, reasoning: bool) -> Result<String, String> {
@@ -81,7 +99,7 @@ impl RemoteLlm {
         if reasoning {
             body["reasoning_effort"] = json!(self.reasoning_effort);
         }
-        chat(&self.agent, &format!("{}/chat/completions", self.base_url), self.api_key.as_deref(), &body)
+        chat(&self.agent, &format!("{}/chat/completions", self.base_url), self.api_key.as_deref(), &body, self.meter.as_ref())
     }
 }
 

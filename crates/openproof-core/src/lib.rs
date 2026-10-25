@@ -16,6 +16,7 @@ pub mod llm;
 pub mod process;
 pub mod prompt;
 pub mod text;
+pub mod usage;
 pub mod words;
 
 use std::collections::{HashMap, HashSet};
@@ -297,12 +298,15 @@ impl Engine {
     pub fn from_config(config: Config, paths: Paths) -> Self {
         let llm: Option<Arc<dyn Llm>> = match config.llm.mode.as_str() {
             "off" => None,
-            _ => Some(Arc::new(RemoteLlm::new(
-                &config.llm.endpoint,
-                &config.llm.remote_model,
-                std::env::var(&config.llm.api_key_env).ok(),
-                &config.llm.reasoning_effort,
-            ))),
+            _ => Some(Arc::new(
+                RemoteLlm::new(
+                    &config.llm.endpoint,
+                    &config.llm.remote_model,
+                    std::env::var(&config.llm.api_key_env).ok(),
+                    &config.llm.reasoning_effort,
+                )
+                .with_meter(usage::Meter::new(paths.usage(), config.llm.prices())),
+            )),
         };
         Self::with_llm(config, paths, llm)
     }

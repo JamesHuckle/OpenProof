@@ -28,6 +28,7 @@ Usage:
   openproof add-word WORD         Add a word to your dictionary
   openproof bench [--models a,b] [--cases FILE] [--out FILE]
   openproof serve [PORT]          Run only the local HTTP API (default port 38111)
+  openproof usage                 Show model calls, tokens and estimated spend per day
   openproof paths                 Show where settings and the dictionary live
 ";
 
@@ -70,6 +71,15 @@ fn main() {
                 eprintln!("OpenProof API on http://127.0.0.1:{port}");
                 server::serve(engine, srv)
             })
+        }
+        Some("usage") => {
+            let p = Paths::discover();
+            println!("{:<10} {:>7} {:>12} {:>12} {:>9}", "date", "calls", "input tok", "output tok", "spend");
+            for d in openproof_core::usage::read(&p.usage()) {
+                println!("{:<10} {:>7} {:>12} {:>12} {:>9}", d.date, d.calls, d.input_tokens, d.output_tokens, format!("${:.2}", d.usd));
+            }
+            println!("({})", p.usage().display());
+            Ok(())
         }
         Some("paths") => {
             let p = Paths::discover();
