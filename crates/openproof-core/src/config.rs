@@ -115,7 +115,7 @@ fn default_apps() -> Vec<AppProfile> {
     let off = |process: &str| AppProfile { process: process.into(), disabled: true, ..Default::default() };
     vec![
         p("slack", "Casual team chat. Short and friendly; lowercase starts and missing full stops are fine."),
-        p("whatsapp.root","Casual personal chat. Keep it relaxed; don't add full stops to one-line messages."),
+        p("whatsapp.root","Casual personal chat. Keep it relaxed; final full stops are optional. Preserve existing full stops and leave missing final full stops absent."),
         p("outlook", "Professional email. Clear, warm and concise."),
         AppProfile { process: "chrome".into(), title_contains: "Gmail".into(), style: "Professional email. Clear, warm and concise.".into(), ..Default::default() },
         AppProfile { process: "chrome".into(), title_contains: "LinkedIn".into(), style: "Professional and confident, plain English, no jargon.".into(), ..Default::default() },

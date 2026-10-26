@@ -13,6 +13,7 @@
 pub mod config;
 pub mod diff;
 mod formatting;
+mod punctuation;
 pub mod llm;
 pub mod process;
 pub mod prompt;
@@ -31,6 +32,12 @@ use serde::{Deserialize, Serialize};
 use config::{Config, Paths};
 use diff::Edit;
 use llm::{Llm, RemoteLlm};
+
+#[derive(Hash)]
+struct CorrectionContext {
+    style: String,
+    optional_full_stop: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -463,14 +470,16 @@ impl Engine {
     /// Context for word-level fixes: an explicit style or the app's own
     /// rules ("lowercase is fine in Slack"), never the general tone, which
     /// invites rewording correct text. Tone shapes rewrites only.
-    fn fix_style(&self, req: &CheckRequest) -> String {
-        if let Some(s) = &req.style {
-            return s.clone();
-        }
+    fn fix_style(&self, req: &CheckRequest) -> CorrectionContext {
         let cfg = self.config.lock().unwrap();
-        cfg.profile_for(&req.app, &req.title)
+        let style = req.style.clone().unwrap_or_else(|| cfg.profile_for(&req.app, &req.title)
             .filter(|p| !p.style.trim().is_empty())
-            .map_or_else(|| "Keep my voice. Fix mistakes only.".to_string(), |p| p.style.clone())
+            .map_or_else(|| "Keep my voice. Fix mistakes only.".to_string(), |p| p.style.clone()));
+        let app = req.app.to_lowercase();
+        let app = app.trim_end_matches(".exe");
+        let optional_full_stop = matches!(app, "whatsapp" | "whatsapp.root")
+            || (matches!(app, "chrome" | "msedge" | "firefox" | "brave") && req.title.to_lowercase().contains("whatsapp"));
+        CorrectionContext { style, optional_full_stop }
     }
 
     /// Words from the user dictionary that occur in `text`.
@@ -584,7 +593,7 @@ impl Engine {
         }
     }
 
-    fn correction_key(&self, sentence: &str, dialect: &str, style: &str) -> u64 {
+    fn correction_key(&self, sentence: &str, dialect: &str, style: &CorrectionContext) -> u64 {
         let mut h = DefaultHasher::new();
         (sentence, dialect, style, &self.keep_words(sentence)).hash(&mut h);
         h.finish()
@@ -620,17 +629,21 @@ impl Engine {
     /// Model corrections for one sentence, cached by content and context.
     /// `None` when the model's answer was rejected (it rewrote or answered
     /// the sentence instead of correcting it).
-    fn correct_sentence(&self, llm: &dyn Llm, sentence: &str, dialect: &str, style: &str) -> Result<Option<Vec<Edit>>, String> {
+    fn correct_sentence(&self, llm: &dyn Llm, sentence: &str, dialect: &str, style: &CorrectionContext) -> Result<Option<Vec<Edit>>, String> {
         let keep = self.keep_words(sentence);
         let key = self.correction_key(sentence, dialect, style);
         if let Some(cached) = self.cache.lock().unwrap().get(&key) {
             return Ok(cached.clone());
         }
         let ask = || -> Result<Option<Vec<Edit>>, String> {
-            let system = prompt::correction_system(dialect, style, &keep);
+            let mut system = prompt::correction_system(dialect, &style.style, &keep);
+            if style.optional_full_stop {
+                system.push_str("\nIn this chat, a final full stop is optional. Preserve its presence or absence. Never remove an existing full stop or add a missing final full stop, even alongside another correction.");
+            }
             let max_tokens = (sentence.len() / 2 + 64) as u32;
             let raw = llm.complete(&system, sentence, max_tokens)?;
             let corrected = formatting::correction(sentence, &prompt::clean_output(sentence, &raw));
+            let corrected = punctuation::correction(sentence, &corrected, style.optional_full_stop);
             let edits = accept_correction(sentence, &corrected);
             let mut cache = self.cache.lock().unwrap();
             if cache.len() > CACHE_LIMIT {
