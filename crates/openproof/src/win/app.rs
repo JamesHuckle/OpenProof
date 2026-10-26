@@ -1742,7 +1742,7 @@ mod tests {
 
     #[test]
     fn opening_review_never_calls_model_for_uncached_text() {
-        use openproof_core::{Config, Engine, Llm, Paths};
+        use openproof_core::{Engine, config::{Config, Paths}, llm::Llm};
         use std::sync::Arc;
         struct NoCalls;
         impl Llm for NoCalls {

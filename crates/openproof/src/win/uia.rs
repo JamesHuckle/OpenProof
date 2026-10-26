@@ -237,14 +237,6 @@ impl Uia {
         }
     }
 
-    /// Selects the first occurrence of `needle` inside `element` and checks
-    /// the selection really landed. The caller then pastes over it.
-    pub fn select_text(&self, element: &IUIAutomationElement, needle: &str, full_text: &str) -> Result<&'static str, String> {
-        let at = full_text.find(needle).ok_or("text not found")?;
-        let (range, _) = self.find_range(element, full_text, at, needle)?;
-        self.select_checked(element, &range, needle)
-    }
-
     /// The text range holding `needle`, which starts at byte `at` of
     /// `full_text` (the field's text as just read), and whether the field's
     /// character offsets found it. Chromium has counted those offsets
