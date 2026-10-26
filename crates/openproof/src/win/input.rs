@@ -347,6 +347,46 @@ pub fn restore_focus(hwnd: HWND) -> bool {
     }
 }
 
+/// Captures the host's native keyboard target before opening the review.
+pub fn keyboard_focus(hwnd: HWND) -> HWND {
+    unsafe {
+        let thread = GetWindowThreadProcessId(hwnd, None);
+        let mut info = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        if thread != 0 && GetGUIThreadInfo(thread, &mut info).is_ok() {
+            info.hwndFocus
+        } else {
+            HWND::default()
+        }
+    }
+}
+
+/// UIA can select text in a composition WebView without restoring the
+/// host's native keyboard target after the review window closes.
+pub fn restore_keyboard_focus(hwnd: HWND, keyboard: HWND) -> bool {
+    unsafe {
+        if !restore_focus(hwnd) {
+            return false;
+        }
+        if keyboard.0.is_null() {
+            return true; // no native child was exposed when captured
+        }
+        if !IsWindow(Some(keyboard)).as_bool() || GetAncestor(keyboard, GA_ROOT) != hwnd {
+            return false;
+        }
+        if keyboard_focus(hwnd) == keyboard {
+            return true;
+        }
+        let target = GetWindowThreadProcessId(keyboard, None);
+        let me = GetCurrentThreadId();
+        let attached = target != me && AttachThreadInput(me, target, true).as_bool();
+        let _ = SetFocus(Some(keyboard));
+        if attached {
+            let _ = AttachThreadInput(me, target, false);
+        }
+        keyboard_focus(hwnd) == keyboard && GetForegroundWindow() == hwnd
+    }
+}
+
 /// Puts `text` on the clipboard, pastes it, then restores what was there.
 pub fn paste_text(text: &str) -> Result<(), String> {
     let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;

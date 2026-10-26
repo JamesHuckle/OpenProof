@@ -1134,6 +1134,9 @@ impl Worker {
         let (range, by_offsets) = self.uia.find_range(&f.element, current, at, old)?;
         let found = if by_offsets { "" } else { "found by its text, " };
         let how = self.uia.select_checked(&f.element, &range, old)?;
+        if !input::restore_keyboard_focus(f.hwnd, f.keyboard_hwnd) {
+            return Err("the original keyboard target could not be restored".into());
+        }
         if !super::uia::test_flaky()
             && let Err(e) = input::paste_text(new)
         {
@@ -1141,7 +1144,8 @@ impl Worker {
         }
         let expected = format!("{}{new}{}", &current[..at], &current[at + old.len()..]);
         if let Some(now) = self.uia.wait_for_text(&f.element, current, &expected, if super::uia::test_flaky() { 0 } else { 1500 }) {
-            return Ok((format!("{found}{how}, pasted"), now, by_offsets));
+            return if now == expected { Ok((format!("{found}{how}, pasted"), now, by_offsets)) }
+                else { Err("the field changed unexpectedly; not retrying".into()) };
         }
         // Nothing changed: type it over the selection, once it is certain
         // the words are still there and selected (never twice).
@@ -1149,10 +1153,13 @@ impl Worker {
             return Err("the paste did not change the text".into());
         }
         let how = self.uia.select_checked(&f.element, &range, old).map_err(|e| format!("the paste did not change the text, then {e}"))?;
+        if !input::restore_keyboard_focus(f.hwnd, f.keyboard_hwnd) {
+            return Err("the original keyboard target could not be restored".into());
+        }
         input::type_text(new);
         match self.uia.wait_for_text(&f.element, current, &expected, 1500) {
-            Some(now) => Ok((format!("{found}{how}, typed"), now, by_offsets)),
-            None => Err("neither pasting nor typing changed the text".into()),
+            Some(now) if now == expected => Ok((format!("{found}{how}, typed"), now, by_offsets)),
+            _ => Err("neither pasting nor typing produced the expected text".into()),
         }
     }
 
@@ -1217,8 +1224,7 @@ impl Worker {
             }
         };
         badge::show(BadgeState::Checking, rect);
-        let result = self.check(&CheckRequest { text, app: app.clone(), title: title.clone(), ..Default::default() });
-        badge::show(state_for(&result), rect);
+        let result = self.check(&review_request(text, &app, &title));
         self.open_review(source, result, app, title, rect, None);
     }
 
@@ -1234,8 +1240,7 @@ impl Worker {
                 return;
             };
             let (app, title) = (super::uia::process_of(hwnd), super::uia::window_title(hwnd));
-            let model_budget = instruction.is_some().then_some(0);
-            let result = self.check(&CheckRequest { text: text.clone(), app: app.clone(), title: title.clone(), model_budget, ..Default::default() });
+            let result = self.check(&review_request(text.clone(), &app, &title));
             self.open_review(Source::Typed { hwnd, text }, result, app, title, typed_anchor(hwnd), instruction);
             return;
         }
@@ -1253,8 +1258,7 @@ impl Worker {
         // A red count was clicked, or a rephrase asked for (the panel checks
         // the rest itself): open at once with what has been found (every
         // checked sentence, from the cache), not after checking the rest.
-        let model_budget = (instruction.is_some() || matches!(badge::current(), BadgeState::Issues(_))).then_some(0);
-        let result = self.check(&CheckRequest { text: fresh.text.clone(), app: app.clone(), title: title.clone(), model_budget, ..Default::default() });
+        let result = self.check(&review_request(fresh.text.clone(), &app, &title));
         self.open_review(Source::Field(fresh), result, app, title, rect, instruction);
     }
 
@@ -1335,7 +1339,16 @@ impl Worker {
             log(&format!("ignored all {} suggestion(s) from the review in {app}", r.suggestions.len()));
         }
         if let Some(final_text) = output.final_text {
-            self.apply(&source, &original, &final_text);
+            let applied = self.apply(&source, &original, &final_text);
+            if !applied {
+                log(&format!("review: could not apply the accepted text in {app}"));
+                let anchor = match &source {
+                    Source::Field(f) | Source::Selection(f) => f.rect,
+                    Source::Clipboard { hwnd, .. } | Source::Typed { hwnd, .. } => typed_anchor(*hwnd),
+                };
+                badge::show(BadgeState::Error, anchor);
+                return;
+            }
             if let Source::Field(f) = &source
                 && final_text != original
                 && self.uia.wait_for_change(&f.element, &original, 1500).is_none()
@@ -1366,18 +1379,30 @@ impl Worker {
     /// Writes accepted changes back: sentence by sentence through UI
     /// Automation when possible (keeps formatting elsewhere in the document),
     /// otherwise by pasting over the selection or the whole field.
-    fn apply(&self, source: &Source, original: &str, final_text: &str) {
+    fn apply(&self, source: &Source, original: &str, final_text: &str) -> bool {
+        if original == final_text {
+            return true;
+        }
+        input::wait_for_modifiers_released();
         match source {
             Source::Field(f) => {
-                input::restore_focus(f.hwnd);
+                if !input::restore_focus(f.hwnd) {
+                    return false;
+                }
                 self.uia.focus(&f.element);
+                if !input::restore_keyboard_focus(f.hwnd, f.keyboard_hwnd)
+                    || self.read_same(&f.element).is_none_or(|now| now.text != original)
+                {
+                    log("review: focus or draft changed; leaving the field untouched");
+                    return false;
+                }
                 if f.text_pattern {
                     let blocks = changed_blocks(original, final_text);
                     let caret = self.uia.caret_offset(&f.element);
                     let mut done = 0;
                     for (old, new) in &blocks {
                         // Re-read: earlier replacements shift the text.
-                        let current = self.read_same(&f.element).map(|n| n.text).unwrap_or_else(|| original.to_string());
+                        let Some(current) = self.read_same(&f.element).map(|n| n.text) else { return false };
                         let result = match current.find(old.as_str()) {
                             Some(at) => self.replace_in_field(f, &current, at, old, new),
                             None => Err("the sentence is no longer there".into()),
@@ -1396,39 +1421,49 @@ impl Worker {
                             self.uia.set_caret(&f.element, moved_caret(original, final_text, c));
                         }
                         log(&format!("applied {done} sentence(s) in {} via selection", f.process));
-                        return;
+                        return self.read_same(&f.element).is_some_and(|now| now.text == final_text);
                     }
                     if done > 0 {
-                        return; // partly applied; don't risk replacing the whole field
+                        return false; // partly applied; don't risk replacing the whole field
                     }
                 }
-                match self.uia.set_value(&f.element, final_text) {
-                    Ok(()) => log(&format!("applied in {} via SetValue", f.process)),
-                    Err(e) => {
-                        log(&format!("SetValue failed in {}: {e}; pasting over Ctrl+A", f.process));
-                        if original.len() <= 8000 {
-                            input::ctrl(VK_A);
-                            std::thread::sleep(Duration::from_millis(40));
-                            let _ = input::paste_text(final_text);
-                        }
-                    }
+                // WebView2 can return success from SetValue without editing.
+                if self.uia.set_value(&f.element, final_text).is_ok()
+                    && self.uia.wait_for_text(&f.element, original, final_text, 500).as_deref() == Some(final_text)
+                {
+                    log(&format!("applied in {} via verified SetValue", f.process));
+                    return true;
                 }
+                // Only retry if absolutely nothing changed, and Ctrl+A really
+                // selected this draft (never a page or another field).
+                if original.len() > 8000 || self.read_same(&f.element).is_none_or(|now| now.text != original)
+                    || !input::restore_keyboard_focus(f.hwnd, f.keyboard_hwnd) {
+                    return false;
+                }
+                input::ctrl(VK_A);
+                if input::copy_selection().as_deref() != Some(original) {
+                    return false;
+                }
+                input::paste_text(final_text).is_ok()
+                    && self.uia.wait_for_text(&f.element, original, final_text, 1500).as_deref() == Some(final_text)
             }
             Source::Selection(f) => {
-                input::restore_focus(f.hwnd);
-                self.uia.focus(&f.element);
-                if f.text_pattern
-                    && let Err(e) = self.uia.select_text(&f.element, original, &f.text)
-                {
-                    log(&format!("reselect failed in {}: {e}", f.process));
+                if !input::restore_focus(f.hwnd) {
+                    return false;
                 }
-                let _ = input::paste_text(final_text);
+                self.uia.focus(&f.element);
+                if !input::restore_keyboard_focus(f.hwnd, f.keyboard_hwnd) {
+                    return false;
+                }
+                let Some(now) = self.read_same(&f.element) else { return false };
+                let Some(at) = now.text.find(original) else { return false };
+                self.replace_in_field(f, &now.text, at, original, final_text).is_ok()
             }
             Source::Typed { hwnd, text } => {
                 // The caret sits right after the typed text: select back from
                 // the first changed sentence, make sure the selection is what
                 // we expect, then paste the fix over it.
-                input::restore_focus(*hwnd);
+                if !input::restore_focus(*hwnd) { return false; }
                 std::thread::sleep(Duration::from_millis(80));
                 let start = changed_tail_start(text, final_text);
                 let (old_tail, new_tail) = (&text[start..], &final_text[start..]);
@@ -1437,9 +1472,10 @@ impl Worker {
                 let norm = |s: &str| s.replace("\r\n", "\n");
                 match input::copy_selection() {
                     Some(sel) if norm(&sel) == norm(old_tail) => {
-                        let _ = input::paste_text(new_tail);
+                        if input::paste_text(new_tail).is_err() { return false; }
                         input::set_typed_text(*hwnd, final_text);
                         log(&format!("applied {} chars in {} via typed text", old_tail.chars().count(), app_of(*hwnd)));
+                        true
                     }
                     other => {
                         input::press(VK_RIGHT);
@@ -1450,19 +1486,27 @@ impl Worker {
                             other.map(|s| s.chars().count())
                         ));
                         badge::show(BadgeState::Error, typed_anchor(*hwnd));
+                        false
                     }
                 }
             }
             Source::Clipboard { hwnd, selected_all } => {
-                input::restore_focus(*hwnd);
+                if !input::restore_focus(*hwnd) { return false; }
                 if *selected_all {
                     input::ctrl(VK_A);
                     std::thread::sleep(Duration::from_millis(40));
                 }
-                let _ = input::paste_text(final_text);
+                if input::copy_selection().as_deref() != Some(original) { return false; }
+                input::paste_text(final_text).is_ok()
             }
         }
     }
+}
+
+/// Opening a review never waits for the model. The panel requests the
+/// complete proofread asynchronously and displays cached fixes meanwhile.
+fn review_request(text: String, app: &str, title: &str) -> CheckRequest {
+    CheckRequest { text, app: app.into(), title: title.into(), model_budget: Some(0), ..Default::default() }
 }
 
 /// Appends a line to logs/openproof.log (kept under 1 MB).
@@ -1695,6 +1739,27 @@ fn tray_icon_image() -> Icon {
 #[cfg(test)]
 mod tests {
     use super::{changed_blocks, changed_tail_start};
+
+    #[test]
+    fn opening_review_never_calls_model_for_uncached_text() {
+        use openproof_core::{Config, Engine, Llm, Paths};
+        use std::sync::Arc;
+        struct NoCalls;
+        impl Llm for NoCalls {
+            fn complete(&self, _: &str, _: &str, _: u32) -> Result<String, String> {
+                panic!("opening the review must not wait for a model call");
+            }
+            fn describe(&self) -> String { "no calls".into() }
+        }
+        let dir = std::env::temp_dir().join(format!("openproof-review-cache-{}", std::process::id()));
+        let engine = Engine::with_llm(Config::default(), Paths { root: dir.clone() }, Some(Arc::new(NoCalls)));
+        let req = super::review_request("I saw teh cat today. And teh dog.".into(), "whatsapp.root", "WhatsApp");
+        let result = engine.check(&req);
+        assert_eq!(result.text, req.text);
+        assert!(result.suggestions.is_empty());
+        assert!(engine.needs_model(&req), "the panel still needs to finish checking");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn typed_tail_starts_at_the_changed_sentence() {

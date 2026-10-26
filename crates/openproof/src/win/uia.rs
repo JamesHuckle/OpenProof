@@ -62,6 +62,8 @@ pub struct Focused {
     /// Bounding box of the control, in physical pixels.
     pub rect: RECT,
     pub hwnd: HWND,
+    /// Native input target in the host, distinct from WebView2's UIA focus.
+    pub keyboard_hwnd: HWND,
     pub process: String,
     pub title: String,
     /// True when edits can be applied by selecting ranges (TextPattern).
@@ -196,6 +198,7 @@ impl Uia {
             }
             let rect = element.CurrentBoundingRectangle().unwrap_or_default();
             let hwnd = GetForegroundWindow();
+            let keyboard_hwnd = super::input::keyboard_focus(hwnd);
             // A WebView2 field belongs to the app hosting it (whatsapp.root).
             let process = process_name(pid).filter(|p| p != WEBVIEW_PROCESS).unwrap_or_else(|| process_of(hwnd));
             let title = window_title(hwnd);
@@ -217,7 +220,7 @@ impl Uia {
                         .and_then(|r| r.GetText(MAX_CHARS).ok())
                         .map(|b| b.to_string())
                         .filter(|s| !s.trim().is_empty());
-                    return Ok(Focused { element, text, selection, rect, hwnd, process, title, text_pattern: true });
+                    return Ok(Focused { element, text, selection, rect, hwnd, keyboard_hwnd, process, title, text_pattern: true });
                 }
             }
             if let Ok(vp) = element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
@@ -227,7 +230,7 @@ impl Uia {
                         return Err(Skip);
                     }
                     let text = vp.CurrentValue().map(|b| b.to_string()).unwrap_or_default();
-                    return Ok(Focused { element, text, selection: None, rect, hwnd, process, title, text_pattern: false });
+                    return Ok(Focused { element, text, selection: None, rect, hwnd, keyboard_hwnd, process, title, text_pattern: false });
                 }
             }
             Err(Opaque)
