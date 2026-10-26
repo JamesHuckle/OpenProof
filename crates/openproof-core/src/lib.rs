@@ -12,6 +12,7 @@
 
 pub mod config;
 pub mod diff;
+mod formatting;
 pub mod llm;
 pub mod process;
 pub mod prompt;
@@ -629,7 +630,7 @@ impl Engine {
             let system = prompt::correction_system(dialect, style, &keep);
             let max_tokens = (sentence.len() / 2 + 64) as u32;
             let raw = llm.complete(&system, sentence, max_tokens)?;
-            let corrected = prompt::clean_output(sentence, &raw);
+            let corrected = formatting::correction(sentence, &prompt::clean_output(sentence, &raw));
             let edits = accept_correction(sentence, &corrected);
             let mut cache = self.cache.lock().unwrap();
             if cache.len() > CACHE_LIMIT {
@@ -843,6 +844,8 @@ impl Engine {
         if passage.is_empty() {
             return Err("the model returned nothing".into());
         }
+        let passage = formatting::preserve(original, passage);
+        let passage = passage.as_str();
         let (lo, lp) = (original.chars().count() as f32, passage.chars().count() as f32);
         let (min, max) = if instructed { (0.2, 4.0) } else { (0.5, 1.8) };
         if lp < lo * min || lp > lo * max + 20.0 {
@@ -878,7 +881,7 @@ impl Engine {
         let dialect = self.config.lock().unwrap().dialect_name();
         let system = prompt::rewrite_system(dialect, &style, &self.keep_words(&req.text));
         let raw = llm.complete(&system, &req.text, (req.text.len() + 128) as u32)?;
-        let rewritten = prompt::clean_output(&req.text, &raw);
+        let rewritten = formatting::preserve(&req.text, &prompt::clean_output(&req.text, &raw));
         if rewritten.is_empty() {
             return Err("the model returned nothing".into());
         }
@@ -936,6 +939,9 @@ fn clarity_key(sentence: &str, dialect: &str) -> u64 {
 /// (not just the word fixes), kept its content, and didn't answer it.
 fn accept_clarity(original: &str, corrected: &str, rewrite: &str) -> Option<String> {
     let rewrite = rewrite.trim();
+    if formatting::correction(original, rewrite) != rewrite {
+        return None;
+    }
     let bare = rewrite.trim_matches(|c: char| !c.is_alphanumeric());
     if bare.is_empty() || bare.eq_ignore_ascii_case("ok") || rewrite.contains('\n') {
         return None;
@@ -1111,6 +1117,117 @@ mod tests {
         assert!(p.chunks.iter().all(|c| !c.holistic));
         assert_eq!(p.chunks.iter().map(|c| c.proposed.as_str()).collect::<String>(), "We will be conducting a review of the figures next week. I read the report today.");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Reproduces a model that treats chat formatting as mistakes, while
+    /// also correcting genuine typos in the underlying text.
+    struct FormattingLlm;
+
+    impl super::Llm for FormattingLlm {
+        fn complete(&self, system: &str, user: &str, _max_tokens: u32) -> Result<String, String> {
+            if system.starts_with("You check whether a sentence makes sense") {
+                return Ok("OK".into());
+            }
+            let user = if system.starts_with("You are a careful proofreader") {
+                user.rsplit("<<<\n").next().unwrap().trim_end_matches(">>>").trim()
+            } else {
+                user
+            };
+            let answers = [
+                ("• project updates", "Project updates."),
+                ("◦ nested notes", "Nested notes."),
+                ("- release notes", "Release notes."),
+                ("* task list", "Task list."),
+                ("+ task list", "Task list."),
+                ("12. project updates", "12) Project updates."),
+                ("- [ ] project updates", "- [x] Project updates."),
+                ("> quoted text", "Quoted text."),
+                ("## project updates", "Project updates."),
+                ("Review *bold words* and _italic words_.", "Review bold words and italic words."),
+                ("Review ~old words~ and ~~older words~~.", "Review old words and older words."),
+                ("See [the report](https://x.io) today.", "See the report today."),
+                ("See <https://x.io|the report> today.", "See the report today."),
+                ("• we recieved teh report", "We received the report."),
+                ("1. we recieved teh report", "1) We received the report."),
+                ("- **teh report** is ready", "- **the report** is ready."),
+                ("• _teh report_ is ready", "• _the report_ is ready."),
+                ("• i recieved it", "• I received it."),
+                ("• they was ready", "• They were ready."),
+                ("• we received the report", "We received the report."),
+            ];
+            Ok(answers.iter().find(|(original, _)| *original == user).map_or_else(|| user.replace("teh", "the"), |(_, answer)| answer.to_string()))
+        }
+        fn describe(&self) -> String {
+            "formatting".into()
+        }
+    }
+
+    #[test]
+    fn formatting_is_never_a_grammar_error() {
+        use super::*;
+        let dir = std::env::temp_dir().join(format!("openproof-formatting-clean-{}", std::process::id()));
+        let engine = Engine::with_llm(Config::default(), Paths { root: dir }, Some(Arc::new(FormattingLlm)));
+        let text = "• project updates\r\n  ◦ nested notes\n- release notes\n* task list\n+ task list\n12. project updates\n- [ ] project updates\n> quoted text\n## project updates\nReview *bold words* and _italic words_.\nReview ~old words~ and ~~older words~~.\nSee [the report](https://x.io) today.\nSee <https://x.io|the report> today.\nSend `teh config` today.\n---";
+        // Both Slack's profile and other apps get the same protection.
+        for app in ["slack", "outlook"] {
+            let req = CheckRequest { app: app.into(), ..CheckRequest::new(text) };
+            let r = engine.check(&req);
+            assert!(r.model_error.is_none(), "{:?}", r.model_error);
+            assert!(r.suggestions.is_empty(), "{app}: {:?}", r.suggestions);
+            assert_eq!(r.corrected, text);
+            assert!(!engine.needs_model(&req));
+            let p = engine.proofread(&req, "");
+            assert!(p.chunks.iter().all(|c| c.original == c.proposed));
+        }
+    }
+
+    #[test]
+    fn formatting_keeps_real_fixes_and_their_original_offsets() {
+        use super::*;
+        let dir = std::env::temp_dir().join(format!("openproof-formatting-fixes-{}", std::process::id()));
+        let engine = Engine::with_llm(Config::default(), Paths { root: dir }, Some(Arc::new(FormattingLlm)));
+        let text = "• we recieved teh report\n1. we recieved teh report\n- **teh report** is ready\n• _teh report_ is ready\n• i recieved it\n• they was ready\nOutside teh code.\n```rust\nlet teh = value;\nmore teh code.\n```\nAfter teh code.\n~~~\nmore teh code.\n~~~";
+        let expected = "• we received the report\n1. we received the report\n- **the report** is ready\n• _the report_ is ready\n• I received it\n• they were ready\nOutside the code.\n```rust\nlet teh = value;\nmore teh code.\n```\nAfter the code.\n~~~\nmore teh code.\n~~~";
+        let req = CheckRequest { app: "slack".into(), ..CheckRequest::new(text) };
+        let r = engine.check(&req);
+        assert!(r.model_error.is_none());
+        assert_eq!(r.corrected, expected, "{:?}", r.suggestions);
+        assert!(r.suggestions.iter().all(|s| s.category != Category::Clarity));
+        assert!(r.suggestions.iter().any(|s| s.original == "was" && s.category == Category::Grammar));
+        for s in &r.suggestions {
+            assert_eq!(&text[s.range()], s.original);
+            assert_eq!(text::utf16_offset(text, s.start), s.start_utf16);
+            assert_eq!(text::utf16_offset(text, s.end), s.end_utf16);
+        }
+        assert_eq!(engine.accept(&req, &r, &r.suggestions), expected);
+        let checked = engine.check(&CheckRequest { text: expected.into(), ..req });
+        assert!(checked.suggestions.is_empty(), "{:?}", checked.suggestions);
+    }
+
+    #[test]
+    fn formatting_does_not_hide_normal_prose_errors() {
+        use super::*;
+        assert_eq!(formatting::correction("she recieved teh report", "She received the report."), "She received the report.");
+        assert_eq!(formatting::correction("• send teh report!", "• send the report!"), "• send the report!");
+        assert_eq!(formatting::correction("• send teh report?", "• send the report?"), "• send the report?");
+        assert_eq!(formatting::preserve("send *teh* report", "send *the* report"), "send *the* report");
+        assert_eq!(formatting::preserve("send _teh_ report", "send _the_ report"), "send _the_ report");
+        assert_eq!(formatting::preserve("read `teh code` today", "read `the code` today"), "read `teh code` today");
+        assert_eq!(formatting::preserve("read ``teh `code` here`` today", "read ``the `code` here`` today"), "read ``teh `code` here`` today");
+        assert_eq!(formatting::preserve("See [teh report](https://x.io) today.", "See [the report](https://y.io) today."), "See [the report](https://x.io) today.");
+        assert_eq!(formatting::preserve("See <https://x.io|teh report> today.", "See <https://y.io|the report> today."), "See <https://x.io|the report> today.");
+    }
+
+    #[test]
+    fn formatting_survives_requested_proofreading_and_rewrites() {
+        use super::*;
+        let dir = std::env::temp_dir().join(format!("openproof-formatting-rewrite-{}", std::process::id()));
+        let engine = Engine::with_llm(Config::default(), Paths { root: dir }, Some(Arc::new(FormattingLlm)));
+        let req = CheckRequest::new("• we recieved teh report");
+        let r = engine.proofread(&req, "make it formal");
+        assert_eq!(r.chunks[0].proposed, "• we received the report.");
+        assert!(r.chunks[0].holistic);
+        assert_eq!(engine.rewrite(&req).unwrap().rewritten, "• we received the report.");
     }
 
     /// A stand-in model that fixes "teh" and counts its calls.

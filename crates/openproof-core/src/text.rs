@@ -28,6 +28,7 @@ pub fn split_sentences(text: &str) -> Vec<Sentence> {
     let bytes = text.as_bytes();
     let mut start = 0;
     let mut i = 0;
+    let formatting = crate::formatting::spans(text);
     while i < bytes.len() {
         let c = bytes[i];
         // RichEdit fields (WordPad, Outlook) report line breaks as a bare '\r'.
@@ -37,10 +38,10 @@ pub fn split_sentences(text: &str) -> Vec<Sentence> {
             i += 1;
             continue;
         }
-        if matches!(c, b'.' | b'!' | b'?') {
+        if matches!(c, b'.' | b'!' | b'?') && !formatting.iter().any(|span| span.contains(&i)) {
             // Consume a run of terminal punctuation and closing quotes/brackets.
             let mut j = i + 1;
-            while j < bytes.len() && matches!(bytes[j], b'.' | b'!' | b'?' | b'"' | b'\'' | b')' | b']') {
+            while j < bytes.len() && matches!(bytes[j], b'.' | b'!' | b'?' | b'"' | b'\'' | b')' | b']' | b'*' | b'_' | b'~') {
                 j += 1;
             }
             // Curly closing quotes are multi-byte.
@@ -146,7 +147,7 @@ fn protected_regex() -> &'static Regex {
 /// Byte ranges an automatic correction must never touch: URLs, emails,
 /// code, paths, mentions, numbers and identifiers.
 pub fn protected_spans(text: &str) -> Vec<Range<usize>> {
-    protected_regex().find_iter(text).map(|m| m.range()).collect()
+    protected_regex().find_iter(text).map(|m| m.range()).chain(crate::formatting::code_spans(text)).collect()
 }
 
 /// Converts a byte offset into a UTF-16 code-unit offset, for JavaScript
@@ -188,6 +189,8 @@ mod tests {
         // RichEdit line breaks: bare '\r', and Windows "\r\n".
         assert_eq!(texts("5\ri recieved it.\r7"), vec![("5", true), ("i recieved it.", true), ("7", false)]);
         assert_eq!(texts("One line\r\nTwo"), vec![("One line", true), ("Two", false)]);
+        assert_eq!(texts("1. first item\r\n12. second item\n  > 3. nested item"), vec![("1. first item", true), ("12. second item", true), ("> 3. nested item", false)]);
+        assert_eq!(texts("1. **first item.** Next one.\nSend `why?` to them."), vec![("1. **first item.**", true), ("Next one.", true), ("Send `why?` to them.", true)]);
     }
 
     #[test]
