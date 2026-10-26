@@ -1525,9 +1525,9 @@ impl Worker {
             }
             if super::uia::foreground_process().0 != f.hwnd { return false; }
             input::ctrl(VK_A);
-            if input::copy_selection().is_some_and(|s| super::uia::same_text(&s, original)) {
+            if let Some(replacement) = input::copy_selection().and_then(|s| whatsapp_replacement(original, &s, final_text)) {
                 let selected_ms = started.elapsed().as_millis();
-                let result = input::paste_verified(final_text, || {
+                let result = input::paste_verified(&replacement, || {
                     self.uia.wait_for_text(&f.element, original, final_text, 1500)
                         .is_some_and(|now| super::uia::same_text(&now, final_text))
                 });
@@ -1538,6 +1538,39 @@ impl Worker {
         log(&format!("WhatsApp native selection did not match the draft after {} ms; no paste", started.elapsed().as_millis()));
         false
     }
+}
+
+/// WhatsApp's UIA text collapses consecutive paragraph breaks, whereas
+/// Ctrl+C preserves them. Match every non-newline character exactly and
+/// carry the clipboard's separators into the corrected text. Never just
+/// trim/collapse whitespace and paste the UIA draft: that loses blank lines.
+fn whatsapp_replacement(original: &str, selected: &str, corrected: &str) -> Option<String> {
+    fn parts(s: &str) -> (Vec<&str>, Vec<&str>) {
+        let (mut lines, mut breaks) = (Vec::new(), Vec::new());
+        let mut rest = s;
+        while let Some(at) = rest.find('\n') {
+            lines.push(&rest[..at]);
+            rest = &rest[at..];
+            let len = rest.bytes().take_while(|b| *b == b'\n').count();
+            breaks.push(&rest[..len]);
+            rest = &rest[len..];
+        }
+        lines.push(rest);
+        (lines, breaks)
+    }
+    let original = original.replace("\r\n", "\n");
+    let selected = selected.replace("\r\n", "\n");
+    let corrected = corrected.replace("\r\n", "\n");
+    let (before, _) = parts(&original);
+    let (actual, separators) = parts(&selected);
+    let (after, _) = parts(&corrected);
+    if before != actual || before.len() != after.len() { return None; }
+    let mut result = String::new();
+    for (i, line) in after.iter().enumerate() {
+        result.push_str(line);
+        if let Some(separator) = separators.get(i) { result.push_str(separator); }
+    }
+    Some(result)
 }
 
 /// Opening a review never waits for the model. The panel requests the
@@ -1776,6 +1809,24 @@ fn tray_icon_image() -> Icon {
 #[cfg(test)]
 mod tests {
     use super::{changed_blocks, changed_tail_start};
+
+    #[test]
+    fn whatsapp_apply_preserves_blank_paragraphs_from_native_selection() {
+        let original = "I recieved teh report yesterday.\nWe recieved teh photos today.";
+        let selected = "I recieved teh report yesterday.\r\n\r\nWe recieved teh photos today.";
+        let corrected = "I received the report yesterday.\nWe received the photos today.";
+        assert_eq!(super::whatsapp_replacement(original, selected, corrected).as_deref(),
+            Some("I received the report yesterday.\n\nWe received the photos today."));
+        assert_eq!(super::whatsapp_replacement(original, original, corrected).as_deref(), Some(corrected));
+    }
+
+    #[test]
+    fn whatsapp_apply_rejects_changed_words_spaces_and_paragraph_boundaries() {
+        for changed in ["Hello!\n\nNext.", "Hello. \n\nNext.", "Hello. Next.", "Hello.\n\nNext.\n"] {
+            assert_eq!(super::whatsapp_replacement("Hello.\nNext.", changed, "Hi.\nNext."), None);
+        }
+        assert_eq!(super::whatsapp_replacement("Hello.\nNext.", "Hello.\n\nNext.", "Hi. Next."), None);
+    }
 
     #[test]
     fn opening_review_never_calls_model_for_uncached_text() {
