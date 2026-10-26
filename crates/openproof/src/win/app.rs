@@ -1131,11 +1131,14 @@ impl Worker {
     /// it instead. Returns how, the field's new text, and whether the
     /// field's character offsets could be trusted.
     fn replace_in_field(&self, f: &Focused, current: &str, at: usize, old: &str, new: &str) -> Result<(String, String, bool), String> {
+        if !input::restore_keyboard_focus(f.hwnd, f.keyboard_hwnd) {
+            return Err("the original keyboard target could not be restored".into());
+        }
         let (range, by_offsets) = self.uia.find_range(&f.element, current, at, old)?;
         let found = if by_offsets { "" } else { "found by its text, " };
         let how = self.uia.select_checked(&f.element, &range, old)?;
-        if !input::restore_keyboard_focus(f.hwnd, f.keyboard_hwnd) {
-            return Err("the original keyboard target could not be restored".into());
+        if super::uia::foreground_process().0 != f.hwnd {
+            return Err("focus left the original app after selection".into());
         }
         if !super::uia::test_flaky()
             && let Err(e) = input::paste_text(new)
@@ -1144,7 +1147,7 @@ impl Worker {
         }
         let expected = format!("{}{new}{}", &current[..at], &current[at + old.len()..]);
         if let Some(now) = self.uia.wait_for_text(&f.element, current, &expected, if super::uia::test_flaky() { 0 } else { 1500 }) {
-            return if now == expected { Ok((format!("{found}{how}, pasted"), now, by_offsets)) }
+            return if super::uia::same_text(&now, &expected) { Ok((format!("{found}{how}, pasted"), now, by_offsets)) }
                 else { Err("the field changed unexpectedly; not retrying".into()) };
         }
         // Nothing changed: type it over the selection, once it is certain
@@ -1152,13 +1155,13 @@ impl Worker {
         if new.contains('\n') {
             return Err("the paste did not change the text".into());
         }
-        let how = self.uia.select_checked(&f.element, &range, old).map_err(|e| format!("the paste did not change the text, then {e}"))?;
         if !input::restore_keyboard_focus(f.hwnd, f.keyboard_hwnd) {
             return Err("the original keyboard target could not be restored".into());
         }
+        let how = self.uia.select_checked(&f.element, &range, old).map_err(|e| format!("the paste did not change the text, then {e}"))?;
         input::type_text(new);
         match self.uia.wait_for_text(&f.element, current, &expected, 1500) {
-            Some(now) if now == expected => Ok((format!("{found}{how}, typed"), now, by_offsets)),
+            Some(now) if super::uia::same_text(&now, &expected) => Ok((format!("{found}{how}, typed"), now, by_offsets)),
             _ => Err("neither pasting nor typing produced the expected text".into()),
         }
     }
@@ -1339,7 +1342,12 @@ impl Worker {
             log(&format!("ignored all {} suggestion(s) from the review in {app}", r.suggestions.len()));
         }
         if let Some(final_text) = output.final_text {
+            if output.accepted_at_ms != 0 {
+                log(&format!("review handoff in {app}: {} ms", input::now_ms().saturating_sub(output.accepted_at_ms)));
+            }
+            let started = Instant::now();
             let applied = self.apply(&source, &original, &final_text);
+            log(&format!("review apply in {app}: success={applied}, {} ms", started.elapsed().as_millis()));
             if !applied {
                 log(&format!("review: could not apply the accepted text in {app}"));
                 let anchor = match &source {
@@ -1348,12 +1356,6 @@ impl Worker {
                 };
                 badge::show(BadgeState::Error, anchor);
                 return;
-            }
-            if let Source::Field(f) = &source
-                && final_text != original
-                && self.uia.wait_for_change(&f.element, &original, 1500).is_none()
-            {
-                log(&format!("review: the text in {} did not change", f.process));
             }
             // The new sentences are the model's own proofreading, or what the
             // user chose from it: don't check them again (and reload) at once.
@@ -1395,6 +1397,9 @@ impl Worker {
                 {
                     log("review: focus or draft changed; leaving the field untouched");
                     return false;
+                }
+                if f.process == "whatsapp.root" {
+                    return self.apply_whatsapp(f, original, final_text);
                 }
                 if f.text_pattern {
                     let blocks = changed_blocks(original, final_text);
@@ -1505,6 +1510,33 @@ impl Worker {
                 input::paste_text(final_text).is_ok()
             }
         }
+    }
+
+    /// WhatsApp's composition WebView can report a UIA selection without
+    /// routing keyboard input to it. Use the native selection and verify its
+    /// contents before one whole-message paste, preserving all plain-text
+    /// formatting and avoiding a separate timeout for every sentence.
+    fn apply_whatsapp(&self, f: &Focused, original: &str, final_text: &str) -> bool {
+        let started = Instant::now();
+        for attempt in 0..2 {
+            if attempt > 0 {
+                self.uia.focus(&f.element);
+                if !input::restore_keyboard_focus(f.hwnd, f.keyboard_hwnd) { return false; }
+            }
+            if super::uia::foreground_process().0 != f.hwnd { return false; }
+            input::ctrl(VK_A);
+            if input::copy_selection().is_some_and(|s| super::uia::same_text(&s, original)) {
+                let selected_ms = started.elapsed().as_millis();
+                let result = input::paste_verified(final_text, || {
+                    self.uia.wait_for_text(&f.element, original, final_text, 1500)
+                        .is_some_and(|now| super::uia::same_text(&now, final_text))
+                });
+                log(&format!("WhatsApp native apply: selection={selected_ms} ms, total={} ms, result={result:?}", started.elapsed().as_millis()));
+                return result.is_ok();
+            }
+        }
+        log(&format!("WhatsApp native selection did not match the draft after {} ms; no paste", started.elapsed().as_millis()));
+        false
     }
 }
 

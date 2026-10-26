@@ -326,18 +326,29 @@ impl Uia {
         let deadline = Instant::now() + Duration::from_millis(ms);
         let mut changed = None;
         loop {
-            if let Some(now) = self.read_focused().filter(|n| self.same_element(&n.element, element)) {
-                if now.text == expected {
-                    return Some(now.text);
+            // Read the known editor directly. Rediscovering foreground focus
+            // on every poll traverses WhatsApp's hidden WebView unnecessarily.
+            if let Some(now) = self.element_text(element) {
+                if same_text(&now, expected) {
+                    return Some(now);
                 }
-                if now.text != before {
-                    changed = Some(now.text);
+                if !same_text(&now, before) {
+                    changed = Some(now);
                 }
             }
             if Instant::now() > deadline {
                 return changed;
             }
             std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    pub fn element_text(&self, element: &IUIAutomationElement) -> Option<String> {
+        unsafe {
+            if let Ok(tp) = element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) {
+                return tp.DocumentRange().and_then(|r| r.GetText(MAX_CHARS)).ok().map(|t| t.to_string());
+            }
+            element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).ok()?.CurrentValue().ok().map(|t| t.to_string())
         }
     }
 
@@ -525,6 +536,23 @@ impl Uia {
         unsafe {
             let _ = element.SetFocus();
         }
+    }
+}
+
+/// Windows clipboard and UIA may expose the same line break differently.
+/// Do not trim or collapse spaces: real user edits must still be detected.
+pub fn same_text(left: &str, right: &str) -> bool {
+    left == right || left.replace("\r\n", "\n") == right.replace("\r\n", "\n")
+}
+
+#[cfg(test)]
+mod text_tests {
+    #[test]
+    fn line_endings_match_but_actual_edits_do_not() {
+        assert!(super::same_text("Hello.\r\nNext.", "Hello.\nNext."));
+        assert!(!super::same_text("Hello. ", "Hello."));
+        assert!(!super::same_text("Hello", "Hello."));
+        assert!(!super::same_text("Hello.\nNext.", "Hello. Next."));
     }
 }
 

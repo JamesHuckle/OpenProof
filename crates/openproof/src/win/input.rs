@@ -402,6 +402,88 @@ pub fn paste_text(text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Keep the paste payload available until the editor acknowledges it,
+/// rather than restoring the old clipboard after an arbitrary delay.
+pub fn paste_verified(text: &str, confirm: impl FnOnce() -> bool) -> Result<(), String> {
+    let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+    paste_transaction(&mut cb, text, |_| {
+        let inputs = [key(VK_CONTROL, false), key(VK_V, false), key(VK_V, true), key(VK_CONTROL, true)];
+        let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+        if sent != inputs.len() as u32 {
+            return Err("Windows rejected the paste keystroke".into());
+        }
+        if confirm() { Ok(()) } else { Err("the editor did not confirm the accepted text".into()) }
+    })
+}
+
+trait PasteClipboard {
+    fn read(&mut self) -> Option<String>;
+    fn write(&mut self, text: &str) -> Result<(), String>;
+    fn clear(&mut self);
+}
+
+impl PasteClipboard for arboard::Clipboard {
+    fn read(&mut self) -> Option<String> { self.get_text().ok() }
+    fn write(&mut self, text: &str) -> Result<(), String> { self.set_text(text.to_owned()).map_err(|e| e.to_string()) }
+    fn clear(&mut self) { let _ = arboard::Clipboard::clear(self); }
+}
+
+fn paste_transaction<C: PasteClipboard, T>(cb: &mut C, text: &str, consume: impl FnOnce(&mut C) -> Result<T, String>) -> Result<T, String> {
+    let previous = cb.read();
+    cb.write(text)?;
+    let result = consume(cb);
+    // Preserve a new clipboard value copied by the user during the paste.
+    if cb.read().as_deref() == Some(text) {
+        if let Some(previous) = previous { let _ = cb.write(&previous); } else { cb.clear(); }
+    }
+    result
+}
+
+#[cfg(test)]
+mod paste_tests {
+    use super::*;
+    #[derive(Default)]
+    struct Clipboard { text: Option<String>, writes: Vec<String> }
+    impl PasteClipboard for Clipboard {
+        fn read(&mut self) -> Option<String> { self.text.clone() }
+        fn write(&mut self, text: &str) -> Result<(), String> {
+            self.text = Some(text.into()); self.writes.push(text.into()); Ok(())
+        }
+        fn clear(&mut self) { self.text = None; }
+    }
+
+    #[test]
+    fn delayed_editor_consumes_first_paste_before_clipboard_restoration() {
+        let mut cb = Clipboard { text: Some("previous clipboard".into()), ..Default::default() };
+        let mut draft = "I recieved it.".to_string();
+        paste_transaction(&mut cb, "I received it.", |cb| {
+            // Reproduce a WebView that reads after the old 250 ms deadline.
+            std::thread::sleep(Duration::from_millis(350));
+            draft = cb.read().unwrap();
+            assert_eq!(draft, "I received it.");
+            Ok(())
+        }).unwrap();
+        assert_eq!(cb.read().as_deref(), Some("previous clipboard"));
+        assert_eq!(cb.writes, ["I received it.", "previous clipboard"]);
+    }
+
+    #[test]
+    fn failed_paste_restores_clipboard_without_retrying() {
+        let mut cb = Clipboard::default();
+        let result: Result<(), String> = paste_transaction(&mut cb, "corrected", |_| Err("no change".into()));
+        assert!(result.is_err());
+        assert_eq!(cb.read(), None);
+        assert_eq!(cb.writes, ["corrected"]);
+    }
+
+    #[test]
+    fn concurrent_user_copy_is_preserved() {
+        let mut cb = Clipboard::default();
+        paste_transaction(&mut cb, "corrected", |cb| cb.write("user copied this")).unwrap();
+        assert_eq!(cb.read().as_deref(), Some("user copied this"));
+    }
+}
+
 /// Copies the selection (or, with nothing selected, the whole field) via
 /// the clipboard, for apps UI Automation can't read. Restores the clipboard.
 pub fn copy_selection_or_all() -> Option<(String, bool)> {

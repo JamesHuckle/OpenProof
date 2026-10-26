@@ -119,6 +119,9 @@ enum Proofing {
 
 #[derive(Serialize, Deserialize, Default, Debug)]
 pub struct ReviewOutput {
+    /// Measures panel shutdown / queue delay separately from editing.
+    #[serde(default)]
+    pub accepted_at_ms: u64,
     /// New text for the field, if anything changed.
     pub final_text: Option<String>,
     pub ignored: Vec<String>,
@@ -444,6 +447,7 @@ impl App {
         }
         self.finished = true;
         let mut out = self.output.lock().unwrap();
+        out.accepted_at_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
         out.final_text = final_text.filter(|t| *t != self.input.result.text);
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
