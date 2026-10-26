@@ -1428,6 +1428,11 @@ impl Worker {
                     }
                 }
                 // WebView2 can return success from SetValue without editing.
+                // A failed replacement may still have changed part of the
+                // field. Never overwrite that (or intervening user typing).
+                if self.read_same(&f.element).is_none_or(|now| now.text != original) {
+                    return false;
+                }
                 if self.uia.set_value(&f.element, final_text).is_ok()
                     && self.uia.wait_for_text(&f.element, original, final_text, 500).as_deref() == Some(final_text)
                 {
