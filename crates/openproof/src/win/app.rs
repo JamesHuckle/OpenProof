@@ -1466,6 +1466,9 @@ impl Worker {
                     return false;
                 }
                 let Some(now) = self.read_same(&f.element) else { return false };
+                if f.process == "whatsapp.root" && super::uia::same_text(&now.text, original) {
+                    return self.apply_whatsapp(f, original, final_text);
+                }
                 let Some(at) = now.text.find(original) else { return false };
                 self.replace_in_field(f, &now.text, at, original, final_text).is_ok()
             }
