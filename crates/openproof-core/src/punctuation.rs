@@ -105,4 +105,25 @@ mod tests {
             assert_eq!(correction(before, model, true), expected);
         }
     }
+
+    #[test]
+    #[ignore = "uses the configured hosted model and GEMINI_API_KEY"]
+    fn punctuation_live_model_cold_rechecks() {
+        let original = "Thanks for the update.\nThanks for the update\nI will see you tomorrow.\nI will see you tomorrow\nAre you coming tomorrow?\nThat sounds great!\nI have recieved the report.\nI have recieved the report\nWe can meet at 3pm.\nWe can meet at 3pm\nI will bring the coffee. See you there.\nI will bring the coffee. See you there";
+        let expected = original.replace("recieved", "received");
+        let mut text = original.to_string();
+        for round in 0..3 {
+            let engine = Engine::from_config(Config::default(), Paths { root: std::env::temp_dir().join(format!("openproof-punctuation-live-{}-{round}", std::process::id())) });
+            let req = CheckRequest { app: "whatsapp.root".into(), ..CheckRequest::new(&text) };
+            let result = engine.check(&req);
+            assert!(result.model_error.is_none(), "{:?}", result.model_error);
+            assert_eq!(result.corrected, expected, "live model round {round}");
+            if round > 0 { assert!(result.suggestions.is_empty(), "{:?}", result.suggestions); }
+            text = engine.accept(&req, &result, &result.suggestions);
+            assert_eq!(text, expected);
+            let proof = engine.proofread(&CheckRequest { text: text.clone(), ..req }, "");
+            assert!(proof.model_error.is_none(), "{:?}", proof.model_error);
+            assert!(proof.chunks.iter().all(|c| c.original == c.proposed));
+        }
+    }
 }
