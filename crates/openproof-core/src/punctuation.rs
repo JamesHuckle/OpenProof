@@ -106,6 +106,24 @@ mod tests {
         }
     }
 
+    struct GarbledModel;
+    impl Llm for GarbledModel {
+        fn complete(&self, _: &str, _: &str, _: u32) -> Result<String, String> {
+            Ok("I'm going to the shop later. Do you want me to buy anything".into())
+        }
+        fn describe(&self) -> String { "garbled".into() }
+    }
+
+    #[test]
+    fn punctuation_clarity_suggestions_preserve_existing_full_stop() {
+        let e = Engine::with_llm(Config::default(), Paths { root: std::env::temp_dir().join("openproof-punctuation-clarity") }, Some(Arc::new(GarbledModel)));
+        let req = CheckRequest { app: "whatsapp.root".into(), ..CheckRequest::new("me going shop later maybe you want thing from it buy.") };
+        let result = e.check(&req);
+        let clarity = result.suggestions.iter().find(|s| s.category == crate::Category::Clarity).expect("a genuine clarity suggestion");
+        assert!(clarity.replacements[0].ends_with('.'));
+        assert!(e.proofread(&req, "").chunks[0].proposed.ends_with('.'));
+    }
+
     #[test]
     #[ignore = "uses the configured hosted model and GEMINI_API_KEY"]
     fn punctuation_live_model_cold_rechecks() {

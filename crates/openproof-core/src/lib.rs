@@ -544,8 +544,9 @@ impl Engine {
                                         if protected.iter().filter(|p| text::overlaps(&sentence.range, p)).all(|p| rewrite.contains(&text[p.clone()]))
                                             && keep.iter().all(|w| rewrite.contains(w.as_str())) =>
                                     {
+                                        let rewrite = punctuation::correction(s, &rewrite, fix_style.optional_full_stop);
                                         let s = Suggestion::new(text, sentence.range.clone(), vec![rewrite], message_for(Category::Clarity).into(), Category::Clarity, Source::Model);
-                                        if !ignored.contains(&s.id) && !rejects(&s.original, &s.replacements[0]) {
+                                        if s.original != s.replacements[0] && !ignored.contains(&s.id) && !rejects(&s.original, &s.replacements[0]) {
                                             clarity_suggestions.push(s);
                                         }
                                     }
