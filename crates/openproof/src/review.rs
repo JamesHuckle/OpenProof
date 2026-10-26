@@ -29,8 +29,8 @@ pub struct ReviewInput {
     pub pos: Option<[f32; 2]>,
     pub target_hwnd: isize,
     pub port: u16,
-    /// Open on the Proofread tab (chunk-level highlighting is on).
-    #[serde(default)]
+    /// Open on the Proofread tab by default, regardless of highlighting mode.
+    #[serde(default = "default_proofread_first")]
     pub proofread_first: bool,
     /// Words per passage on the Proofread tab.
     #[serde(default = "default_chunk_words")]
@@ -42,6 +42,10 @@ pub struct ReviewInput {
     /// the badge: rephrase); it shows in the instruction box for Redo.
     #[serde(default)]
     pub instruction: Option<String>,
+}
+
+fn default_proofread_first() -> bool {
+    true
 }
 
 fn default_chunk_words() -> usize {

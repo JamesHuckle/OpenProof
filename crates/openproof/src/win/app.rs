@@ -1279,7 +1279,7 @@ impl Worker {
             pos: None,
             target_hwnd: hwnd.0 as isize,
             port: self.port,
-            proofread_first: cfg.chunk_mode() || instruction.is_some(),
+            proofread_first: true,
             chunk_words: cfg.chunk_words,
             passages: self.passages.clone().filter(|p| p.text == result.text && instruction.is_none()),
             instruction,
