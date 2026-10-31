@@ -24,7 +24,7 @@ fn chat(agent: &ureq::Agent, url: &str, api_key: Option<&str>, body: &Value, met
     let status = resp.status();
     let v: Value = resp.body_mut().read_json().map_err(|e| format!("bad response ({status}): {e}"))?;
     if !status.is_success() {
-        return Err(format!("model error {status}: {v}"));
+        return Err(format!("model error {status}: {}", error_message(&v)));
     }
     if let Some(meter) = meter {
         // Gemini leaves thinking out of completion_tokens and counts it only
@@ -40,7 +40,14 @@ fn chat(agent: &ureq::Agent, url: &str, api_key: Option<&str>, body: &Value, met
         .ok_or_else(|| format!("no content in response: {v}"))
 }
 
-/// A remote OpenAI-compatible endpoint (OpenAI, Gemini, Ollama, LM Studio, a home server).
+/// The readable part of an error body: `error.message`, which Gemini wraps
+/// in a list (a spent cap reads "Your project has exceeded its monthly
+/// spending cap..."), or the whole body when there is none.
+fn error_message(v: &Value) -> String {
+    let body = if v.is_array() { &v[0] } else { v };
+    body["error"]["message"].as_str().map_or_else(|| v.to_string(), |m| m.trim().to_string())
+}
+
 pub struct RemoteLlm {
     pub base_url: String,
     pub model: String,
@@ -159,3 +166,18 @@ impl RemoteLlm {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_message_reads_gemini_and_openai_bodies() {
+        let gemini = json!([{"error": {"code": 429, "message": "Your project has exceeded its monthly spending cap. ", "status": "RESOURCE_EXHAUSTED"}}]);
+        assert_eq!(error_message(&gemini), "Your project has exceeded its monthly spending cap.");
+        let openai = json!({"error": {"message": "Unsupported value: 'reasoning_effort'"}});
+        assert_eq!(error_message(&openai), "Unsupported value: 'reasoning_effort'");
+        assert_eq!(error_message(&json!({"detail": "x"})), r#"{"detail":"x"}"#);
+    }
+}
+
