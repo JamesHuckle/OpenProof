@@ -402,17 +402,34 @@ pub fn paste_text(text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Why `paste_verified` failed.
+#[derive(Debug)]
+pub enum PasteError {
+    /// The clipboard could not be opened or written.
+    Clipboard(String),
+    /// Windows rejected the Ctrl+V keystroke.
+    Blocked,
+    /// The editor did not show the pasted text in time.
+    NotShown,
+}
+
+impl From<String> for PasteError {
+    fn from(e: String) -> Self {
+        PasteError::Clipboard(e)
+    }
+}
+
 /// Keep the paste payload available until the editor acknowledges it,
 /// rather than restoring the old clipboard after an arbitrary delay.
-pub fn paste_verified(text: &str, confirm: impl FnOnce() -> bool) -> Result<(), String> {
-    let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+pub fn paste_verified(text: &str, confirm: impl FnOnce() -> bool) -> Result<(), PasteError> {
+    let mut cb = arboard::Clipboard::new().map_err(|e| PasteError::Clipboard(e.to_string()))?;
     paste_transaction(&mut cb, text, |_| {
         let inputs = [key(VK_CONTROL, false), key(VK_V, false), key(VK_V, true), key(VK_CONTROL, true)];
         let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
         if sent != inputs.len() as u32 {
-            return Err("Windows rejected the paste keystroke".into());
+            return Err(PasteError::Blocked);
         }
-        if confirm() { Ok(()) } else { Err("the editor did not confirm the accepted text".into()) }
+        if confirm() { Ok(()) } else { Err(PasteError::NotShown) }
     })
 }
 
@@ -428,7 +445,7 @@ impl PasteClipboard for arboard::Clipboard {
     fn clear(&mut self) { let _ = arboard::Clipboard::clear(self); }
 }
 
-fn paste_transaction<C: PasteClipboard, T>(cb: &mut C, text: &str, consume: impl FnOnce(&mut C) -> Result<T, String>) -> Result<T, String> {
+fn paste_transaction<C: PasteClipboard, T, E: From<String>>(cb: &mut C, text: &str, consume: impl FnOnce(&mut C) -> Result<T, E>) -> Result<T, E> {
     let previous = cb.read();
     cb.write(text)?;
     let result = consume(cb);
@@ -461,7 +478,7 @@ mod paste_tests {
             std::thread::sleep(Duration::from_millis(350));
             draft = cb.read().unwrap();
             assert_eq!(draft, "I received it.");
-            Ok(())
+            Ok::<(), String>(())
         }).unwrap();
         assert_eq!(cb.read().as_deref(), Some("previous clipboard"));
         assert_eq!(cb.writes, ["I received it.", "previous clipboard"]);

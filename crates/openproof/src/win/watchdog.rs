@@ -5,6 +5,7 @@
 //! leaving it on screen doing nothing.
 
 use std::collections::VecDeque;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -30,11 +31,54 @@ pub struct Beat {
     name: &'static str,
     at: AtomicU64,
     in_model: AtomicBool,
+    /// What the thread is doing now (see `step`), and whether the user is
+    /// waiting for it (they clicked Apply or Accept).
+    doing: Mutex<Option<(String, bool)>>,
+}
+
+/// Clears a `Beat::step` label when the step ends, putting back the one
+/// it replaced.
+pub struct Step<'a> {
+    beat: &'a Beat,
+    previous: Option<(String, bool)>,
+}
+
+impl Drop for Step<'_> {
+    fn drop(&mut self) {
+        *self.beat.doing.lock().unwrap() = self.previous.take();
+        self.beat.beat();
+    }
 }
 
 impl Beat {
     const fn new(name: &'static str) -> Self {
-        Self { name, at: AtomicU64::new(0), in_model: AtomicBool::new(false) }
+        Self { name, at: AtomicU64::new(0), in_model: AtomicBool::new(false), doing: Mutex::new(None) }
+    }
+
+    /// Names what the thread is about to do, so a hang says where it
+    /// happened ("applying the review in WhatsApp: pasting"). `for_user`:
+    /// the user is waiting for it, so a restart tells them it failed.
+    pub fn step(&self, what: impl Into<String>, for_user: bool) -> Step<'_> {
+        let what = what.into();
+        let mut doing = self.doing.lock().unwrap();
+        let for_user = for_user || doing.as_ref().is_some_and(|(_, u)| *u);
+        let previous = doing.replace((what, for_user));
+        drop(doing);
+        self.beat();
+        Step { beat: self, previous }
+    }
+
+    /// Renames the current step, keeping it open ("…: pasting").
+    pub fn now(&self, what: impl Into<String>) {
+        if let Some((label, _)) = self.doing.lock().unwrap().as_mut() {
+            *label = what.into();
+        }
+        self.beat();
+    }
+
+    /// What the thread is doing, and whether the user waits for it.
+    pub fn doing(&self) -> Option<(String, bool)> {
+        self.doing.lock().unwrap().clone()
     }
 
     /// The thread is alive and about to do something quick.
@@ -68,6 +112,9 @@ impl Beat {
 
 /// The worker: follows focus and runs checks.
 pub static WORKER: Beat = Beat::new("checker");
+/// User actions (a click on the badge, Accept, Apply, the shortcut) sent to
+/// the worker but not yet started. Lost if the worker is stuck.
+pub static USER_JOBS: AtomicU64 = AtomicU64::new(0);
 /// The tracker: keeps the badge and underlines on their field.
 pub static TRACKER: Beat = Beat::new("tracker");
 
@@ -91,7 +138,12 @@ impl Monitor {
             TRACKER.beat();
         }
         self.last = now;
-        [&WORKER, &TRACKER].iter().find_map(|b| b.stuck_for(now).map(|ms| format!("the {} has not responded for {} s", b.name, ms / 1000)))
+        [&WORKER, &TRACKER].iter().find_map(|b| {
+            b.stuck_for(now).map(|ms| {
+                let doing = b.doing().map_or(String::new(), |(what, _)| format!(" while {what}"));
+                format!("the {} has not responded for {} s{doing}", b.name, ms / 1000)
+            })
+        })
     }
 }
 
@@ -119,5 +171,29 @@ pub fn supervise(log: fn(&str)) -> Result<(), String> {
         }
         let wait = if restarts.len() > BURST_RESTARTS { Duration::from_secs(60) } else { Duration::from_secs(2) };
         std::thread::sleep(wait);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn steps_say_what_a_stuck_thread_was_doing() {
+        let beat = Beat::new("checker");
+        assert_eq!(beat.doing(), None);
+        {
+            let _apply = beat.step("applying your change in WhatsApp", true);
+            beat.now("applying your change in WhatsApp: pasting");
+            {
+                // A step inside a user's action is still theirs.
+                let _inner = beat.step("reading the text box", false);
+                assert_eq!(beat.doing(), Some(("reading the text box".into(), true)));
+            }
+            assert_eq!(beat.doing(), Some(("applying your change in WhatsApp: pasting".into(), true)));
+        }
+        assert_eq!(beat.doing(), None);
+        let _tick = beat.step("following the focused text box", false);
+        assert_eq!(beat.doing(), Some(("following the focused text box".into(), false)));
     }
 }

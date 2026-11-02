@@ -1,6 +1,7 @@
 //! The small round indicator at the corner of the field you are typing in:
 //! grey while checking, green when clean, red with a count when there are
-//! suggestions. It never takes focus; clicking it opens the review, and
+//! suggestions, orange "!" when something failed (hover it to read why).
+//! It never takes focus; clicking it opens the review, and
 //! right-clicking it rephrases the whole text.
 //! It is see-through until the mouse is on it, and can be dragged anywhere.
 //! Each app remembers its own spot, kept relative to the nearest corner of
@@ -272,6 +273,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     let _ = TrackMouseEvent(&mut tme);
                 }
                 redraw(hwnd);
+                // The "!" badge: say again what went wrong.
+                if current() == BadgeState::Error {
+                    super::notice::show_last(*DRAWN.lock().unwrap());
+                }
             }
             drag_step(hwnd);
             LRESULT(0)

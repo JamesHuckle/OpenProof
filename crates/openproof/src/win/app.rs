@@ -24,6 +24,7 @@ use windows::core::w;
 
 use super::badge::{self, BadgeState};
 use super::input;
+use super::notice;
 use super::underline::{self, Spot};
 use super::uia::{Focused, Uia, Unreadable};
 use super::watchdog;
@@ -46,6 +47,34 @@ enum Job {
     Card(Event),
     /// The badge was right-clicked: rephrase the whole text.
     Rephrase,
+}
+
+impl Job {
+    /// Something the user clicked or pressed and is waiting for.
+    fn user_waits(&self) -> bool {
+        self.user_label().is_some()
+    }
+
+    /// What the worker is doing for the user while it handles this job.
+    fn user_label(&self) -> Option<&'static str> {
+        match self {
+            Job::Manual => Some("checking the text you asked for"),
+            Job::Review => Some("opening the review"),
+            Job::Rephrase => Some("opening the rephrase"),
+            Job::ReviewClosed => Some("finishing the review"),
+            Job::Card(_) => Some("acting on your click on a suggestion"),
+            Job::Passages(_) | Job::SetAuto(_) | Job::ReloadConfig => None,
+        }
+    }
+}
+
+/// Sends a job to the worker, counting the ones the user waits for (so a
+/// restart while they are queued can say they were not done).
+fn send(tx: &mpsc::Sender<Job>, job: Job) {
+    if job.user_waits() {
+        watchdog::USER_JOBS.fetch_add(1, Ordering::Relaxed);
+    }
+    let _ = tx.send(job);
 }
 
 /// Where checked text came from, so fixes go back to the same place.
@@ -160,12 +189,14 @@ fn run_inner() -> Result<(), String> {
 
     // UI thread: badge window, tray icon and shortcut.
     badge::create(paths.root.join("badge-position.txt")).map_err(|e| e.to_string())?;
+    notice::create().map_err(|e| e.to_string())?;
+    show_restart_notice(&paths.root.join(RESTART_NOTICE));
     underline::create().map_err(|e| e.to_string())?;
     underline::set_hover_mode(config.hover_cards());
     {
         let tx = tx.clone();
         super::cardhost::on_event(move |ev| {
-            let _ = tx.send(Job::Card(ev));
+            send(&tx, Job::Card(ev));
         });
     }
     let hotkeys = GlobalHotKeyManager::new().map_err(|e| e.to_string())?;
@@ -249,12 +280,12 @@ fn run_inner() -> Result<(), String> {
             underline::poll_hover();
             while let Ok(ev) = GlobalHotKeyEvent::receiver().try_recv() {
                 if ev.id == hotkey.id() && ev.state == HotKeyState::Pressed {
-                    let _ = tx.send(Job::Manual);
+                    send(&tx, Job::Manual);
                 }
             }
             while let Ok(ev) = MenuEvent::receiver().try_recv() {
                 if ev.id == check_now.id() {
-                    let _ = tx.send(Job::Manual);
+                    send(&tx, Job::Manual);
                 } else if ev.id == auto_item.id() {
                     let on = auto_item.is_checked();
                     let _ = tx.send(Job::SetAuto(on));
@@ -305,10 +336,10 @@ fn run_inner() -> Result<(), String> {
             }
             while tray_icon::TrayIconEvent::receiver().try_recv().is_ok() {}
             if badge::CLICKED.swap(false, Ordering::Relaxed) {
-                let _ = tx.send(Job::Review);
+                send(&tx, Job::Review);
             }
             if badge::RIGHT_CLICKED.swap(false, Ordering::Relaxed) {
-                let _ = tx.send(Job::Rephrase);
+                send(&tx, Job::Rephrase);
             }
             // Pick up edits to config.toml (styles, dialect), the dictionary
             // and the style memory without a restart.
@@ -327,9 +358,33 @@ fn run_inner() -> Result<(), String> {
     if let Some(why) = restart {
         drop(_tray); // or its icon lingers in the tray
         log(&format!("{why}; restarting OpenProof"));
+        // Tell the user, after the restart, when it lost something they did.
+        let queued = watchdog::USER_JOBS.load(Ordering::Relaxed) > 0;
+        let body = match watchdog::WORKER.doing() {
+            Some((what, true)) => Some(format!("It froze while {what}. The change may not have been made. Check the text, then try again.")),
+            _ if queued => Some("It was busy and did not act on your last click. Try again.".to_string()),
+            _ => None,
+        };
+        if let Some(body) = body {
+            let _ = std::fs::write(paths.root.join(RESTART_NOTICE), format!("OpenProof stopped responding and restarted\n{body}"));
+        }
         std::process::exit(watchdog::EXIT_RESTART);
     }
     Ok(())
+}
+
+/// A message for the user that the next start shows (see `run_inner`).
+const RESTART_NOTICE: &str = "restart-notice.txt";
+
+/// Shows (once) the message an earlier copy left when it restarted.
+fn show_restart_notice(path: &std::path::Path) {
+    let fresh = std::fs::metadata(path).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e < Duration::from_secs(120)));
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let _ = std::fs::remove_file(path);
+    if fresh && let Some((title, body)) = text.split_once('\n') {
+        log(&format!("told the user: {title}: {body}"));
+        notice::show(title, body, RECT::default());
+    }
 }
 
 const RUN_KEY: windows::core::PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
@@ -447,7 +502,12 @@ impl Worker {
 
     /// Checks text, letting the watchdog know a model call may take a while.
     fn check(&self, req: &CheckRequest) -> CheckResult {
-        watchdog::WORKER.in_model(|| self.engine.check(req))
+        let r = watchdog::WORKER.in_model(|| self.engine.check(req));
+        if let Some(e) = &r.model_error {
+            // Shown when the mouse is on the "!" badge.
+            notice::remember("OpenProof could not check the text", e);
+        }
+        r
     }
 
     /// After a panic (the panic hook has logged it): start afresh from
@@ -485,8 +545,17 @@ impl Worker {
                 break;
             }
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job {
-                Ok(job) => self.handle(job),
-                Err(_) => self.tick(),
+                Ok(job) => {
+                    let _step = job.user_label().map(|label| {
+                        let _ = watchdog::USER_JOBS.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+                        watchdog::WORKER.step(label, true)
+                    });
+                    self.handle(job)
+                }
+                Err(_) => {
+                    let _step = watchdog::WORKER.step("following the focused text box", false);
+                    self.tick()
+                }
             }));
             if outcome.is_err() {
                 self.recover();
@@ -1017,13 +1086,17 @@ impl Worker {
                 Some((s, text)) => (s, Some(text)),
                 None => {
                     log(&format!("card: the suggestion behind {id} is gone from {}; nothing done", f.process));
+                    tell("This suggestion is out of date", "The text changed after the check, so nothing was changed. OpenProof is checking the text again.", f.rect);
                     self.recheck_field();
                     return;
                 }
             },
         };
         match ev {
-            Event::Accept { .. } => self.accept_one(&s, base),
+            Event::Accept { .. } => {
+                let _step = watchdog::WORKER.step(format!("accepting a fix in {}", app_name(&f.process)), true);
+                self.accept_one(&s, base)
+            }
             Event::Ignore { .. } => {
                 let _ = self.engine.ignore(&id);
             }
@@ -1047,8 +1120,13 @@ impl Worker {
             self.engine.accept(&req, result, inside)
         };
         let (f, original) = (f.clone(), result.text.clone());
+        let _step = watchdog::WORKER.step(format!("accepting a passage in {}", app_name(&f.process)), true);
         input::restore_focus(f.hwnd);
-        self.apply(&Source::Field(f.clone()), &original, &final_text);
+        if let Err(why) = self.apply(&Source::Field(f.clone()), &original, &final_text) {
+            log(&format!("accept: the passage failed in {}: {why}", f.process));
+            tell("The fix was not applied", &why, f.rect);
+            return;
+        }
         // Apps apply a paste a moment later; re-check what is really there.
         let changed = self.uia.wait_for_change(&f.element, &original, 1500).is_some();
         log(&format!("accepted a passage of {} change(s) in {} ({} bytes){}", inside.len(), f.process, chunk.original.len(), if changed { "" } else { "; the text did not change" }));
@@ -1081,7 +1159,7 @@ impl Worker {
         // sentence since the check.
         let Some(at) = locate(&text, &current, sentence.clone()) else {
             log(&format!("accept: the sentence changed in {}; nothing done", f.process));
-            badge::show(BadgeState::Error, f.rect);
+            tell("The fix was not applied", "The sentence changed after OpenProof checked it, so nothing was changed. OpenProof is checking it again.", f.rect);
             return;
         };
         let (start, end) = (at + s.start - sentence.start, at + s.end - sentence.start);
@@ -1089,6 +1167,7 @@ impl Worker {
         if !f.text_pattern {
             if let Err(e) = self.uia.set_value(&f.element, &expected) {
                 log(&format!("SetValue failed in {}: {e}", f.process));
+                tell("The fix was not applied", &format!("{} did not let OpenProof change the text. Nothing was changed.", app_name(&f.process)), f.rect);
             }
             return;
         }
@@ -1120,7 +1199,7 @@ impl Worker {
             }
             Err(e) => {
                 log(&format!("accept: FAILED in {}: {e}", f.process));
-                badge::show(BadgeState::Error, f.rect);
+                tell("The fix was not applied", &e, f.rect);
             }
         }
     }
@@ -1129,17 +1208,29 @@ impl Worker {
     /// text now), with `new`, and makes sure the field really changed:
     /// selects it (checked), pastes, and if the paste does not land types
     /// it instead. Returns how, the field's new text, and whether the
-    /// field's character offsets could be trusted.
+    /// field's character offsets could be trusted. An error is a sentence
+    /// for the user (the details go to the log).
     fn replace_in_field(&self, f: &Focused, current: &str, at: usize, old: &str, new: &str) -> Result<(String, String, bool), String> {
+        let app = app_name(&f.process);
+        let lost_focus = || format!("The cursor is no longer in {app}'s text box, so nothing was changed. Click in it, then try again.");
         if !input::restore_keyboard_focus(f.hwnd, f.keyboard_hwnd) {
-            return Err("the original keyboard target could not be restored".into());
+            return Err(lost_focus());
         }
-        let (range, by_offsets) = self.uia.find_range(&f.element, current, at, old)?;
+        watchdog::WORKER.now(format!("changing the text in {app}: finding the words"));
+        let (range, by_offsets) = self.uia.find_range(&f.element, current, at, old).map_err(|e| {
+            log(&format!("replace: could not find {old:?} in {}: {e}", f.process));
+            format!("OpenProof could not find the words in {app}'s text box, so nothing was changed.")
+        })?;
         let found = if by_offsets { "" } else { "found by its text, " };
-        let how = self.uia.select_checked(&f.element, &range, old)?;
+        watchdog::WORKER.now(format!("changing the text in {app}: selecting the words"));
+        let how = self.uia.select_checked(&f.element, &range, old).map_err(|e| {
+            log(&format!("replace: could not select {old:?} in {}: {e}", f.process));
+            format!("{app} did not let OpenProof select the words, so nothing was changed.")
+        })?;
         if super::uia::foreground_process().0 != f.hwnd {
-            return Err("focus left the original app after selection".into());
+            return Err(format!("{app} was no longer in front after OpenProof selected the words, so nothing was changed."));
         }
+        watchdog::WORKER.now(format!("changing the text in {app}: pasting"));
         if !super::uia::test_flaky()
             && let Err(e) = input::paste_text(new)
         {
@@ -1147,22 +1238,31 @@ impl Worker {
         }
         let expected = format!("{}{new}{}", &current[..at], &current[at + old.len()..]);
         if let Some(now) = self.uia.wait_for_text(&f.element, current, &expected, if super::uia::test_flaky() { 0 } else { 1500 }) {
-            return if super::uia::same_text(&now, &expected) { Ok((format!("{found}{how}, pasted"), now, by_offsets)) }
-                else { Err("the field changed unexpectedly; not retrying".into()) };
+            return if super::uia::same_text(&now, &expected) {
+                Ok((format!("{found}{how}, pasted"), now, by_offsets))
+            } else {
+                log(&format!("replace: after the paste {} holds {:?}", f.process, now.chars().take(200).collect::<String>()));
+                Err(format!("The text in {app} changed in an unexpected way after the paste. Check it."))
+            };
         }
         // Nothing changed: type it over the selection, once it is certain
         // the words are still there and selected (never twice).
+        let refused = format!("{app} did not accept the paste, so nothing was changed.");
         if new.contains('\n') {
-            return Err("the paste did not change the text".into());
+            return Err(refused);
         }
         if !input::restore_keyboard_focus(f.hwnd, f.keyboard_hwnd) {
-            return Err("the original keyboard target could not be restored".into());
+            return Err(lost_focus());
         }
-        let how = self.uia.select_checked(&f.element, &range, old).map_err(|e| format!("the paste did not change the text, then {e}"))?;
+        let how = self.uia.select_checked(&f.element, &range, old).map_err(|e| {
+            log(&format!("replace: the paste did not land in {}, then the words could not be selected again: {e}", f.process));
+            refused.clone()
+        })?;
+        watchdog::WORKER.now(format!("changing the text in {app}: typing"));
         input::type_text(new);
         match self.uia.wait_for_text(&f.element, current, &expected, 1500) {
             Some(now) if super::uia::same_text(&now, &expected) => Ok((format!("{found}{how}, typed"), now, by_offsets)),
-            _ => Err("neither pasting nor typing produced the expected text".into()),
+            _ => Err(format!("{app} did not accept the paste or the typed text. Check the text.")),
         }
     }
 
@@ -1219,7 +1319,8 @@ impl Worker {
                     (Source::Typed { hwnd, text: t.clone() }, t, app, title, typed_anchor(hwnd))
                 } else {
                 let Some((t, selected_all)) = input::copy_selection_or_all() else {
-                    badge::show(BadgeState::Error, cursor_rect());
+                    let hotkey = self.engine.config().hotkey;
+                    tell("Nothing to check here", &format!("OpenProof could not read any text in {}. Select the text, then press {hotkey}.", app_name(&app)), cursor_rect());
                     return;
                 };
                 (Source::Clipboard { hwnd, selected_all }, t, app, title, cursor_rect())
@@ -1254,7 +1355,7 @@ impl Worker {
             log(&format!("review: could not read the field in {}; checking it again", f.process));
             self.field = None;
             self.checked = None;
-            badge::hide();
+            tell("The review did not open", &format!("OpenProof could not read {}'s text box just now. Click in it, then click the badge again.", app_name(&f.process)), f.rect);
             return;
         };
         let (app, title, rect) = (fresh.process.clone(), fresh.title.clone(), fresh.rect);
@@ -1293,7 +1394,9 @@ impl Worker {
         };
         let [width, height] = crate::review::panel_size(&input);
         input.pos = review_position(anchor, width + 20.0, height + 20.0);
-        if std::fs::write(&in_path, serde_json::to_string(&input).unwrap()).is_err() {
+        if let Err(e) = std::fs::write(&in_path, serde_json::to_string(&input).unwrap()) {
+            log(&format!("review: could not write {}: {e}", in_path.display()));
+            tell("The review did not open", &format!("OpenProof could not save a temporary file ({e})."), anchor);
             return;
         }
         underline::hide();
@@ -1301,9 +1404,14 @@ impl Worker {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
         }
         let exe = std::env::current_exe().unwrap_or_else(|_| "openproof.exe".into());
-        let Ok(mut child) = std::process::Command::new(exe).arg("review").arg(&in_path).arg(&out_path).spawn() else {
-            let _ = std::fs::remove_file(&in_path);
-            return;
+        let mut child = match std::process::Command::new(exe).arg("review").arg(&in_path).arg(&out_path).spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                let _ = std::fs::remove_file(&in_path);
+                log(&format!("review: could not start the panel: {e}"));
+                tell("The review did not open", &format!("OpenProof could not start the review window ({e})."), anchor);
+                return;
+            }
         };
         // Wait for the panel on another thread: the badge, underlines and
         // checks carry on while it is open.
@@ -1311,7 +1419,7 @@ impl Worker {
         std::thread::spawn(move || {
             let _ = child.wait();
             let _ = std::fs::remove_file(&in_path);
-            let _ = tx.send(Job::ReviewClosed);
+            send(&tx, Job::ReviewClosed);
         });
         self.review = Some(OpenReview { source, original: result.text, out_path });
     }
@@ -1346,15 +1454,18 @@ impl Worker {
                 log(&format!("review handoff in {app}: {} ms", input::now_ms().saturating_sub(output.accepted_at_ms)));
             }
             let started = Instant::now();
-            let applied = self.apply(&source, &original, &final_text);
-            log(&format!("review apply in {app}: success={applied}, {} ms", started.elapsed().as_millis()));
-            if !applied {
-                log(&format!("review: could not apply the accepted text in {app}"));
+            let applied = {
+                let _step = watchdog::WORKER.step(format!("applying your change in {}", app_name(&app)), true);
+                self.apply(&source, &original, &final_text)
+            };
+            log(&format!("review apply in {app}: success={}, {} ms", applied.is_ok(), started.elapsed().as_millis()));
+            if let Err(why) = applied {
+                log(&format!("review: could not apply the accepted text in {app}: {why}"));
                 let anchor = match &source {
                     Source::Field(f) | Source::Selection(f) => f.rect,
                     Source::Clipboard { hwnd, .. } | Source::Typed { hwnd, .. } => typed_anchor(*hwnd),
                 };
-                badge::show(BadgeState::Error, anchor);
+                tell("Your change was not applied", &format!("{why} Click the badge to try again."), anchor);
                 return;
             }
             // The new sentences are the model's own proofreading, or what the
@@ -1381,22 +1492,34 @@ impl Worker {
     /// Writes accepted changes back: sentence by sentence through UI
     /// Automation when possible (keeps formatting elsewhere in the document),
     /// otherwise by pasting over the selection or the whole field.
-    fn apply(&self, source: &Source, original: &str, final_text: &str) -> bool {
+    /// An error says, for the user, what went wrong.
+    fn apply(&self, source: &Source, original: &str, final_text: &str) -> Result<(), String> {
         if original == final_text {
-            return true;
+            return Ok(());
         }
         input::wait_for_modifiers_released();
+        let unexpected = "Part of the text changed in an unexpected way, so OpenProof stopped. Check the text.";
         match source {
             Source::Field(f) => {
+                let app = app_name(&f.process);
                 if !input::restore_focus(f.hwnd) {
-                    return false;
+                    return Err(format!("OpenProof could not bring {app} back to the front, so nothing was changed."));
                 }
                 self.uia.focus(&f.element);
-                if !input::restore_keyboard_focus(f.hwnd, f.keyboard_hwnd)
-                    || self.read_same(&f.element).is_none_or(|now| now.text != original)
-                {
-                    log("review: focus or draft changed; leaving the field untouched");
-                    return false;
+                if !input::restore_keyboard_focus(f.hwnd, f.keyboard_hwnd) {
+                    log("review: focus changed; leaving the field untouched");
+                    return Err(format!("The cursor is no longer in {app}'s text box, so nothing was changed."));
+                }
+                match self.read_same(&f.element) {
+                    None => {
+                        log("review: the field can no longer be read; leaving it untouched");
+                        return Err(format!("OpenProof can no longer read {app}'s text box, so nothing was changed."));
+                    }
+                    Some(now) if now.text != original => {
+                        log("review: draft changed; leaving the field untouched");
+                        return Err("The text changed while the review was open, so nothing was changed.".into());
+                    }
+                    Some(_) => {}
                 }
                 if f.process == "whatsapp.root" {
                     return self.apply_whatsapp(f, original, final_text);
@@ -1405,17 +1528,25 @@ impl Worker {
                     let blocks = changed_blocks(original, final_text);
                     let caret = self.uia.caret_offset(&f.element);
                     let mut done = 0;
+                    let mut failed = String::new();
                     for (old, new) in &blocks {
                         // Re-read: earlier replacements shift the text.
-                        let Some(current) = self.read_same(&f.element).map(|n| n.text) else { return false };
+                        let Some(current) = self.read_same(&f.element).map(|n| n.text) else {
+                            return Err(if done == 0 {
+                                format!("OpenProof can no longer read {app}'s text box, so nothing was changed.")
+                            } else {
+                                format!("OpenProof lost {app}'s text box after {done} of {} changes. Check the text.", blocks.len())
+                            });
+                        };
                         let result = match current.find(old.as_str()) {
                             Some(at) => self.replace_in_field(f, &current, at, old, new),
-                            None => Err("the sentence is no longer there".into()),
+                            None => Err("A sentence to change is no longer there.".into()),
                         };
                         match result {
                             Ok(_) => done += 1,
                             Err(e) => {
                                 log(&format!("select failed in {}: {e}", f.process));
+                                failed = e;
                                 break;
                             }
                         }
@@ -1426,57 +1557,80 @@ impl Worker {
                             self.uia.set_caret(&f.element, moved_caret(original, final_text, c));
                         }
                         log(&format!("applied {done} sentence(s) in {} via selection", f.process));
-                        return self.read_same(&f.element).is_some_and(|now| now.text == final_text);
+                        return if self.read_same(&f.element).is_some_and(|now| now.text == final_text) {
+                            Ok(())
+                        } else {
+                            Err(format!("The changes were made, but the text in {app} is not exactly as expected. Check it."))
+                        };
                     }
                     if done > 0 {
-                        return false; // partly applied; don't risk replacing the whole field
+                        // Partly applied; don't risk replacing the whole field.
+                        return Err(format!("Only {done} of {} changes were made. Then: {failed} Check the text.", blocks.len()));
                     }
                 }
                 // WebView2 can return success from SetValue without editing.
                 // A failed replacement may still have changed part of the
                 // field. Never overwrite that (or intervening user typing).
                 if self.read_same(&f.element).is_none_or(|now| now.text != original) {
-                    return false;
+                    return Err(unexpected.into());
                 }
                 if self.uia.set_value(&f.element, final_text).is_ok()
                     && self.uia.wait_for_text(&f.element, original, final_text, 500).as_deref() == Some(final_text)
                 {
                     log(&format!("applied in {} via verified SetValue", f.process));
-                    return true;
+                    return Ok(());
                 }
                 // Only retry if absolutely nothing changed, and Ctrl+A really
                 // selected this draft (never a page or another field).
-                if original.len() > 8000 || self.read_same(&f.element).is_none_or(|now| now.text != original)
-                    || !input::restore_keyboard_focus(f.hwnd, f.keyboard_hwnd) {
-                    return false;
+                if original.len() > 8000 {
+                    return Err(format!("{app} did not accept the change, and the text is too long to replace in one go. Nothing was changed."));
                 }
+                if self.read_same(&f.element).is_none_or(|now| now.text != original) {
+                    return Err(unexpected.into());
+                }
+                if !input::restore_keyboard_focus(f.hwnd, f.keyboard_hwnd) {
+                    return Err(format!("The cursor is no longer in {app}'s text box, so nothing was changed."));
+                }
+                watchdog::WORKER.now(format!("changing the text in {app}: selecting all of it"));
                 input::ctrl(VK_A);
                 if input::copy_selection().as_deref() != Some(original) {
-                    return false;
+                    return Err(format!("{app} did not accept the change, and Ctrl+A did not select exactly this text. Nothing was changed."));
                 }
-                input::paste_text(final_text).is_ok()
-                    && self.uia.wait_for_text(&f.element, original, final_text, 1500).as_deref() == Some(final_text)
+                input::paste_text(final_text).map_err(|e| format!("The clipboard is busy ({e}), so nothing was changed."))?;
+                if self.uia.wait_for_text(&f.element, original, final_text, 1500).as_deref() == Some(final_text) {
+                    Ok(())
+                } else {
+                    Err(format!("OpenProof pasted the change, but {app} did not show it. Check the text."))
+                }
             }
             Source::Selection(f) => {
+                let app = app_name(&f.process);
                 if !input::restore_focus(f.hwnd) {
-                    return false;
+                    return Err(format!("OpenProof could not bring {app} back to the front, so nothing was changed."));
                 }
                 self.uia.focus(&f.element);
                 if !input::restore_keyboard_focus(f.hwnd, f.keyboard_hwnd) {
-                    return false;
+                    return Err(format!("The cursor is no longer in {app}'s text box, so nothing was changed."));
                 }
-                let Some(now) = self.read_same(&f.element) else { return false };
+                let Some(now) = self.read_same(&f.element) else {
+                    return Err(format!("OpenProof can no longer read {app}'s text box, so nothing was changed."));
+                };
                 if f.process == "whatsapp.root" && super::uia::same_text(&now.text, original) {
                     return self.apply_whatsapp(f, original, final_text);
                 }
-                let Some(at) = now.text.find(original) else { return false };
-                self.replace_in_field(f, &now.text, at, original, final_text).is_ok()
+                let Some(at) = now.text.find(original) else {
+                    return Err("The selected text changed while the review was open, so nothing was changed.".into());
+                };
+                self.replace_in_field(f, &now.text, at, original, final_text).map(|_| ())
             }
             Source::Typed { hwnd, text } => {
                 // The caret sits right after the typed text: select back from
                 // the first changed sentence, make sure the selection is what
                 // we expect, then paste the fix over it.
-                if !input::restore_focus(*hwnd) { return false; }
+                let app = app_name(&app_of(*hwnd));
+                if !input::restore_focus(*hwnd) {
+                    return Err(format!("OpenProof could not bring {app} back to the front, so nothing was changed."));
+                }
                 std::thread::sleep(Duration::from_millis(80));
                 let start = changed_tail_start(text, final_text);
                 let (old_tail, new_tail) = (&text[start..], &final_text[start..]);
@@ -1485,10 +1639,10 @@ impl Worker {
                 let norm = |s: &str| s.replace("\r\n", "\n");
                 match input::copy_selection() {
                     Some(sel) if norm(&sel) == norm(old_tail) => {
-                        if input::paste_text(new_tail).is_err() { return false; }
+                        input::paste_text(new_tail).map_err(|e| format!("The clipboard is busy ({e}), so nothing was changed."))?;
                         input::set_typed_text(*hwnd, final_text);
                         log(&format!("applied {} chars in {} via typed text", old_tail.chars().count(), app_of(*hwnd)));
-                        true
+                        Ok(())
                     }
                     other => {
                         input::press(VK_RIGHT);
@@ -1498,19 +1652,23 @@ impl Worker {
                             old_tail.chars().count(),
                             other.map(|s| s.chars().count())
                         ));
-                        badge::show(BadgeState::Error, typed_anchor(*hwnd));
-                        false
+                        Err(format!("The text before the cursor in {app} is not what OpenProof expected, so nothing was changed. Put the cursor at the end of your text, then try again."))
                     }
                 }
             }
             Source::Clipboard { hwnd, selected_all } => {
-                if !input::restore_focus(*hwnd) { return false; }
+                let app = app_name(&app_of(*hwnd));
+                if !input::restore_focus(*hwnd) {
+                    return Err(format!("OpenProof could not bring {app} back to the front, so nothing was changed."));
+                }
                 if *selected_all {
                     input::ctrl(VK_A);
                     std::thread::sleep(Duration::from_millis(40));
                 }
-                if input::copy_selection().as_deref() != Some(original) { return false; }
-                input::paste_text(final_text).is_ok()
+                if input::copy_selection().as_deref() != Some(original) {
+                    return Err(format!("The selected text in {app} changed while the review was open, so nothing was changed."));
+                }
+                input::paste_text(final_text).map_err(|e| format!("The clipboard is busy ({e}), so nothing was changed."))
             }
         }
     }
@@ -1519,27 +1677,44 @@ impl Worker {
     /// routing keyboard input to it. Use the native selection and verify its
     /// contents before one whole-message paste, preserving all plain-text
     /// formatting and avoiding a separate timeout for every sentence.
-    fn apply_whatsapp(&self, f: &Focused, original: &str, final_text: &str) -> bool {
+    fn apply_whatsapp(&self, f: &Focused, original: &str, final_text: &str) -> Result<(), String> {
         let started = Instant::now();
+        let mut why = String::new();
         for attempt in 0..2 {
             if attempt > 0 {
                 self.uia.focus(&f.element);
-                if !input::restore_keyboard_focus(f.hwnd, f.keyboard_hwnd) { return false; }
+                if !input::restore_keyboard_focus(f.hwnd, f.keyboard_hwnd) {
+                    return Err("The cursor is no longer in WhatsApp's message box, so nothing was changed.".into());
+                }
             }
-            if super::uia::foreground_process().0 != f.hwnd { return false; }
+            if super::uia::foreground_process().0 != f.hwnd {
+                return Err("WhatsApp is no longer the window in front, so nothing was changed.".into());
+            }
+            watchdog::WORKER.now("applying your change in WhatsApp: selecting the message");
             input::ctrl(VK_A);
-            if let Some(replacement) = input::copy_selection().and_then(|s| whatsapp_replacement(original, &s, final_text)) {
-                let selected_ms = started.elapsed().as_millis();
-                let result = input::paste_verified(&replacement, || {
-                    self.uia.wait_for_text(&f.element, original, final_text, 1500)
-                        .is_some_and(|now| super::uia::same_text(&now, final_text))
-                });
-                log(&format!("WhatsApp native apply: selection={selected_ms} ms, total={} ms, result={result:?}", started.elapsed().as_millis()));
-                return result.is_ok();
+            match input::copy_selection() {
+                None => why = "nothing was copied".into(),
+                Some(selected) => match whatsapp_replacement(original, &selected, final_text) {
+                    None => why = format!("{} characters were selected, the draft has {}", selected.chars().count(), original.chars().count()),
+                    Some(replacement) => {
+                        let selected_ms = started.elapsed().as_millis();
+                        watchdog::WORKER.now("applying your change in WhatsApp: pasting");
+                        let result = input::paste_verified(&replacement, || {
+                            self.uia.wait_for_text(&f.element, original, final_text, 1500)
+                                .is_some_and(|now| super::uia::same_text(&now, final_text))
+                        });
+                        log(&format!("WhatsApp native apply: selection={selected_ms} ms, total={} ms, result={result:?}", started.elapsed().as_millis()));
+                        return result.map_err(|e| match e {
+                            input::PasteError::Clipboard(e) => format!("The clipboard is busy ({e}), so nothing was changed."),
+                            input::PasteError::Blocked => "Windows blocked the paste keystroke, so nothing was changed.".into(),
+                            input::PasteError::NotShown => "OpenProof pasted the change, but WhatsApp did not show it within 1.5 seconds. Check the message.".into(),
+                        });
+                    }
+                },
             }
         }
-        log(&format!("WhatsApp native selection did not match the draft after {} ms; no paste", started.elapsed().as_millis()));
-        false
+        log(&format!("WhatsApp native selection did not match the draft after {} ms ({why}); no paste", started.elapsed().as_millis()));
+        Err("OpenProof could not select the whole message in WhatsApp, so nothing was changed. Click in the message, then try again.".into())
     }
 }
 
@@ -1592,6 +1767,43 @@ fn log(line: &str) {
     }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
         let _ = writeln!(f, "{} {line}", input::now_ms());
+    }
+}
+
+/// Tells the user why something did not work: the "!" badge, a short
+/// message beside it (shown again when the mouse is on the badge), and a
+/// line in the log.
+fn tell(title: &str, body: &str, anchor: RECT) {
+    log(&format!("told the user: {title}: {body}"));
+    badge::show(BadgeState::Error, anchor);
+    notice::show(title, body, badge::screen_rect().unwrap_or(anchor));
+}
+
+/// An app's name as people know it, from its process name.
+fn app_name(process: &str) -> String {
+    let known = [
+        ("whatsapp.root", "WhatsApp"),
+        ("whatsapp", "WhatsApp"),
+        ("chrome", "Chrome"),
+        ("msedge", "Edge"),
+        ("firefox", "Firefox"),
+        ("slack", "Slack"),
+        ("winword", "Word"),
+        ("outlook", "Outlook"),
+        ("olk", "Outlook"),
+        ("onenote", "OneNote"),
+        ("ms-teams", "Teams"),
+        ("notepad", "Notepad"),
+        ("t3 code (nightly)", "T3 Code"),
+        ("t3 code", "T3 Code"),
+    ];
+    if let Some((_, name)) = known.iter().find(|(p, _)| *p == process) {
+        return name.to_string();
+    }
+    let mut chars = process.chars();
+    match chars.next() {
+        Some(c) => c.to_uppercase().chain(chars).collect(),
+        None => "the app".into(),
     }
 }
 
@@ -1812,6 +2024,14 @@ fn tray_icon_image() -> Icon {
 #[cfg(test)]
 mod tests {
     use super::{changed_blocks, changed_tail_start};
+
+    #[test]
+    fn messages_name_apps_as_people_know_them() {
+        assert_eq!(super::app_name("whatsapp.root"), "WhatsApp");
+        assert_eq!(super::app_name("t3 code (nightly)"), "T3 Code");
+        assert_eq!(super::app_name("signal"), "Signal");
+        assert_eq!(super::app_name(""), "the app");
+    }
 
     #[test]
     fn whatsapp_apply_preserves_blank_paragraphs_from_native_selection() {
