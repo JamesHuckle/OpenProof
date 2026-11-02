@@ -14,6 +14,7 @@ pub mod config;
 pub mod diff;
 mod formatting;
 mod punctuation;
+mod quotes;
 pub mod llm;
 pub mod process;
 pub mod prompt;
@@ -544,7 +545,7 @@ impl Engine {
                                         if protected.iter().filter(|p| text::overlaps(&sentence.range, p)).all(|p| rewrite.contains(&text[p.clone()]))
                                             && keep.iter().all(|w| rewrite.contains(w.as_str())) =>
                                     {
-                                        let rewrite = punctuation::correction(s, &rewrite, fix_style.optional_full_stop);
+                                        let rewrite = punctuation::correction(s, &quotes::correction(s, &rewrite), fix_style.optional_full_stop);
                                         let s = Suggestion::new(text, sentence.range.clone(), vec![rewrite], message_for(Category::Clarity).into(), Category::Clarity, Source::Model);
                                         if s.original != s.replacements[0] && !ignored.contains(&s.id) && !rejects(&s.original, &s.replacements[0]) {
                                             clarity_suggestions.push(s);
@@ -644,6 +645,7 @@ impl Engine {
             let max_tokens = (sentence.len() / 2 + 64) as u32;
             let raw = llm.complete(&system, sentence, max_tokens)?;
             let corrected = formatting::correction(sentence, &prompt::clean_output(sentence, &raw));
+            let corrected = quotes::correction(sentence, &corrected);
             let corrected = punctuation::correction(sentence, &corrected, style.optional_full_stop);
             let edits = accept_correction(sentence, &corrected);
             let mut cache = self.cache.lock().unwrap();
