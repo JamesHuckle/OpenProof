@@ -55,13 +55,47 @@ fn default_chunk_words() -> usize {
 /// Window size (logical points) for the panel: the suggestion list, or
 /// room for the passages when it opens on the Proofread tab.
 pub fn panel_size(input: &ReviewInput) -> [f32; 2] {
+    let text = &input.result.text;
+    let lines = text.lines().map(|l| (l.chars().count() as f32 / 64.0).ceil().max(1.0)).sum::<f32>();
+    // Nothing found (or still checking): a short "No suggestions" panel.
+    let nothing = input.result.suggestions.is_empty()
+        && input.instruction.as_deref().is_none_or(|i| i.trim().is_empty())
+        && input.passages.as_ref().filter(|p| p.text == *text).is_none_or(|p| p.chunks.iter().all(|c| c.original == c.proposed));
+    if nothing {
+        return [580.0, (150.0 + lines * 20.0).clamp(VERDICT_MIN_H, 460.0)];
+    }
     if !input.proofread_first {
         return [440.0, panel_height(input.result.suggestions.len()) + TABS_H];
     }
-    let text = &input.result.text;
     let passages = openproof_core::text::chunks(text, input.chunk_words).len() as f32;
-    let lines = text.lines().map(|l| (l.chars().count() as f32 / 64.0).ceil().max(1.0)).sum::<f32>();
     [580.0, (230.0 + TABS_H + passages * 64.0 + lines * 22.0).clamp(360.0, 700.0)]
+}
+
+/// Smallest window for the "No suggestions" panel.
+const VERDICT_MIN_H: f32 = 180.0;
+
+/// What the panel leads with when there is nothing to change: it says so
+/// plainly instead of showing an empty review.
+#[derive(Debug, PartialEq)]
+enum Verdict {
+    /// Nothing found yet, but the check is still running.
+    Checking,
+    /// Nothing found because the model could not run.
+    Failed(String),
+    /// Checked, and nothing to change.
+    Clean,
+}
+
+/// `None` when there is something to review: a suggestion, a proposed
+/// change in a passage, or an instruction to follow.
+fn verdict(suggestions: usize, changes: usize, running: bool, error: Option<&str>, instruction: &str) -> Option<Verdict> {
+    if suggestions > 0 || changes > 0 || !instruction.trim().is_empty() {
+        return None;
+    }
+    if running {
+        return Some(Verdict::Checking);
+    }
+    Some(error.map_or(Verdict::Clean, |e| Verdict::Failed(e.to_string())))
 }
 
 /// Height of the tab bar.
@@ -164,6 +198,8 @@ struct App {
     remember: bool,
     /// What happened to the last whole-passage proofread, for the footer.
     proof_note: Option<String>,
+    /// Why the model could not check the text, if it couldn't.
+    error: Option<String>,
     /// How much taller the passages are than their scroll area (negative:
     /// shorter), so the window can fit them.
     overflow: f32,
@@ -198,6 +234,7 @@ impl App {
         let chunks = ready.as_ref().map_or_else(|| openproof_core::chunks(&input.result, input.chunk_words, false), |p| p.chunks.clone());
         let passages = chunks.into_iter().map(Passage::new).collect();
         let instruction = input.instruction.clone().unwrap_or_default();
+        let error = ready.as_ref().map_or(input.result.model_error.clone(), |p| p.model_error.clone()).map(|e| format!("The model could not run: {e}"));
         let mut app = Self {
             style: input.style.clone(),
             tab: if input.proofread_first { Tab::Proofread } else { Tab::Suggestions },
@@ -215,6 +252,7 @@ impl App {
             instruction,
             remember: false,
             proof_note: None,
+            error,
             overflow: 0.0,
         };
         // The sentence-by-sentence draft shows at once; the full check
@@ -266,12 +304,16 @@ impl App {
                         *p = Passage::new(c);
                     }
                 }
-                if let Some(e) = r.model_error {
+                if let Some(e) = &r.model_error {
                     self.proof_note = Some(format!("The model could not run: {e}"));
                 }
+                self.error = r.model_error.map(|e| format!("The model could not run: {e}"));
             }
             Ok(_) => {}
-            Err(e) => self.proof_note = Some(format!("Couldn't proofread the passages: {e}")),
+            Err(e) => {
+                self.proof_note = Some(format!("Couldn't proofread the passages: {e}"));
+                self.error = self.proof_note.clone();
+            }
         }
     }
 
@@ -294,6 +336,70 @@ impl App {
 
     fn proofread_changes(&self) -> usize {
         self.passages.iter().map(Passage::changes).sum()
+    }
+
+    fn verdict(&self) -> Option<Verdict> {
+        let changes = self.passages.iter().map(|p| p.edits.len()).sum();
+        let running = matches!(*self.proofing.lock().unwrap(), Proofing::Running);
+        verdict(self.input.result.suggestions.len(), changes, running, self.error.as_deref(), &self.instruction)
+    }
+
+    /// The title row: drag it to move the panel, close on the right.
+    fn header(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, title: RichText) {
+        let header = ui.horizontal(|ui| {
+            ui.label(title);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.add(egui::Button::new(RichText::new("\u{2715}").size(14.0)).frame(false)).on_hover_text("Close (Esc)").clicked() {
+                    self.finish(ctx, None);
+                }
+            });
+        });
+        if header.response.interact(egui::Sense::drag()).drag_started() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+    }
+
+    /// Nothing to change: say so at the top, in large type, then show the
+    /// text that was checked (so a misread is easy to spot) and Done.
+    fn verdict_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, dark: bool, verdict: &Verdict) {
+        let weak = if dark { Color32::from_gray(150) } else { Color32::from_gray(110) };
+        let (title, colour) = match verdict {
+            Verdict::Clean => ("\u{2713}  No suggestions", Color32::from_rgb(52, 199, 89)),
+            Verdict::Checking => ("Checking\u{2026}", if dark { Color32::from_gray(235) } else { Color32::from_gray(25) }),
+            Verdict::Failed(_) => ("Couldn't check your text", Color32::from_rgb(255, 69, 58)),
+        };
+        self.header(ui, ctx, RichText::new(title).strong().size(24.0).color(colour));
+        ui.add_space(2.0);
+        match verdict {
+            Verdict::Clean => {
+                ui.label(RichText::new("Text checked:").color(weak).size(13.0));
+            }
+            Verdict::Checking => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new("Text being checked:").color(weak).size(13.0));
+                });
+            }
+            Verdict::Failed(e) => {
+                ui.label(RichText::new(e).color(weak).size(13.0));
+                ui.label(RichText::new("Text it was given:").color(weak).size(13.0));
+            }
+        }
+        ui.add_space(8.0);
+        let text = if self.input.result.text.trim().is_empty() { "(no text)" } else { self.input.result.text.as_str() };
+        let scroll = egui::ScrollArea::vertical().max_height((ui.available_height() - 44.0).max(40.0)).auto_shrink([false, true]).show(ui, |ui| {
+            ui.label(RichText::new(text).color(weak).size(14.0));
+        });
+        self.overflow = scroll.content_size.y - scroll.inner_rect.height();
+        ui.add_space(6.0);
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.add(egui::Button::new(RichText::new("Done").color(Color32::WHITE).strong()).fill(ACCENT)).on_hover_text("Enter").clicked() {
+                    self.finish(ctx, None);
+                }
+            });
+        });
     }
 
     /// The Proofread tab: every passage as a diff.
@@ -573,6 +679,7 @@ impl eframe::App for App {
             return;
         }
         self.receive_proofread();
+        let verdict = self.verdict();
         // Enter in the instruction box proofreads again; anywhere else it applies.
         let typing = ctx.memory(|m| m.has_focus(egui::Id::unique(INSTRUCTION_ID)));
         if ctx.input(|i| i.key_pressed(Key::Enter)) && !self.show_rewrite && !typing {
@@ -598,26 +705,18 @@ impl eframe::App for App {
             .outer_margin(Margin::same(10))
             .shadow(egui::epaint::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(60) })
             .show(ui, |ui| {
-                // Header: drag to move, close on the right.
-                let header = ui.horizontal(|ui| {
-                    let total = self.input.result.suggestions.len();
-                    let title = match (self.tab, total, self.pending()) {
-                        (Tab::Proofread, _, _) => "Proofread".to_string(),
-                        (_, 0, _) => "Looks good".to_string(),
-                        (_, _, 0) => "All done".to_string(),
-                        (_, _, 1) => "1 suggestion".to_string(),
-                        (_, _, p) => format!("{p} suggestions"),
-                    };
-                    ui.label(RichText::new(title).strong().size(17.0));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.add(egui::Button::new(RichText::new("\u{2715}").size(14.0)).frame(false)).on_hover_text("Close (Esc)").clicked() {
-                            self.finish(&ctx, None);
-                        }
-                    });
-                });
-                if header.response.interact(egui::Sense::drag()).drag_started() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                if let Some(v) = &verdict {
+                    self.verdict_view(ui, &ctx, dark, v);
+                    return;
                 }
+                let title = match (self.tab, self.input.result.suggestions.len(), self.pending()) {
+                    (Tab::Proofread, _, _) => "Proofread".to_string(),
+                    (_, 0, _) => "No suggestions".to_string(),
+                    (_, _, 0) => "All done".to_string(),
+                    (_, _, 1) => "1 suggestion".to_string(),
+                    (_, _, p) => format!("{p} suggestions"),
+                };
+                self.header(ui, &ctx, RichText::new(title).strong().size(17.0));
                 if let Some(err) = &self.input.result.model_error {
                     ui.label(RichText::new(format!("The model could not run: {err}")).weak().size(12.0));
                 }
@@ -636,7 +735,7 @@ impl eframe::App for App {
                 egui::ScrollArea::vertical().max_height((ui.available_height() - footer_h).max(60.0)).auto_shrink([false, true]).show(ui, |ui| {
                     if self.input.result.suggestions.is_empty() {
                         ui.add_space(8.0);
-                        ui.label(RichText::new("No spelling or grammar issues found.").weak());
+                        ui.label(RichText::new("No single-word fixes. The Proofread tab shows the proposed changes.").weak());
                     }
                     for i in 0..self.input.result.suggestions.len() {
                         self.card(ui, i, dark);
@@ -679,10 +778,11 @@ impl eframe::App for App {
             });
         // Fit the window to the passages: no empty space under a short
         // text, more room (up to a limit) before a long one scrolls.
-        if self.tab == Tab::Proofread
+        if (self.tab == Tab::Proofread || verdict.is_some())
             && let Some(window) = ctx.input(|i| i.viewport().inner_rect)
         {
-            let want = (panel.response.rect.bottom() + 12.0 + self.overflow.max(0.0)).clamp(300.0, 700.0);
+            let min = if verdict.is_some() { VERDICT_MIN_H } else { 300.0 };
+            let want = (panel.response.rect.bottom() + 12.0 + self.overflow.max(0.0)).clamp(min, 700.0);
             if (window.height() - want).abs() > 3.0 {
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(window.width(), want)));
             }
@@ -883,5 +983,23 @@ fn bring_to_front() {
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verdict_leads_with_no_suggestions_only_when_checked_and_clean() {
+        assert_eq!(verdict(0, 0, false, None, ""), Some(Verdict::Clean));
+        assert_eq!(verdict(0, 0, true, None, ""), Some(Verdict::Checking));
+        assert_eq!(verdict(0, 0, false, Some("no key"), ""), Some(Verdict::Failed("no key".into())));
+        // Still checking wins over an earlier error: the new check may work.
+        assert_eq!(verdict(0, 0, true, Some("no key"), ""), Some(Verdict::Checking));
+        // Anything to review shows the normal panel.
+        assert_eq!(verdict(1, 0, false, None, ""), None);
+        assert_eq!(verdict(0, 2, false, None, ""), None);
+        assert_eq!(verdict(0, 0, false, None, "friendlier"), None);
     }
 }
