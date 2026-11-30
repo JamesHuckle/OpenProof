@@ -1200,7 +1200,7 @@ impl Worker {
                     let target = if c >= end16 { c + new16 - old16 } else if c <= start16 { c } else { start16 + new16 };
                     self.uia.set_caret(&f.element, target);
                 }
-                let note = if now == expected { "" } else { ", but the text is not quite what was expected" };
+                let note = if now == expected { "" } else { " (the app changed a space or a line ending)" };
                 log(&format!("accepted one {:?} fix in {} ({how}){note}", s.category, f.process));
             }
             Err(e) => {
@@ -1254,7 +1254,8 @@ impl Worker {
             return if super::uia::same_text(&now, &expected) {
                 Ok((format!("{found}{how}, pasted"), now, by_offsets))
             } else {
-                log(&format!("replace: after the paste {} holds {:?}", f.process, now.chars().take(200).collect::<String>()));
+                let (held, wanted) = difference(&now, &expected);
+                log(&format!("replace: after pasting {new:?} over {old:?} {} holds {held:?} where {wanted:?} was expected", f.process));
                 Err(format!("The text in {app} changed in an unexpected way after the paste. Check it."))
             };
         }
@@ -1861,6 +1862,16 @@ pub fn changed_blocks(original: &str, final_text: &str) -> Vec<(String, String)>
             (old, new)
         })
         .collect()
+}
+
+/// The parts of two texts that differ, with a little of what is around them
+/// (for the log).
+fn difference(a: &str, b: &str) -> (String, String) {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let prefix = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let suffix = a[prefix..].iter().rev().zip(b[prefix..].iter().rev()).take_while(|(x, y)| x == y).count();
+    let part = |t: &[char]| t[prefix.saturating_sub(20)..(t.len() - suffix + 20).min(t.len())].iter().take(300).collect();
+    (part(&a), part(&b))
 }
 
 /// Where a caret at UTF-16 offset `caret` in `original` belongs in
