@@ -7,6 +7,7 @@
 //! every underline moves by the same amount; once scrolling stops, all of
 //! them are measured once more to pick up anything that came into view.
 
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,7 +16,7 @@ use windows::Win32::UI::Accessibility::{IUIAutomationElement, IUIAutomationTextR
 
 use super::badge::{self, BadgeState};
 use super::uia::Uia;
-use super::underline::{self, Mark, Tracked};
+use super::underline::{self, Mark, Spot, Tracked};
 use super::watchdog;
 
 /// How often the badge and underlines follow their field (about 30 times a second).
@@ -24,6 +25,10 @@ const EVERY: Duration = Duration::from_millis(33);
 const SETTLE: Duration = Duration::from_millis(200);
 /// With nothing on screen to follow, re-measure everything this often.
 const NO_ANCHOR_EVERY: Duration = Duration::from_millis(150);
+/// Log how long finding the marks took when it was longer than this.
+const SLOW: Duration = Duration::from_millis(1000);
+/// Look for words that were not found again after this long.
+const FIND_AGAIN: Duration = Duration::from_secs(2);
 /// For this long after a key press, check every tick that each underlined
 /// word is still there, so an underline goes as soon as its word is
 /// deleted or retyped instead of at the next check.
@@ -37,18 +42,59 @@ struct Followed {
     /// When the text last moved, until everything is re-measured.
     moved: Option<Instant>,
     measured: Instant,
+    /// When the ranges were looked up.
+    found: Instant,
 }
 
 impl Followed {
-    fn new(uia: &Uia, el: &IUIAutomationElement, tracked: Arc<Tracked>) -> Self {
-        let ranges = tracked.spots.iter().map(|s| uia.range_at(el, s.start_utf16, s.end_utf16, &s.original)).collect();
-        let mut f = Self { tracked, ranges, rects: Vec::new(), moved: None, measured: Instant::now() };
+    /// Finds every mistake's range. Ranges move with the text as it is
+    /// edited, so those of `before` are kept where they still hold their
+    /// words; the rest are found from the nearest one before them, so a long
+    /// document is walked through once, not once for every mistake.
+    fn new(uia: &Uia, el: &IUIAutomationElement, tracked: Arc<Tracked>, before: Option<Followed>) -> Self {
+        let begun = Instant::now();
+        let mut known: HashMap<String, VecDeque<IUIAutomationTextRange>> = HashMap::new();
+        for (spot, range) in before.iter().flat_map(|f| f.tracked.spots.iter().zip(&f.ranges)) {
+            if let Some(range) = range {
+                known.entry(spot.card.id.clone()).or_default().push_back(range.clone());
+            }
+        }
+        let document = uia.document(el);
+        // The last range found, and the offset it starts at.
+        let mut at = document.clone().map(|d| (d, 0));
+        let mut ranges = Vec::with_capacity(tracked.spots.len());
+        for spot in &tracked.spots {
+            watchdog::TRACKER.beat();
+            let kept = known.get_mut(&spot.card.id).and_then(VecDeque::pop_front).filter(|r| holds(uia, r, spot));
+            let range = kept.or_else(|| {
+                let (from, offset) = at.as_ref()?;
+                let (from, skip) = match spot.start_utf16.checked_sub(*offset) {
+                    Some(skip) => (from, skip),
+                    None => (document.as_ref()?, spot.start_utf16), // marks can overlap
+                };
+                uia.range_after(from, skip, spot.end_utf16 - spot.start_utf16, &spot.original)
+                    .or_else(|| uia.find_after(document.as_ref()?, from, &spot.original))
+            });
+            if let Some(range) = &range {
+                at = Some((range.clone(), spot.start_utf16));
+            }
+            ranges.push(range);
+        }
+        let took = begun.elapsed();
+        let mut f = Self { tracked, ranges, rects: Vec::new(), moved: None, measured: Instant::now(), found: Instant::now() };
         f.measure_all(uia);
+        if begun.elapsed() > SLOW {
+            super::app::log(&format!("tracker: finding {} marks took {} ms, measuring them {} ms", f.ranges.len(), took.as_millis(), (begun.elapsed() - took).as_millis()));
+        }
         f
     }
 
     fn measure_all(&mut self, uia: &Uia) {
-        self.rects = self.ranges.iter().map(|r| r.as_ref().map(|r| uia.range_rects(r)).unwrap_or_default()).collect();
+        let measure = |r: &Option<IUIAutomationTextRange>| {
+            watchdog::TRACKER.beat();
+            r.as_ref().map(|r| uia.range_rects(r)).unwrap_or_default()
+        };
+        self.rects = self.ranges.iter().map(measure).collect();
         self.measured = Instant::now();
     }
 
@@ -77,7 +123,7 @@ impl Followed {
         let mut dropped = false;
         for (i, spot) in self.tracked.spots.iter().enumerate() {
             let Some(range) = &self.ranges[i] else { continue };
-            if uia.range_text(range).is_none_or(|now| now.trim() != spot.original.trim()) {
+            if !holds(uia, range, spot) {
                 self.ranges[i] = None;
                 self.rects[i].clear();
                 dropped = true;
@@ -100,6 +146,11 @@ impl Followed {
             })
             .collect()
     }
+}
+
+/// Whether a mistake's range still holds its words.
+fn holds(uia: &Uia, range: &IUIAutomationTextRange, spot: &Spot) -> bool {
+    uia.range_text(range).is_some_and(|now| now.trim() == spot.original.trim())
 }
 
 /// What the tracker remembers between ticks.
@@ -157,7 +208,9 @@ impl State {
         };
         let typing = super::input::now_ms().saturating_sub(super::input::LAST_KEY_MS.load(std::sync::atomic::Ordering::Relaxed)) < WATCH_EDITS_MS;
         let f = match &mut self.followed {
-            Some(f) if f.tracked.generation == tracked.generation => {
+            // A word can be missed while the app is still taking in an edit:
+            // look for it again once typing stops.
+            Some(f) if f.tracked.generation == tracked.generation && (typing || f.found.elapsed() < FIND_AGAIN || f.ranges.iter().all(Option::is_some)) => {
                 if typing {
                     f.drop_edited(uia);
                 }
@@ -170,7 +223,10 @@ impl State {
                 }
                 f
             }
-            _ => self.followed.insert(Followed::new(uia, &el, tracked)),
+            _ => {
+                let before = self.followed.take().filter(|f| f.tracked.field == tracked.field);
+                self.followed.insert(Followed::new(uia, &el, tracked, before))
+            }
         };
         underline::set_tracked(f.tracked.generation, f.marks(visible));
     }

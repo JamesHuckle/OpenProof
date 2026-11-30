@@ -22,8 +22,8 @@ param(
     # Add "+flaky" to make OpenProof see the field the way Chrome has at its
     # worst (character offsets off by one, selections never reported), so
     # Accept must use its fallbacks.
-    [ValidatePattern('^(chrome-textarea|chrome-editable|chrome-gmail|chrome-gmail-pasted|wpf)(\+flaky)?$')][string]$Target = 'chrome-textarea',
-    [ValidateSet('accept-each', 'accept-while-busy', 'type-then-accept', 'chunk-accept', 'duplicates', 'accept-all', 'typing', 'email', 'ignore-all', 'rephrase', 'proofread-ignore-all', 'badge-drag')][string]$Scenario = 'accept-each',
+    [ValidatePattern('^(chrome-textarea|chrome-editable|chrome-gmail|chrome-gmail-pasted|chrome-long|wpf)(\+flaky)?$')][string]$Target = 'chrome-textarea',
+    [ValidateSet('accept-each', 'accept-while-busy', 'type-then-accept', 'chunk-accept', 'duplicates', 'accept-all', 'typing', 'email', 'ignore-all', 'rephrase', 'proofread-ignore-all', 'badge-drag', 'long')][string]$Scenario = 'accept-each',
     [int]$DelayMs = 1500,
     # gemini: the real hosted model, set up as James runs it; the key comes
     # from the environment variable named by -KeyEnv (never from a file).
@@ -125,6 +125,14 @@ if ($Scenario -eq 'email') {
     $steps = @()
 }
 $typed = $null
+if ($Target -eq 'chrome-long') {
+    # A long document (see page.html), which brings its own text.
+    $Scenario = 'long'
+    $draft = ''
+    $rules.fix = @{ 'recieved' = 'received'; 'recieve' = 'receive'; 'wich' = 'which'; 'agian' = 'again'; 'seperate' = 'separate'; 'teh' = 'the' }
+    $rules.clarity = @{}
+    $steps = @(@('recieved', 'received'), @('recieve', 'receive'), @('wich', 'which'), @('agian', 'again'))
+}
 if ($Scenario -in 'typing', 'email') { $typed = $draft; $draft = '' }
 if ($Scenario -eq 'accept-while-busy') {
     # A longer draft: accept the first fix while the rest is still checking.
@@ -168,7 +176,7 @@ try {
     # --- The text box --------------------------------------------------------
     $chromeProfile = Join-Path $work 'chrome'
     if ($Target -like 'chrome-*') {
-        $kind = @{ 'chrome-textarea' = 'textarea'; 'chrome-editable' = 'editable'; 'chrome-gmail' = 'gmail'; 'chrome-gmail-pasted' = 'gmail-pasted' }[$Target]
+        $kind = @{ 'chrome-textarea' = 'textarea'; 'chrome-editable' = 'editable'; 'chrome-gmail' = 'gmail'; 'chrome-gmail-pasted' = 'gmail-pasted'; 'chrome-long' = 'long' }[$Target]
         $url = ([Uri](Join-Path $PSScriptRoot 'page.html')).AbsoluteUri + "?kind=$kind&text=" + [Uri]::EscapeDataString($draft)
         $chrome = 'C:\Program Files\Google\Chrome\Application\chrome.exe'
         $b = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea
@@ -553,6 +561,99 @@ Add-Type -AssemblyName PresentationFramework
         $script:result.finalText = Read-Text
         $script:result.pass = ($script:result.problems.Count -eq 0)
     }
+    # Long: a 27,000-character document with 25 mistakes. Types in
+    # it while everything is underlined (the keys must land promptly and
+    # OpenProof must not freeze), then accepts the planted mistakes, the last
+    # past 20,000 characters. The clipboard holds something else throughout:
+    # it must never end up in the document (James, 2026-11-30).
+    function Run-Long {
+        $old = 'OLD CLIPBOARD CONTENT'
+        [Windows.Forms.Clipboard]::SetText($old)
+        # The badge counts every mistake in the document, seen or not.
+        $want = 25
+        try { $script:result.allFoundMs = Wait-For { param($s) $s.badge -eq "Issues($want)" } ($TimeoutSec * 1000) "Issues($want)" }
+        catch { Problem "the badge shows $((Sample).badge), not Issues($want)" }
+        $plant = @((Read-Text) -split '~')
+        $script:result.start = $plant
+        Shot 'long-start'
+        # Type beside the first mistake; time each key until the page has it.
+        Assert-BoxInFront
+        $lags = @()
+        foreach ($c in ' The kit was sent on time and each shop wrote back within a week.'.ToCharArray()) {
+            $before = Read-Text
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            [Windows.Forms.SendKeys]::SendWait([string]$c)
+            while ((Read-Text) -eq $before -and $sw.ElapsedMilliseconds -lt 20000) { Start-Sleep -Milliseconds 5 }
+            $lags += $sw.ElapsedMilliseconds
+            Start-Sleep -Milliseconds 90
+        }
+        $sorted = @($lags | Sort-Object)
+        $script:result.keyLagMedianMs = $sorted[[int]($sorted.Count / 2)]
+        $script:result.keyLagWorstMs = $sorted[-1]
+        Note 'typing' @{ median = $sorted[[int]($sorted.Count / 2)]; worst = $sorted[-1] }
+        if ($sorted[-1] -gt 2000) { Problem "a key took $($sorted[-1]) ms to show" }
+        $tp = $focused.GetCurrentPattern([Windows.Automation.TextPattern]::Pattern)
+        foreach ($step in $steps) {
+            $orig, $repl = $step
+            $one = [ordered]@{ original = $orig; replacement = $repl }
+            # Scroll down to it with the mouse wheel (each is below the last).
+            $found = $tp.DocumentRange.FindText("$orig ", $false, $false)
+            if (-not $found) { Problem "'$orig' is not in the document"; continue }
+            $at = { @($found.GetBoundingRectangles())[0] }
+            [UiTest]::SetCursorPos([int]($wr.Left + 300), [int]($wr.Top + 400)) | Out-Null
+            foreach ($try in 1..80) {
+                $box = & $at
+                if ($box -and $box.Top -gt 120 -and $box.Bottom -lt $wr.Bottom - 60) { break }
+                [UiTest]::mouse_event(0x800, 0, 0, [uint32]([BitConverter]::ToUInt32([BitConverter]::GetBytes([int]-360), 0)), [UIntPtr]::Zero)
+                Start-Sleep -Milliseconds 350
+            }
+            Start-Sleep -Milliseconds 600
+            $one.top = [int](& $at).Top
+            try { $one.underlinedMs = Wait-For { param($s) $script:mark = @($s.underlines | Where-Object { $_.original -eq $orig })[0]; $null -ne $script:mark } 60000 "an underline on '$orig'" }
+            catch { Problem "'$orig' was never underlined"; Shot "missing-$orig"; $script:result.steps += [pscustomobject]$one; continue }
+            Assert-BoxInFront
+            $before = Read-Text
+            $n = [regex]::Matches($before, "\b$orig\b").Count
+            if ($n -ne 1) { Problem "'$orig' is in the planted text $n times"; continue }
+            $expected = [regex]::Replace($before, "\b$orig\b", $repl)
+            $card = Open-Card $script:mark "long-$repl"
+            $clicked = $clock.ElapsedMilliseconds
+            [UiTest]::Click([int]$card.accept[0], [int]$card.accept[1])
+            try { Wait-For { param($s) (Read-Text) -ne $before } 20000 'the text to change' | Out-Null; $one.textChangedMs = $clock.ElapsedMilliseconds - $clicked }
+            catch { Problem "accepting '$orig' never changed the text" }
+            # Anything wrong (a retry, a late paste) comes within a few seconds.
+            Start-Sleep -Milliseconds 5000
+            $now = Read-Text
+            $one.textOk = ($now -eq $expected)
+            if (-not $one.textOk) { Problem "after accepting '$orig' the document is '$now', expected '$expected'" }
+            $one.clipboardOk = ([Windows.Forms.Clipboard]::GetText() -eq $old)
+            if (-not $one.clipboardOk) { Problem "the clipboard holds '$([Windows.Forms.Clipboard]::GetText())' after accepting '$orig'" }
+            # The page must not jump away from the fix (to the caret, say).
+            $fixed = $tp.DocumentRange.FindText("$repl ", $false, $false)
+            $box = if ($fixed) { @($fixed.GetBoundingRectangles())[0] }
+            $one.topAfter = if ($box) { [int]$box.Top } else { 'out of view' }
+            if ($repl -ne 'receive' -and "$($one.topAfter)" -ne "$($one.top)") { Problem "accepting '$orig' scrolled the page: it was at $($one.top), now $($one.topAfter)" }
+            $one.error = [bool]((Sample).badge -like 'Error*')
+            if ($one.error) { Problem "OpenProof reported an error after accepting '$orig'" }
+            Shot "long-after-$repl"
+            $script:result.steps += [pscustomobject]$one
+            Note 'long step' $one
+        }
+        # Writing the whole text through UI Automation: does it keep the layout?
+        $flat = Read-Text
+        $vp = $null
+        if ($focused.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
+            try { $vp.SetValue($tp.DocumentRange.GetText(-1)); Start-Sleep -Milliseconds 1500; $script:result.setValueKeepsLayout = ((Read-Text) -eq $flat) } catch { $script:result.setValueKeepsLayout = "$_" }
+        }
+        $log = Join-Path $home_ 'logs\openproof.log'
+        $lines = if (Test-Path $log) { @(Get-Content $log) } else { @() }
+        $script:result.freezes = @($lines | Where-Object { $_ -match 'not responded' }).Count
+        $script:result.failedAccepts = @($lines | Where-Object { $_ -match 'accept: |replace: ' }).Count
+        if ($script:result.freezes) { Problem "OpenProof froze and restarted $($script:result.freezes) time(s)" }
+        if ($script:result.failedAccepts) { Problem "$($script:result.failedAccepts) line(s) about a failed accept in the log" }
+        $script:result.finalText = Read-Text
+        $script:result.pass = ($script:result.problems.Count -eq 0)
+    }
     function Assert-BoxInFront {
         $w = Box-Window
         $fgPid = 0; [UiTest]::GetWindowThreadProcessId([UiTest]::GetForegroundWindow(), [ref]$fgPid) | Out-Null
@@ -569,7 +670,7 @@ Add-Type -AssemblyName PresentationFramework
     $w = Box-Window
     $wr = New-Object UiTest+RECT
     [UiTest]::GetWindowRect($w.MainWindowHandle, [ref]$wr) | Out-Null
-    if ($Target -like 'chrome-gmail*') { [UiTest]::Click([int]($wr.Left + ($wr.Right - $wr.Left) * 0.6), [int]($wr.Top + 14)) }
+    if ($Target -like 'chrome-gmail*' -or $Scenario -eq 'long') { [UiTest]::Click([int]($wr.Left + ($wr.Right - $wr.Left) * 0.6), [int]($wr.Top + 14)) }
     else { [UiTest]::Click([int]($wr.Left + ($wr.Right - $wr.Left) * 0.85), [int]($wr.Top + ($wr.Bottom - $wr.Top) * 0.45)) }
     Start-Sleep -Milliseconds 400
     Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
@@ -578,7 +679,7 @@ Add-Type -AssemblyName PresentationFramework
     # Do the field's character offsets reach the text it reports? (Chrome
     # has counted line breaks between blocks differently.)
     $tpat = $null
-    if ($focused.TryGetCurrentPattern([Windows.Automation.TextPattern]::Pattern, [ref]$tpat)) {
+    if ($Scenario -ne 'long' -and $focused.TryGetCurrentPattern([Windows.Automation.TextPattern]::Pattern, [ref]$tpat)) {
         $doc = $tpat.DocumentRange; $all = $doc.GetText(20000); $drift = $null
         for ($k = 1; $k -le $all.Length; $k++) {
             $r = $doc.Clone()
@@ -597,6 +698,7 @@ Add-Type -AssemblyName PresentationFramework
     if ($Scenario -eq 'rephrase') { Run-Rephrase; return }
     if ($Scenario -eq 'proofread-ignore-all') { Run-ProofreadIgnoreAll; return }
     if ($Scenario -eq 'badge-drag') { Run-BadgeDrag; return }
+    if ($Scenario -eq 'long') { Run-Long; return }
     $ms = Wait-For { param($s) $s.underlines.Count -ge 1 } ($TimeoutSec * 1000) 'the first underline'
     $result.firstUnderlineMs = $ms
     if ($Scenario -notin 'accept-while-busy', 'chunk-accept', 'accept-all') {

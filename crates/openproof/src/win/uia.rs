@@ -9,9 +9,11 @@ use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId};
 use windows::core::BSTR;
 
-/// Longest text read from a field. Longer documents are checked from their
-/// selection only.
-const MAX_CHARS: i32 = 20_000;
+/// Longest text read from a field. Fields are read whole: a text cut short
+/// can't show whether a fix went in, and writing it back would lose the rest.
+/// The engine limits how much of it goes to the model (`MAX_CHECKED`).
+/// Reading is cheap (27,000 characters took 9 ms in Chrome).
+const MAX_CHARS: i32 = 2_000_000;
 
 pub struct Uia {
     automation: IUIAutomation,
@@ -252,8 +254,7 @@ impl Uia {
             let len = needle.encode_utf16().count() as i32;
             let range = doc.Clone().map_err(|e| format!("Clone: {e}"))?;
             let _ = range.MoveEndpointByRange(TextPatternRangeEndpoint_End, &range, TextPatternRangeEndpoint_Start);
-            let _ = range.MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Character, start + len);
-            let _ = range.MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, start);
+            let _ = move_on(&range, start, len);
             let held = range.GetText(MAX_CHARS).map(|b| b.to_string()).unwrap_or_default();
             if norm(&held) == norm(needle) && !needle.is_empty() {
                 return Ok((range, true));
@@ -293,12 +294,18 @@ impl Uia {
             if !test_flaky() && self.selection_is(&tp, expect) {
                 return Ok("selected");
             }
-            let norm = |s: &str| s.replace("\r\n", "\n").replace('\u{a0}', " ").trim().to_string();
-            match super::input::copy_selection() {
-                Some(c) if norm(&c) == norm(expect) => Ok("selected, checked by copying"),
-                Some(c) => Err(format!("the selection holds {:?}, not {expect:?}", c.chars().take(60).collect::<String>())),
-                None => Err("nothing was selected".into()),
-            }
+            self.selection_copies_as(expect).map(|()| "selected, checked by copying")
+        }
+    }
+
+    /// Makes sure Ctrl+C copies `expect`. The app takes keys in order, so
+    /// this also shows that keys sent before it have had their effect.
+    pub fn selection_copies_as(&self, expect: &str) -> Result<(), String> {
+        let norm = |s: &str| s.replace("\r\n", "\n").replace('\u{a0}', " ").trim().to_string();
+        match super::input::copy_selection() {
+            Some(c) if norm(&c) == norm(expect) => Ok(()),
+            Some(c) => Err(format!("the selection holds {:?}, not {expect:?}", c.chars().take(60).collect::<String>())),
+            None => Err("nothing was selected".into()),
         }
     }
 
@@ -377,22 +384,31 @@ impl Uia {
         }
     }
 
-    /// A text range covering UTF-16 offsets `start..end` of the field,
-    /// checked to hold `expect`.
-    pub fn range_at(&self, element: &IUIAutomationElement, start: usize, end: usize, expect: &str) -> Option<IUIAutomationTextRange> {
+    /// The whole text of a field, as a range.
+    pub fn document(&self, element: &IUIAutomationElement) -> Option<IUIAutomationTextRange> {
+        unsafe { element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).ok()?.DocumentRange().ok() }
+    }
+
+    /// The range of `len` UTF-16 units starting `skip` after the start of
+    /// `from`, checked to hold `expect`. Chrome takes time for every
+    /// character moved over (11 microseconds), on the thread that also
+    /// handles its typing, so start from the nearest range known already.
+    pub fn range_after(&self, from: &IUIAutomationTextRange, skip: usize, len: usize, expect: &str) -> Option<IUIAutomationTextRange> {
         unsafe {
-            let tp = element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).ok()?;
-            let range = tp.DocumentRange().ok()?;
+            let range = from.Clone().ok()?;
             range.MoveEndpointByRange(TextPatternRangeEndpoint_End, &range, TextPatternRangeEndpoint_Start).ok()?;
-            range.MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Character, end as i32).ok()?;
-            range.MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, start as i32).ok()?;
-            let got = range.GetText(MAX_CHARS).ok()?.to_string();
-            if got.trim() == expect.trim() {
-                return Some(range);
-            }
-            // Offsets can drift (embedded objects, line breaks); search instead.
-            let doc = tp.DocumentRange().ok()?;
-            doc.FindText(&BSTR::from(expect), false, false).ok()
+            move_on(&range, skip as i32, len as i32).ok()?;
+            (range.GetText(MAX_CHARS).ok()?.to_string().trim() == expect.trim()).then_some(range)
+        }
+    }
+
+    /// The first copy of `expect` after the start of `from`, for when the
+    /// offsets have drifted (embedded objects, line breaks).
+    pub fn find_after(&self, document: &IUIAutomationTextRange, from: &IUIAutomationTextRange, expect: &str) -> Option<IUIAutomationTextRange> {
+        unsafe {
+            let rest = document.Clone().ok()?;
+            rest.MoveEndpointByRange(TextPatternRangeEndpoint_Start, from, TextPatternRangeEndpoint_Start).ok()?;
+            rest.FindText(&BSTR::from(expect), false, false).ok()
         }
     }
 
@@ -513,6 +529,17 @@ impl Uia {
         }
     }
 
+    /// Whether the line the caret is on is in view.
+    pub fn caret_in_view(&self, element: &IUIAutomationElement) -> bool {
+        let line = || unsafe {
+            let tp = element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)?;
+            let line = tp.GetSelection()?.GetElement(0)?.Clone()?;
+            line.ExpandToEnclosingUnit(TextUnit_Line)?;
+            windows::core::Result::Ok(line)
+        };
+        line().is_ok_and(|line| !self.range_rects(&line).is_empty())
+    }
+
     /// Puts the caret at a UTF-16 offset.
     pub fn set_caret(&self, element: &IUIAutomationElement, offset: usize) {
         unsafe {
@@ -539,10 +566,21 @@ impl Uia {
     }
 }
 
-/// Windows clipboard and UIA may expose the same line break differently.
+/// Moves an empty range `skip` characters on and grows it to `len`.
+unsafe fn move_on(range: &IUIAutomationTextRange, skip: i32, len: i32) -> windows::core::Result<()> {
+    unsafe {
+        range.MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Character, skip + len)?;
+        range.MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, skip)?;
+        Ok(())
+    }
+}
+
+/// Windows clipboard and UIA may expose the same line break differently, and
+/// web editors turn a space beside an edit into a no-break space and back.
 /// Do not trim or collapse spaces: real user edits must still be detected.
 pub fn same_text(left: &str, right: &str) -> bool {
-    left == right || left.replace("\r\n", "\n") == right.replace("\r\n", "\n")
+    let norm = |s: &str| s.replace("\r\n", "\n").replace('\u{a0}', " ");
+    left == right || norm(left) == norm(right)
 }
 
 #[cfg(test)]
@@ -550,6 +588,7 @@ mod text_tests {
     #[test]
     fn line_endings_match_but_actual_edits_do_not() {
         assert!(super::same_text("Hello.\r\nNext.", "Hello.\nNext."));
+        assert!(super::same_text("one\u{a0}tool and", "one tool and"));
         assert!(!super::same_text("Hello. ", "Hello."));
         assert!(!super::same_text("Hello", "Hello."));
         assert!(!super::same_text("Hello.\nNext.", "Hello. Next."));

@@ -515,7 +515,7 @@ impl Engine {
                 let rejects = |original: &str, replacement: &str| self.lists.lock().unwrap().rejects(original, replacement);
                 let clarity = req.clarity && self.config.lock().unwrap().clarity;
                 let mut budget = req.model_budget.unwrap_or(usize::MAX);
-                for sentence in text::split_sentences(text) {
+                for sentence in checked_sentences(text) {
                     if req.only_complete && !sentence.complete {
                         continue;
                     }
@@ -612,7 +612,7 @@ impl Engine {
             let c = self.config.lock().unwrap();
             (c.dialect_name(), req.clarity && c.clarity)
         };
-        text::split_sentences(&req.text).into_iter().any(|sentence| {
+        checked_sentences(&req.text).any(|sentence| {
             let s = &req.text[sentence.range.clone()];
             if (req.only_complete && !sentence.complete) || s.split_whitespace().count() < 2 || !s.chars().any(char::is_alphabetic) {
                 return false;
@@ -802,8 +802,7 @@ impl Engine {
         let fixed = |s: &str| self.cache.lock().unwrap().contains_key(&self.correction_key(s, dialect, &fix_style));
         let worded = |s: &str| self.clarity_cache.lock().unwrap().contains_key(&clarity_key(s, dialect));
         // (sentence, whether its wording may need a look)
-        let todo: Vec<(&str, bool)> = text::split_sentences(text)
-            .into_iter()
+        let todo: Vec<(&str, bool)> = checked_sentences(text)
             .filter(|s| s.complete || !req.only_complete)
             .map(|s| (&text[s.range.clone()], clarity && s.complete))
             .filter(|(s, _)| s.split_whitespace().count() >= 2 && s.chars().any(char::is_alphabetic))
@@ -943,6 +942,15 @@ fn accept_correction(original: &str, corrected: &str) -> Option<Vec<Edit>> {
 /// single slips never get rewritten (and cost no extra model call).
 fn looks_garbled(fixes: &Option<Vec<Edit>>) -> bool {
     fixes.as_ref().is_none_or(|e| e.len() >= 2)
+}
+
+/// Longer texts are checked up to here (in bytes), which bounds what opening
+/// one costs: about a model call for every 100 characters.
+const MAX_CHECKED: usize = 100_000;
+
+/// The sentences of `text` that are checked.
+fn checked_sentences(text: &str) -> impl Iterator<Item = text::Sentence> {
+    text::split_sentences(text).into_iter().take_while(|s| s.range.end <= MAX_CHECKED)
 }
 
 fn clarity_key(sentence: &str, dialect: &str) -> u64 {
@@ -1086,6 +1094,14 @@ fn write_lines(path: &std::path::Path, lines: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::accept_correction;
+
+    #[test]
+    fn a_grant_bid_is_checked_to_its_end_and_a_book_up_to_the_limit() {
+        let sentence = "The team kept a separate record for each shop. ";
+        let bid = sentence.repeat(600); // 28,200 characters
+        assert_eq!(super::checked_sentences(&bid).count(), 600);
+        assert_eq!(super::checked_sentences(&sentence.repeat(20_000)).last().map(|s| s.range.end <= super::MAX_CHECKED), Some(true));
+    }
 
     #[test]
     fn clarity_keeps_real_rewrites_only() {

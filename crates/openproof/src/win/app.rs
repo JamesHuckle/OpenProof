@@ -469,6 +469,8 @@ fn field_request(f: &Focused, only_complete: bool) -> CheckRequest {
 /// whole text.
 const REPHRASE: &str = "Rephrase it so it reads clearly and naturally. Keep my meaning, facts and voice.";
 
+/// How long an app has to show a pasted fix (ms).
+const PASTE_SHOWS_MS: u64 = 4000;
 /// Pause after typing before an automatic check (ms).
 const TYPING_PAUSE_MS: u64 = 900;
 /// After this long without changes the unfinished last sentence is
@@ -1171,7 +1173,9 @@ impl Worker {
             }
             return;
         }
-        let caret = self.uia.caret_offset(&f.element);
+        // A caret out of view stays at the fix: putting it back would scroll
+        // the page away from what the user is reading.
+        let caret = self.uia.caret_offset(&f.element).filter(|_| self.uia.caret_in_view(&f.element));
         // Replace the flagged words with enough of their neighbours to be
         // found by their text (a missing comma has none of its own); failing
         // that, the whole sentence.
@@ -1179,10 +1183,12 @@ impl Worker {
         let (old_words, new_words) = (&current[span.clone()], format!("{}{}{}", &current[span.start..start], s.replacements[0], &current[end..span.end]));
         let done = match self.replace_in_field(&f, &current, span.start, old_words, &new_words) {
             Ok(r) => Ok(r),
-            Err(why) => {
+            // Only while nothing has changed: `at` is a place in `current`.
+            Err(why) if self.uia.element_text(&f.element).is_some_and(|now| super::uia::same_text(&now, &current)) => {
                 log(&format!("accept: replacing the words failed in {} ({why}); replacing the sentence", f.process));
                 self.replace_in_field(&f, &current, at, &old, &new)
             }
+            failed => failed,
         };
         match done {
             Ok((how, now, by_offsets)) => {
@@ -1231,13 +1237,20 @@ impl Worker {
             return Err(format!("{app} was no longer in front after OpenProof selected the words, so nothing was changed."));
         }
         watchdog::WORKER.now(format!("changing the text in {app}: pasting"));
+        let expected = format!("{}{new}{}", &current[..at], &current[at + old.len()..]);
+        // The fix stays on the clipboard until the app shows it: an app that
+        // is busy reads the clipboard late, and would paste whatever the user
+        // had copied before instead (James's bid in Chrome, 2026-11-30).
+        let mut seen = None;
         if !super::uia::test_flaky()
-            && let Err(e) = input::paste_text(new)
+            && let Err(input::PasteError::Clipboard(e)) = input::paste_verified(new, || {
+                seen = self.uia.wait_for_text(&f.element, current, &expected, PASTE_SHOWS_MS);
+                seen.as_deref().is_some_and(|now| super::uia::same_text(now, &expected))
+            })
         {
             log(&format!("accept: the clipboard is busy ({e}); typing instead"));
         }
-        let expected = format!("{}{new}{}", &current[..at], &current[at + old.len()..]);
-        if let Some(now) = self.uia.wait_for_text(&f.element, current, &expected, if super::uia::test_flaky() { 0 } else { 1500 }) {
+        if let Some(now) = seen {
             return if super::uia::same_text(&now, &expected) {
                 Ok((format!("{found}{how}, pasted"), now, by_offsets))
             } else {
@@ -1246,7 +1259,8 @@ impl Worker {
             };
         }
         // Nothing changed: type it over the selection, once it is certain
-        // the words are still there and selected (never twice).
+        // the words are still there and selected, and that the paste is not
+        // merely late (never twice).
         let refused = format!("{app} did not accept the paste, so nothing was changed.");
         if new.contains('\n') {
             return Err(refused);
@@ -1254,7 +1268,7 @@ impl Worker {
         if !input::restore_keyboard_focus(f.hwnd, f.keyboard_hwnd) {
             return Err(lost_focus());
         }
-        let how = self.uia.select_checked(&f.element, &range, old).map_err(|e| {
+        let how = self.uia.select_checked(&f.element, &range, old).and_then(|how| self.uia.selection_copies_as(old).map(|()| how)).map_err(|e| {
             log(&format!("replace: the paste did not land in {}, then the words could not be selected again: {e}", f.process));
             refused.clone()
         })?;
@@ -1596,12 +1610,14 @@ impl Worker {
                 if input::copy_selection().as_deref() != Some(original) {
                     return Err(format!("{app} did not accept the change, and Ctrl+A did not select exactly this text. Nothing was changed."));
                 }
-                input::paste_text(final_text).map_err(|e| format!("The clipboard is busy ({e}), so nothing was changed."))?;
-                if self.uia.wait_for_text(&f.element, original, final_text, 1500).as_deref() == Some(final_text) {
-                    Ok(())
-                } else {
-                    Err(format!("OpenProof pasted the change, but {app} did not show it. Check the text."))
-                }
+                input::paste_verified(final_text, || {
+                    self.uia.wait_for_text(&f.element, original, final_text, PASTE_SHOWS_MS).is_some_and(|now| super::uia::same_text(&now, final_text))
+                })
+                .map_err(|e| match e {
+                    input::PasteError::Clipboard(e) => format!("The clipboard is busy ({e}), so nothing was changed."),
+                    input::PasteError::Blocked => "Windows blocked the paste keystroke, so nothing was changed.".into(),
+                    input::PasteError::NotShown => format!("OpenProof pasted the change, but {app} did not show it. Check the text."),
+                })
             }
             Source::Selection(f) => {
                 let app = app_name(&f.process);
@@ -1758,7 +1774,7 @@ fn review_request(text: String, app: &str, title: &str) -> CheckRequest {
 }
 
 /// Appends a line to logs/openproof.log (kept under 1 MB).
-fn log(line: &str) {
+pub(super) fn log(line: &str) {
     use std::io::Write;
     let path = Paths::discover().logs().join("openproof.log");
     let _ = std::fs::create_dir_all(Paths::discover().logs());

@@ -30,8 +30,9 @@
   const kind = q.get('kind') || 'textarea';
   const text = q.get('text') || '';
   const host = document.getElementById('host');
-  const box = document.createElement(kind === 'textarea' ? 'textarea' : 'div');
+  const box = document.createElement(kind === 'textarea' ? 'textarea' : kind === 'long' ? 'main' : 'div');
   box.id = 't';
+  let plants = []; // long: the elements holding the mistakes the test fixes
   let lines = null; // gmail: the lines being written (the signature stays out)
   if (kind === 'textarea') box.value = text;
   else if (kind === 'gmail-pasted') {
@@ -79,6 +80,28 @@
     main.appendChild(reply);
     wrap.append(nav, main);
     host.appendChild(wrap);
+  } else if (kind === 'long') {
+    // A long document in one editable <main> (James's grant bid of
+    // 2026-11-30): headings, paragraphs with bold and spans, lists, tables,
+    // about 27,000 characters and a mistake in every third paragraph. The
+    // elements with a class "plant" hold the mistakes the test accepts:
+    // near the start, in a table cell, in a list and past 20,000 characters.
+    box.contentEditable = 'true';
+    box.style.cssText = 'width: auto; height: auto; min-height: 260px; overflow: visible; white-space: normal;';
+    const html = ['<h1>Open Workshop: A shared toolkit and benchmark for small repair shops</h1>',
+      '<p><b>Open Workshop sets a common standard for small repair shops.</b> <span class="plant">Each site recieved the same kit, and the trials ran for a full year.</span> The kit is open to everyone.</p>'];
+    for (let n = 1; n <= 65; n++) {
+      html.push(`<h2>Part ${n}</h2>`);
+      html.push(`<p><span class="rt">Method ${n}</span>. The team kept a ${n % 3 ? 'separate' : 'seperate'} record for workshop number ${n}, with one page for each week. Every page lists the tools that were used, who used them, and how long each repair took from start to finish. A visitor checks the pages once a month &amp; signs them. The results of part ${n} go to the shared archive, where anyone may read them.</p>`);
+      if (n % 5 === 0) html.push(`<table border="1"><tr><th>Item</th><th>Count</th><th>Notes</th></tr>${[1, 2, 3, 4].map(r => `<tr><td>Bench ${n}.${r}</td><td>${n * r}</td><td>${n === 20 && r === 2 ? '<span class="plant">This is the clamp wich holds the part during the test.</span>' : `Checked by the second team in week ${r} of the trial.`}</td></tr>`).join('')}</table>`);
+      if (n === 12) html.push('<ul><li><b>Cost gap</b>: the difference between the two budgets.</li><li><span class="plant">The second group will recieve their parts in the spring.</span></li></ul>');
+      if (n === 63) html.push('<p><span class="plant">We will meet agian in the summer to agree the next steps.</span> Nobody has to travel for it.</p>');
+    }
+    box.innerHTML = html.join('\n');
+    // A page this size can be busy when Ctrl+V arrives, and read the
+    // clipboard late.
+    box.addEventListener('keydown', e => { if (e.ctrlKey && e.key.toLowerCase() === 'v') for (const until = performance.now() + 700; performance.now() < until;); });
+    plants = [...box.querySelectorAll('.plant')].map(e => e.parentElement);
   } else { box.contentEditable = 'true'; box.textContent = text; }
   if (kind !== 'gmail' && kind !== 'gmail-pasted') host.appendChild(box);
   // Gmail: what is written above the signature (Enter makes sibling <div>s).
@@ -91,14 +114,23 @@
     return (sig >= 0 ? t.slice(0, sig) : t).replace(/\s+$/, '');
   };
   // Gmail's own windows are titled "... - Gmail"; OpenProof's Gmail profile matches on it.
-  const show = () => { document.title = 'OPT|' + read().replace(/\n/g, '\\n') + (kind.startsWith('gmail') ? ' - Gmail' : ''); };
+  // long: the paragraphs with the planted mistakes, then the length and a
+  // checksum of all the rest, so a change anywhere else shows too.
+  const readLong = () => {
+    const held = plants.map(p => p.isConnected ? p.textContent : 'GONE');
+    let rest = box.innerText, h = 0;
+    for (const t of held) rest = rest.replace(t, '');
+    for (let i = 0; i < rest.length; i++) h = (Math.imul(h, 31) + rest.charCodeAt(i)) | 0;
+    return held.join('~') + `~rest ${rest.length} ${h >>> 0}`;
+  };
+  const show = () => { document.title = 'OPT|' + (kind === 'long' ? readLong() : read()).replace(/\n/g, '\\n') + (kind.startsWith('gmail') ? ' - Gmail' : ''); };
   box.addEventListener('input', show);
   new MutationObserver(show).observe(box, { childList: true, subtree: true, characterData: true });
   show();
   box.focus();
   // Caret at the end of the draft, as when you click into it to finish it.
   if (kind === 'textarea') box.setSelectionRange(text.length, text.length);
-  else { const r = document.createRange(); r.selectNodeContents(lines || box); r.collapse(false); const s = getSelection(); s.removeAllRanges(); s.addRange(r); }
+  else { const r = document.createRange(); r.selectNodeContents(kind === 'long' ? plants[0].lastChild : lines || box); r.collapse(false); const s = getSelection(); s.removeAllRanges(); s.addRange(r); }
   if (lines) lines.closest('.reply').scrollIntoView({ block: 'start' });
 </script>
 </body>
