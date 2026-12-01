@@ -11,7 +11,7 @@ in a real text box, and measures what they would notice.
      changes and the underline goes, noting any flicker (the badge going
      back to "checking", other underlines vanishing and coming back).
   3. Checks the final text exactly, and writes result.json, events.jsonl,
-     screenshots and OpenProof's log to -Out.
+     screenshots and OpenProof's log to -Out. Exits 0 only on PASS.
 
 It sends real mouse and keyboard input: run it on a desktop nobody is
 using (the cloud test VM), never on your own.
@@ -34,6 +34,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $Flaky = $Target.EndsWith('+flaky')
 $Target = $Target -replace '\+flaky$', ''
+if ($Scenario -eq 'long' -and $Target -ne 'chrome-long') { throw "-Scenario long needs -Target chrome-long, not $Target" }
 $ProgressPreference = 'SilentlyContinue'
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 Add-Type @'
@@ -163,6 +164,8 @@ mode = "remote"
 $llm
 "@ | Set-Content (Join-Path $home_ 'config.toml') -Encoding ASCII
 $cardFile = Join-Path $work 'card.json'
+$chromeProfile = Join-Path $work 'chrome'
+$chrome = 'C:\Program Files\Google\Chrome\Application\chrome.exe'
 
 $started = @()
 $result = [ordered]@{ target = $Target; flaky = $Flaky; scenario = $Scenario; model = $Model; delayMs = $DelayMs; pass = $false; steps = @(); problems = @() }
@@ -170,15 +173,15 @@ function Problem([string]$m) { $script:result.problems += $m; Note 'PROBLEM' $m 
 
 try {
     if ($Model -eq 'gemini' -and -not [Environment]::GetEnvironmentVariable($KeyEnv)) { throw "no API key in `$env:$KeyEnv" }
+    if (-not (Test-Path -LiteralPath $Exe -PathType Leaf) -and -not (Get-Command $Exe -CommandType Application -ErrorAction SilentlyContinue)) { throw "no OpenProof at $Exe" }
+    if ($Target -like 'chrome-*' -and -not (Test-Path -LiteralPath $chrome -PathType Leaf)) { throw "no Chrome at $chrome" }
     if ($Model -eq 'fake') { $fake = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'fake-llm.ps1'), '-Port', $port, '-Rules', $rulesFile, '-Log', (Join-Path $Out 'model-requests.jsonl') -WindowStyle Hidden -PassThru
     $started += $fake }
 
     # --- The text box --------------------------------------------------------
-    $chromeProfile = Join-Path $work 'chrome'
     if ($Target -like 'chrome-*') {
         $kind = @{ 'chrome-textarea' = 'textarea'; 'chrome-editable' = 'editable'; 'chrome-gmail' = 'gmail'; 'chrome-gmail-pasted' = 'gmail-pasted'; 'chrome-long' = 'long' }[$Target]
         $url = ([Uri](Join-Path $PSScriptRoot 'page.html')).AbsoluteUri + "?kind=$kind&text=" + [Uri]::EscapeDataString($draft)
-        $chrome = 'C:\Program Files\Google\Chrome\Application\chrome.exe'
         $b = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea
         $box = Start-Process $chrome -ArgumentList "--user-data-dir=`"$chromeProfile`"", '--no-first-run', '--no-default-browser-check', '--disable-features=Translate', "--window-position=0,0", "--window-size=$([Math]::Min(1100, $b.Width)),$([Math]::Min(700, $b.Height))", '--new-window', "`"$url`"" -PassThru
         $started += $box
@@ -363,7 +366,6 @@ Add-Type -AssemblyName PresentationFramework
         $script:result.typingMs = $doneTyping
         try { $script:result.settledAfterTypingMs = Wait-Settled 60000 } catch { Problem "$_" }
         $script:result.finalText = Read-Text
-        $script:result.pass = ($script:result.problems.Count -eq 0)
     }
     # James's email: "robotsss" must be underlined and fixed with its "?"
     # kept; the right-click must open the card, not Chrome's menu; deleting
@@ -403,7 +405,6 @@ Add-Type -AssemblyName PresentationFramework
         Note 'delete test' @{ goneMs = $script:result.underlineGoneAfterDeleteMs; text = (Read-Text) }
         Shot 'deleted'
         $script:result.finalText = Read-Text
-        $script:result.pass = ($script:result.problems.Count -eq 0)
     }
     # Ignore all: the card's link hides every underline at once, the text
     # stays as it is and the badge shows clean.
@@ -428,7 +429,6 @@ Add-Type -AssemblyName PresentationFramework
         [Windows.Forms.SendKeys]::SendWait(' Let me know wich day suits.')
         try { Wait-For { param($s) $s.underlines | Where-Object { $_.original -eq 'wich' } } 30000 "an underline on 'wich'" | Out-Null } catch { Problem "'wich' was not flagged after Ignore all" }
         $script:result.finalText = Read-Text
-        $script:result.pass = ($script:result.problems.Count -eq 0)
     }
     # Rephrase: a right-click on the badge opens the panel on the Proofread
     # tab with the whole text reworded; Enter applies it. It ignores nothing,
@@ -467,7 +467,6 @@ Add-Type -AssemblyName PresentationFramework
         try { Wait-For { param($s) $s.underlines | Where-Object { $_.original -eq 'agian' } } 30000 "an underline on 'agian'" | Out-Null } catch { Problem "'agian' was not flagged after rephrasing" }
         Shot 'checking-again'
         $script:result.finalText = Read-Text
-        $script:result.pass = ($script:result.problems.Count -eq 0)
     }
     # Ignore all in the Proofread view (right-click on the badge, then
     # Delete, as the panel's Ignore all button does): the text stays as it
@@ -506,7 +505,6 @@ Add-Type -AssemblyName PresentationFramework
         [Windows.Forms.SendKeys]::SendWait(' Thanks agian for the help.')
         try { Wait-For { param($s) $s.underlines | Where-Object { $_.original -eq 'agian' } } 30000 "an underline on 'agian'" | Out-Null } catch { Problem "'agian' was not flagged after Ignore all" }
         $script:result.finalText = Read-Text
-        $script:result.pass = ($script:result.problems.Count -eq 0)
     }
     # Badge drag: the badge moves with the mouse and stays where it is dropped
     # (saved for this app in badge-position.txt) while the field is edited and re-checked;
@@ -559,7 +557,6 @@ Add-Type -AssemblyName PresentationFramework
         while (-not (Test-ReviewOpen) -and $sw.ElapsedMilliseconds -lt 10000) { Start-Sleep -Milliseconds 100 }
         if (Test-ReviewOpen) { Start-Sleep -Milliseconds 800; Shot 'review'; [Windows.Forms.SendKeys]::SendWait('{ESC}') } else { Problem 'clicking the moved badge did not open the review' }
         $script:result.finalText = Read-Text
-        $script:result.pass = ($script:result.problems.Count -eq 0)
     }
     # Long: a 27,000-character document with 25 mistakes. Types in
     # it while everything is underlined (the keys must land promptly and
@@ -652,7 +649,6 @@ Add-Type -AssemblyName PresentationFramework
         if ($script:result.freezes) { Problem "OpenProof froze and restarted $($script:result.freezes) time(s)" }
         if ($script:result.failedAccepts) { Problem "$($script:result.failedAccepts) line(s) about a failed accept in the log" }
         $script:result.finalText = Read-Text
-        $script:result.pass = ($script:result.problems.Count -eq 0)
     }
     function Assert-BoxInFront {
         $w = Box-Window
@@ -692,125 +688,129 @@ Add-Type -AssemblyName PresentationFramework
     Assert-BoxInFront
 
     $expectN = $steps.Count
-    if ($Scenario -eq 'typing') { Run-Typing; return }
-    if ($Scenario -eq 'email') { Run-Email; return }
-    if ($Scenario -eq 'ignore-all') { Run-IgnoreAll; return }
-    if ($Scenario -eq 'rephrase') { Run-Rephrase; return }
-    if ($Scenario -eq 'proofread-ignore-all') { Run-ProofreadIgnoreAll; return }
-    if ($Scenario -eq 'badge-drag') { Run-BadgeDrag; return }
-    if ($Scenario -eq 'long') { Run-Long; return }
-    $ms = Wait-For { param($s) $s.underlines.Count -ge 1 } ($TimeoutSec * 1000) 'the first underline'
-    $result.firstUnderlineMs = $ms
-    if ($Scenario -notin 'accept-while-busy', 'chunk-accept', 'accept-all') {
-        $ms2 = Wait-For { param($s) $s.underlines.Count -ge $expectN } ($TimeoutSec * 1000) "$expectN underlines"
-        $result.allUnderlinesMs = $ms + $ms2
-    }
-    Shot 'underlined'
-    $s = Sample
-    $extra = @($s.underlines | Where-Object { $o = $_.original; -not ($steps | Where-Object { $_[0] -eq $o }) })
-    if ($extra -and $Scenario -notin 'chunk-accept', 'accept-all') { Problem "unexpected underlines: $(($extra | ForEach-Object { $_.original }) -join ' | ')" }
-
-    if ($Scenario -eq 'type-then-accept') {
-        # Keep typing at the end while the first checks are still coming in.
-        Assert-BoxInFront
-        [Windows.Forms.SendKeys]::SendWait(' Let me know wich day suits.')
-        $steps = @(, @('wich', 'which')) + $steps
-        Note 'typed a new sentence'
-    }
-
-    if ($Scenario -eq 'accept-all') { Run-AcceptAll; $steps = @() }
-    if ($Scenario -eq 'chunk-accept') {
-        # Passage marks: let the whole-passage proofread land, then accept
-        # each passage until none is left.
-        Start-Sleep -Seconds 8
-        Shot 'passages'
-        foreach ($round in 1..4) {
-            $m = @((Sample).underlines) | Select-Object -First 1
-            if (-not $m) { break }
-            Assert-BoxInFront
-            $card = Open-Card $m "passage-$round"
-            $before = Read-Text
-            [UiTest]::Click([int]$card.accept[0], [int]$card.accept[1])
-            Note 'clicked Accept on a passage' @{ original = $m.original }
-            $stepResult = [ordered]@{ original = $m.original }
-            try { $stepResult.textChangedMs = Wait-For { param($s) (Read-Text) -ne $before } 20000 'the passage to change' }
-            catch { Problem "accepting the passage never changed the text" }
-            Start-Sleep -Milliseconds 2500
-            $stepResult.after = Read-Text
-            $result.steps += [pscustomobject]$stepResult
-            Note 'passage done' $stepResult
-        }
-        $steps = @()
-    }
-
-    $expected = Read-Text
-    foreach ($step in $steps) {
-        $orig, $repl, $nth = $step
-        if ($null -eq $nth) { $nth = 0 }
-        $stepResult = [ordered]@{ original = $orig; replacement = $repl }
-        Assert-BoxInFront
-        $mark = $null
-        Wait-For { param($s) $script:mark = @($s.underlines | Where-Object { $_.original -eq $orig } | Sort-Object { $_.rects[0][1] }, { $_.rects[0][0] })[$nth]; $null -ne $script:mark } ($TimeoutSec * 1000) "an underline on '$orig' (#$nth)" | Out-Null
-        $card = Open-Card $mark "card-$($repl -replace '[^\w]', '')"
-        $before = Read-Text
-        $at = -1; foreach ($i in 0..$nth) { $at = $before.IndexOf($orig, $at + 1) }
-        $expected = $before.Substring(0, $at) + $repl + $before.Substring($at + $orig.Length)
-        $visibleAtClick = @((Sample).underlines | ForEach-Object { $_.original })
-        $clickAt = $clock.ElapsedMilliseconds
-        [UiTest]::Click([int]$card.accept[0], [int]$card.accept[1])
-        Note 'clicked Accept' @{ original = $orig; card = $card.category }
-        $stepResult.cardCategory = $card.category
-        # The text box changes...
-        try {
-            $stepResult.textChangedMs = Wait-For { param($s) (Read-Text) -ne $before } 20000 "the text to change after accepting '$orig'"
-        } catch { Problem "accepting '$orig' never changed the text"; $stepResult.textChangedMs = $null }
-        Start-Sleep -Milliseconds 300
-        $now = Read-Text
-        $stepResult.textOk = ($now -eq $expected)
-        if (-not $stepResult.textOk) { Problem "after accepting '$orig' the text is '$now', expected '$expected'" }
-        # ...and its underline goes, the others stay where they are.
-        # (Those already on screen when Accept was clicked.)
-        $remaining = @($steps | Select-Object -Skip ([array]::IndexOf($steps, $step) + 1) | ForEach-Object { $_[0] } | Where-Object { $visibleAtClick -contains $_ })
-        $sameLeft = @($visibleAtClick | Where-Object { $_ -eq $orig }).Count - 1
-        $flicker = @()
-        try {
-            $stepResult.settledMs = Wait-For {
-                param($s)
-                $have = @($s.underlines | ForEach-Object { $_.original })
-                if ($s.badge -like 'Checking*') { $script:flicker += "checking@$($s.at)" }
-                $missing = @($remaining | Where-Object { $have -notcontains $_ })
-                if ($missing) { $script:flicker += "missing:$($missing -join ',')@$($s.at)" }
-                (@($have | Where-Object { $_ -eq $orig }).Count -le $sameLeft) -and -not $missing
-            } 20000 "the underline on '$orig' to go"
-        } catch { Problem "the underline on '$orig' did not go (or others vanished) within 20 s" }
-        # Watch a little longer for a late reload.
-        $sw = [Diagnostics.Stopwatch]::StartNew()
-        while ($sw.ElapsedMilliseconds -lt 2500) {
+    switch ($Scenario) {
+        'typing' { Run-Typing }
+        'email' { Run-Email }
+        'ignore-all' { Run-IgnoreAll }
+        'rephrase' { Run-Rephrase }
+        'proofread-ignore-all' { Run-ProofreadIgnoreAll }
+        'badge-drag' { Run-BadgeDrag }
+        'long' { Run-Long }
+        default {
+            $ms = Wait-For { param($s) $s.underlines.Count -ge 1 } ($TimeoutSec * 1000) 'the first underline'
+            $result.firstUnderlineMs = $ms
+            if ($Scenario -notin 'accept-while-busy', 'chunk-accept', 'accept-all') {
+                $ms2 = Wait-For { param($s) $s.underlines.Count -ge $expectN } ($TimeoutSec * 1000) "$expectN underlines"
+                $result.allUnderlinesMs = $ms + $ms2
+            }
+            Shot 'underlined'
             $s = Sample
-            $have = @($s.underlines | ForEach-Object { $_.original })
-            if (@($have | Where-Object { $_ -eq $orig }).Count -gt $sameLeft) { $flicker += "reappeared@$($s.at)" }
-            if ($s.badge -like 'Checking*') { $flicker += "checking@$($s.at)" }
-            Start-Sleep -Milliseconds 60
+            $extra = @($s.underlines | Where-Object { $o = $_.original; -not ($steps | Where-Object { $_[0] -eq $o }) })
+            if ($extra -and $Scenario -notin 'chunk-accept', 'accept-all') { Problem "unexpected underlines: $(($extra | ForEach-Object { $_.original }) -join ' | ')" }
+
+            if ($Scenario -eq 'type-then-accept') {
+                # Keep typing at the end while the first checks are still coming in.
+                Assert-BoxInFront
+                [Windows.Forms.SendKeys]::SendWait(' Let me know wich day suits.')
+                $steps = @(, @('wich', 'which')) + $steps
+                Note 'typed a new sentence'
+            }
+
+            if ($Scenario -eq 'accept-all') { Run-AcceptAll; $steps = @() }
+            if ($Scenario -eq 'chunk-accept') {
+                # Passage marks: let the whole-passage proofread land, then accept
+                # each passage until none is left.
+                Start-Sleep -Seconds 8
+                Shot 'passages'
+                foreach ($round in 1..4) {
+                    $m = @((Sample).underlines) | Select-Object -First 1
+                    if (-not $m) { break }
+                    Assert-BoxInFront
+                    $card = Open-Card $m "passage-$round"
+                    $before = Read-Text
+                    [UiTest]::Click([int]$card.accept[0], [int]$card.accept[1])
+                    Note 'clicked Accept on a passage' @{ original = $m.original }
+                    $stepResult = [ordered]@{ original = $m.original }
+                    try { $stepResult.textChangedMs = Wait-For { param($s) (Read-Text) -ne $before } 20000 'the passage to change' }
+                    catch { Problem "accepting the passage never changed the text" }
+                    Start-Sleep -Milliseconds 2500
+                    $stepResult.after = Read-Text
+                    $result.steps += [pscustomobject]$stepResult
+                    Note 'passage done' $stepResult
+                }
+                $steps = @()
+            }
+
+            $expected = Read-Text
+            foreach ($step in $steps) {
+                $orig, $repl, $nth = $step
+                if ($null -eq $nth) { $nth = 0 }
+                $stepResult = [ordered]@{ original = $orig; replacement = $repl }
+                Assert-BoxInFront
+                $mark = $null
+                Wait-For { param($s) $script:mark = @($s.underlines | Where-Object { $_.original -eq $orig } | Sort-Object { $_.rects[0][1] }, { $_.rects[0][0] })[$nth]; $null -ne $script:mark } ($TimeoutSec * 1000) "an underline on '$orig' (#$nth)" | Out-Null
+                $card = Open-Card $mark "card-$($repl -replace '[^\w]', '')"
+                $before = Read-Text
+                $at = -1; foreach ($i in 0..$nth) { $at = $before.IndexOf($orig, $at + 1) }
+                $expected = $before.Substring(0, $at) + $repl + $before.Substring($at + $orig.Length)
+                $visibleAtClick = @((Sample).underlines | ForEach-Object { $_.original })
+                $clickAt = $clock.ElapsedMilliseconds
+                [UiTest]::Click([int]$card.accept[0], [int]$card.accept[1])
+                Note 'clicked Accept' @{ original = $orig; card = $card.category }
+                $stepResult.cardCategory = $card.category
+                # The text box changes...
+                try {
+                    $stepResult.textChangedMs = Wait-For { param($s) (Read-Text) -ne $before } 20000 "the text to change after accepting '$orig'"
+                } catch { Problem "accepting '$orig' never changed the text"; $stepResult.textChangedMs = $null }
+                Start-Sleep -Milliseconds 300
+                $now = Read-Text
+                $stepResult.textOk = ($now -eq $expected)
+                if (-not $stepResult.textOk) { Problem "after accepting '$orig' the text is '$now', expected '$expected'" }
+                # ...and its underline goes, the others stay where they are.
+                # (Those already on screen when Accept was clicked.)
+                $remaining = @($steps | Select-Object -Skip ([array]::IndexOf($steps, $step) + 1) | ForEach-Object { $_[0] } | Where-Object { $visibleAtClick -contains $_ })
+                $sameLeft = @($visibleAtClick | Where-Object { $_ -eq $orig }).Count - 1
+                $flicker = @()
+                try {
+                    $stepResult.settledMs = Wait-For {
+                        param($s)
+                        $have = @($s.underlines | ForEach-Object { $_.original })
+                        if ($s.badge -like 'Checking*') { $script:flicker += "checking@$($s.at)" }
+                        $missing = @($remaining | Where-Object { $have -notcontains $_ })
+                        if ($missing) { $script:flicker += "missing:$($missing -join ',')@$($s.at)" }
+                        (@($have | Where-Object { $_ -eq $orig }).Count -le $sameLeft) -and -not $missing
+                    } 20000 "the underline on '$orig' to go"
+                } catch { Problem "the underline on '$orig' did not go (or others vanished) within 20 s" }
+                # Watch a little longer for a late reload.
+                $sw = [Diagnostics.Stopwatch]::StartNew()
+                while ($sw.ElapsedMilliseconds -lt 2500) {
+                    $s = Sample
+                    $have = @($s.underlines | ForEach-Object { $_.original })
+                    if (@($have | Where-Object { $_ -eq $orig }).Count -gt $sameLeft) { $flicker += "reappeared@$($s.at)" }
+                    if ($s.badge -like 'Checking*') { $flicker += "checking@$($s.at)" }
+                    Start-Sleep -Milliseconds 60
+                }
+                $stepResult.flicker = @($flicker | Select-Object -Unique)
+                $stepResult.clickToSettledMs = $clock.ElapsedMilliseconds - $clickAt - 2500
+                $result.steps += [pscustomobject]$stepResult
+                Note 'step done' $stepResult
+            }
+            Shot 'done'
+            $final = Read-Text
+            $result.finalText = $final
+            $want = $draft
+            foreach ($step in $steps) { $want = $want.Replace($step[0], $step[1]) }
+            if ($Scenario -eq 'duplicates') { $want = "I saw teh cat at noon. Then the dog barked at it." }
+            if ($Scenario -eq 'type-then-accept') { $want = $want + ' Let me know which day suits.' }
+            $result.expectedText = $want
+            if ($Scenario -eq 'accept-all') {
+                foreach ($bad in $mistakes) { if ($final.Contains($bad)) { Problem "'$bad' is still in the text" } }
+            } elseif ($Scenario -eq 'chunk-accept') {
+                foreach ($bad in 'recieved', 'teh ', 'Their going', 'Their are', 'wich') { if ($final.Contains($bad)) { Problem "'$bad' is still in the text" } }
+                if (@((Sample).underlines).Count) { Problem 'passages are still marked after accepting them all' }
+            } elseif ($final -ne $want) { Problem "final text differs" }
         }
-        $stepResult.flicker = @($flicker | Select-Object -Unique)
-        $stepResult.clickToSettledMs = $clock.ElapsedMilliseconds - $clickAt - 2500
-        $result.steps += [pscustomobject]$stepResult
-        Note 'step done' $stepResult
     }
-    Shot 'done'
-    $final = Read-Text
-    $result.finalText = $final
-    $want = $draft
-    foreach ($step in $steps) { $want = $want.Replace($step[0], $step[1]) }
-    if ($Scenario -eq 'duplicates') { $want = "I saw teh cat at noon. Then the dog barked at it." }
-    if ($Scenario -eq 'type-then-accept') { $want = $want + ' Let me know which day suits.' }
-    $result.expectedText = $want
-    if ($Scenario -eq 'accept-all') {
-        foreach ($bad in $mistakes) { if ($final.Contains($bad)) { Problem "'$bad' is still in the text" } }
-    } elseif ($Scenario -eq 'chunk-accept') {
-        foreach ($bad in 'recieved', 'teh ', 'Their going', 'Their are', 'wich') { if ($final.Contains($bad)) { Problem "'$bad' is still in the text" } }
-        if (@((Sample).underlines).Count) { Problem 'passages are still marked after accepting them all' }
-    } elseif ($final -ne $want) { Problem "final text differs" }
     $result.pass = ($result.problems.Count -eq 0)
 } catch {
     Problem "$_"
@@ -826,3 +826,4 @@ Add-Type -AssemblyName PresentationFramework
     Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
     Write-Host "UI TEST $Target/$Scenario : $(if ($result.pass) { 'PASS' } else { 'FAIL' })"
 }
+if (-not $result.pass) { exit 1 }

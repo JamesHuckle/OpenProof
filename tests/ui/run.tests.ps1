@@ -26,7 +26,11 @@ public class UiTest {
   public static void Click(int x, int y) { if (OnClick != null) OnClick(); }
   public static void RightClick(int x, int y) { }
 }
-namespace System.Windows.Forms { public class SendKeys { public static void SendWait(string s) { } } }
+namespace System.Windows.Forms {
+  public class SendKeys { public static System.Action<string> OnSend; public static void SendWait(string s) { if (OnSend != null) OnSend(s); } }
+  public class Area { public int Width = 1200, Height = 800; }
+  public class Screen { public static Screen PrimaryScreen = new Screen(); public Area WorkingArea = new Area(); }
+}
 namespace System.Windows.Automation {
   public class TextPattern { public static readonly object Pattern = new object(); }
   public class ControlTypeInfo { public string ProgrammaticName = "Edit"; }
@@ -44,9 +48,17 @@ function Skip { }
 Set-Alias Shot Skip
 Set-Alias Stop-Process Skip
 Set-Alias Get-CimInstance Skip
+# The long scenario reads the page's own layout: only its dispatch is tested here.
+Set-Alias Run-Long Invoke-StandInLong
+function Invoke-StandInLong { if ($longProblem) { Problem $longProblem } }
+function Test-Path {
+    param($Path, $LiteralPath, $PathType)
+    if ("$LiteralPath" -like '*chrome.exe') { return $chromeThere }
+    Microsoft.PowerShell.Management\Test-Path @PSBoundParameters
+}
 function Start-Sleep { }
 # No OpenProof or Chrome to clean up; the text box is the only window.
-function Get-Process { param($Name, $Id) if ($Name -eq 'powershell' -or $Id) { $box } }
+function Get-Process { param($Name, $Id) if ($Name -in 'powershell', 'chrome' -or $Id) { $box } }
 # Reads run.ps1's own variables: opening the text box writes its draft out,
 # opening OpenProof writes its API port.
 function Start-Process {
@@ -60,6 +72,12 @@ function Invoke-RestMethod {
     param($Uri, $TimeoutSec)
     if ($Uri -like '*/v1/status') { return $api_.status }
     if ($Uri -like '*/v1/underlines') { return $api_.underlines }
+}
+# Typed characters land in the text box.
+[Windows.Forms.SendKeys]::OnSend = {
+    param($keys)
+    if ($keys -eq '{ENTER}') { $keys = "`n" } elseif ($keys -match '^\{(.)\}$') { $keys = $Matches[1] }
+    if ($keys.Length -eq 1) { [IO.File]::AppendAllText($dump, $keys) }
 }
 # The card, and what clicking its Accept does: the fix goes in, the underline goes.
 $card_ = @{ mark = $null }
@@ -85,8 +103,9 @@ $exe = Join-Path $work 'openproof.exe'
 Set-Content $exe ''
 # Runs run.ps1: what it wrote to result.json, its exit code (an uncaught
 # error is 1, as with -File) and what it started.
-function Invoke-Run([hashtable]$parameters, [string]$badge = '', [string[]]$marked = @()) {
+function Invoke-Run([hashtable]$parameters, [string]$badge = '', [string[]]$marked = @(), [bool]$chromeThere = $true, [string]$longProblem = '') {
     $out = Join-Path $work ([guid]::NewGuid().ToString('N'))
+    $card_.mark = $null
     $seen = @{}
     $marks = foreach ($m in $marked) { [pscustomobject]@{ original = $m; nth = [int]$seen[$m]; rects = @(, @([int]$seen[$m], 0, 10, 10)) }; $seen[$m]++ }
     $api_ = @{ status = [pscustomobject]@{ badge = $badge; rect = $null }; underlines = @($marks) }
@@ -101,7 +120,8 @@ function Invoke-Run([hashtable]$parameters, [string]$badge = '', [string[]]$mark
 }
 function Check-Run([string]$name, $run, [bool]$pass, [string]$problem = '') {
     $problems = @($run.result.problems) -join ' | '
-    Check "$name reports $(if ($pass) { 'PASS' } else { 'FAIL' })" ($run.result.pass -eq $pass -and $problems -like "*$problem*") "pass=$($run.result.pass) thrown='$($run.thrown)' problems: $problems"
+    $wantExit = if ($pass) { 0 } else { 1 }
+    Check "$name reports $(if ($pass) { 'PASS' } else { 'FAIL' })" ($run.result.pass -eq $pass -and $run.exit -eq $wantExit -and $problems -like "*$problem*") "exit=$($run.exit) pass=$($run.result.pass) thrown='$($run.thrown)' problems: $problems"
 }
 
 try {
@@ -111,6 +131,7 @@ try {
     Check-Run 'accept-each, an extra underline' (Invoke-Run @{} -marked 'teh', 'Their', 'recieved', 'sorted') $false 'unexpected underlines: sorted'
     Check-Run 'duplicates, second accepted' (Invoke-Run @{ Scenario = 'duplicates' } -marked 'teh', 'teh') $true
     Check-Run 'typing, all underlined' (Invoke-Run @{ Scenario = 'typing' } -marked 'recieved', 'teh', 'Their are', 'wich') $true
+    Check-Run 'email, problems after the typing' (Invoke-Run @{ Scenario = 'email' } -marked "robotsss in our lab at King's Cross?", 'teh slides') $false "'teh' is not underlined before the delete test"
     foreach ($s in 'ignore-all', 'rephrase', 'proofread-ignore-all', 'badge-drag') {
         Check-Run "$s, nothing underlined" (Invoke-Run @{ Scenario = $s }) $false 'timed out'
     }
@@ -119,6 +140,22 @@ try {
     foreach ($s in 'rephrase', 'proofread-ignore-all') {
         Check-Run "$s, no badge" (Invoke-Run @{ Scenario = $s } 'Issues(3)' 'teh', 'Their', 'recieved') $false 'no badge to right-click'
     }
+    # chrome-long brings its scenario with it; asking for it by name is fine too.
+    foreach ($p in @{ Target = 'chrome-long' }, @{ Target = 'chrome-long+flaky'; Scenario = 'long' }) {
+        Check-Run "$($p.Target) $($p.Scenario)" (Invoke-Run $p) $true
+    }
+    Check-Run 'chrome-long, a problem' (Invoke-Run @{ Target = 'chrome-long' } -longProblem 'a key was slow') $false 'a key was slow'
+    # Refused before anything is opened.
+    foreach ($target in 'wpf', 'chrome-gmail+flaky') {
+        $run = Invoke-Run @{ Target = $target; Scenario = 'long' }
+        Check "long on $target is refused" ($run.exit -eq 1 -and $run.thrown -like '*-Scenario long needs -Target chrome-long*' -and -not $run.opened.Count) "exit=$($run.exit) thrown='$($run.thrown)' opened: $($run.opened)"
+    }
+    $run = Invoke-Run @{ Exe = (Join-Path $work 'missing.exe') }
+    Check-Run 'missing OpenProof' $run $false 'no OpenProof at'
+    Check 'missing OpenProof opens nothing' (-not $run.opened.Count) "$($run.opened)"
+    $run = Invoke-Run @{ Target = 'chrome-textarea' } -chromeThere $false
+    Check-Run 'missing Chrome' $run $false 'no Chrome at'
+    Check 'missing Chrome opens nothing' (-not $run.opened.Count) "$($run.opened)"
 } finally {
     $env:TEMP = $savedTemp
     Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue

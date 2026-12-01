@@ -175,8 +175,10 @@ tests/demo-chrome.ps1   visible demo in a throwaway Chrome window, optionally re
   `powershell -File tests\e2e-windows.ps1 [-Control TextBox|RichTextBox|Wpf] [-ForceTyped] [-Chunk] [-NoEarlyTick]`
   (`-Chunk -Control Wpf`: one passage mark and the Proofread tab; `-NoEarlyTick`: no tick until checking is over)
 - UI robustness (real mouse and keyboard, so run it on a spare desktop such as a test VM, never your own):
-  `powershell -File tests\ui\run.ps1 -Exe target\release\openproof.exe -Out <dir> -Target chrome-textarea|chrome-editable|wpf -Scenario accept-each|accept-while-busy|type-then-accept|chunk-accept|duplicates|accept-all|typing [-DelayMs 1500] [-Model fake|gemini]`.
+  `powershell -File tests\ui\run.ps1 -Exe target\release\openproof.exe -Out <dir> -Target chrome-textarea|chrome-editable|chrome-gmail|chrome-gmail-pasted|chrome-long|wpf -Scenario accept-each|accept-while-busy|type-then-accept|chunk-accept|duplicates|accept-all|typing|email|ignore-all|rephrase|proofread-ignore-all|badge-drag|long [-DelayMs 1500] [-Model fake|gemini]`.
+  The exit code is 0 only on PASS. Add `+flaky` to any target (such as `wpf+flaky`) to make OpenProof see the field the way Chrome has at its worst. `chrome-long` always runs `long`, and `long` needs `chrome-long`.
   By default a scripted stand-in model (`tests\ui\fake-llm.ps1`) answers with a realistic delay; `-Model gemini` uses the real one, with the key in `$env:OPENPROOF_TEST_KEY`. `accept-all` accepts whatever the model suggests in an email; `typing` types it at a person's pace and times each sentence's underlines. Each run writes `result.json` (time to underlines, click-to-change for every Accept, any flicker), screenshots, OpenProof's log and `model-calls.jsonl`.
+  How it reports its outcome is tested without a desktop, on any system with PowerShell 7: `pwsh -NoProfile -File tests/ui/run.tests.ps1`.
 - Model call timings: set `OPENPROOF_TRACE_FILE=calls.jsonl` and OpenProof appends one line per call to a hosted model (start, duration, prompt, sentence length; never the text).
 - Snapshot of the review panel without showing it: set `OPENPROOF_REVIEW_SNAPSHOT=out.png` and run `openproof review in.json out.json`.
 
