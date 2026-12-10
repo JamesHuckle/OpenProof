@@ -315,22 +315,15 @@ impl Drawn {
     }
 
     fn draw(&mut self) {
-        let Some(Badge { state, field }) = self.badge else {
-            self.rect = None;
-            order_out(&self.panel);
-            return;
-        };
-        let Some(((r, g, b), label)) = state.look() else {
+        let badge = self.badge.filter(|b| b.state != BadgeState::Hidden && b.field[2] >= 8.0 && b.field[3] >= 8.0);
+        let state = badge.map_or(BadgeState::Hidden, |b| b.state);
+        let (Some(Badge { field, .. }), Some(((r, g, b), label))) = (badge, state.look()) else {
             self.badge = None;
             self.rect = None;
             order_out(&self.panel);
+            crate::server::set_status(serde_json::json!({ "badge": "Hidden", "at_ms": crate::desktop::now_ms() }));
             return;
         };
-        if field[2] < 8.0 || field[3] < 8.0 {
-            self.rect = None;
-            order_out(&self.panel);
-            return;
-        }
         unsafe {
             let colour: Retained<AnyObject> = msg_send![class!(NSColor), colorWithSRGBRed: r as f64 / 255.0, green: g as f64 / 255.0, blue: b as f64 / 255.0, alpha: 1.0f64];
             let _: () = msg_send![&*self.disc, setFillColor: &*colour];
