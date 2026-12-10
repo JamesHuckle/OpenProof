@@ -369,6 +369,11 @@ fn panel_position(field: [f64; 4], width: f32, height: f32) -> [f32; 2] {
 /// The bounds of the display holding point (x, y), else the main display.
 fn screen_of(x: f64, y: f64) -> [f64; 4] {
     #[repr(C)]
+    struct Point {
+        x: f64,
+        y: f64,
+    }
+    #[repr(C)]
     struct Rect {
         x: f64,
         y: f64,
@@ -377,13 +382,13 @@ fn screen_of(x: f64, y: f64) -> [f64; 4] {
     }
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
-        fn CGGetDisplaysWithPoint(point: [f64; 2], max: u32, displays: *mut u32, count: *mut u32) -> i32;
+        fn CGGetDisplaysWithPoint(point: Point, max: u32, displays: *mut u32, count: *mut u32) -> i32;
         fn CGMainDisplayID() -> u32;
         fn CGDisplayBounds(display: u32) -> Rect;
     }
     let (mut display, mut count) = (0u32, 0u32);
     unsafe {
-        if CGGetDisplaysWithPoint([x + 1.0, y + 1.0], 1, &mut display, &mut count) != 0 || count == 0 {
+        if CGGetDisplaysWithPoint(Point { x: x + 1.0, y: y + 1.0 }, 1, &mut display, &mut count) != 0 || count == 0 {
             display = CGMainDisplayID();
         }
         let r = CGDisplayBounds(display);
