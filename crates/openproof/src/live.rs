@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 
-use openproof_core::{CheckResult, Suggestion, text};
+use openproof_core::{Category, CheckResult, Suggestion, text};
 
 use crate::card::CardData;
 
@@ -30,6 +30,23 @@ impl BadgeState {
             BadgeState::Error => ((255, 149, 0), "!".into()),
             BadgeState::Hidden => return None,
         })
+    }
+}
+
+/// A mistake to underline, by its place in the field's text. The tracker
+/// thread finds it on screen and keeps it there as the field scrolls.
+#[derive(Clone, PartialEq)]
+pub struct Spot {
+    pub start_utf16: usize,
+    pub end_utf16: usize,
+    pub original: String,
+    pub card: CardData,
+}
+
+impl Spot {
+    /// The underline for suggestion `s` in the checked `text`.
+    pub fn of(text: &str, s: &Suggestion) -> Spot {
+        Spot { start_utf16: s.start_utf16, end_utf16: s.end_utf16, original: s.original.clone(), card: CardData::from_suggestion(text, s) }
     }
 }
 
@@ -231,6 +248,21 @@ pub fn underline_pixels(lines: &[Line], s: f32) -> Option<([i32; 4], Vec<u32>)> 
     Some((b, px))
 }
 
+/// The underline under point `p`: its index in `marks` (each a mark's line
+/// rectangles [left, top, right, bottom] and its category) and the line
+/// hit. A word's own mistake wins over the sentence-wide clarity mark.
+/// `scale` gives pixels per point where a line is.
+pub fn mark_at(marks: &[(Vec<[i32; 4]>, Category)], p: [i32; 2], scale: impl Fn(&[i32; 4]) -> f32) -> Option<(usize, [i32; 4])> {
+    let clarity_last = (0..marks.len()).filter(|&i| marks[i].1 != Category::Clarity).chain((0..marks.len()).filter(|&i| marks[i].1 == Category::Clarity));
+    clarity_last.into_iter().find_map(|i| {
+        marks[i].0.iter().find_map(|r| {
+            let s = scale(r);
+            let grown = [r[0] - 1, r[1] - (2.0 * s) as i32, r[2] + 1, r[3] + (5.0 * s) as i32];
+            (p[0] >= grown[0] && p[0] < grown[2] && p[1] >= grown[1] && p[1] < grown[3]).then_some((i, *r))
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,6 +293,14 @@ mod tests {
             assert!((0..px.len() / w).all(|y| px[y * w] == 0));
         }
         assert!(underline_pixels(&[], 1.0).is_none());
+    }
+
+    #[test]
+    fn a_words_mistake_wins_over_the_sentence_mark() {
+        let marks = vec![(vec![[0, 0, 200, 14]], Category::Clarity), (vec![[40, 0, 60, 14]], Category::Spelling)];
+        assert_eq!(mark_at(&marks, [50, 10], |_| 1.0), Some((1, [40, 0, 60, 14])));
+        assert_eq!(mark_at(&marks, [100, 17], |_| 1.0), Some((0, [0, 0, 200, 14]))); // just under the line
+        assert_eq!(mark_at(&marks, [100, 30], |_| 1.0), None);
     }
 
     #[test]

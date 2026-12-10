@@ -14,7 +14,7 @@ use windows::Win32::UI::HiDpi::GetDpiForMonitor;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
-use super::cardhost;
+use crate::cardhost;
 use crate::card::{CardData, category_colour};
 use openproof_core::Category;
 
@@ -26,15 +26,7 @@ pub struct Mark {
     pub card: CardData,
 }
 
-/// A mistake to underline, by its place in the field's text. The tracker
-/// thread finds it on screen once and keeps it there as the field scrolls.
-#[derive(Clone, PartialEq)]
-pub struct Spot {
-    pub start_utf16: usize,
-    pub end_utf16: usize,
-    pub original: String,
-    pub card: CardData,
-}
+pub use crate::live::Spot;
 
 /// The mistakes to keep underlined in one field (by UI Automation runtime id).
 pub struct Tracked {
@@ -109,14 +101,10 @@ pub fn set_hover_mode(on: bool) {
 /// The mark under screen point `p` (a word's own mistake before the
 /// sentence-wide clarity mark), with the line it was hit on.
 fn hit(marks: &[Mark], p: POINT) -> Option<(&Mark, RECT)> {
-    let ordered = marks.iter().filter(|m| m.card.category != Category::Clarity).chain(marks.iter().filter(|m| m.card.category == Category::Clarity));
-    ordered.into_iter().find_map(|m| {
-        m.rects.iter().find_map(|r| {
-            let s = scale_at(r);
-            let grow = RECT { left: r.left - 1, top: r.top - (2.0 * s) as i32, right: r.right + 1, bottom: r.bottom + (5.0 * s) as i32 };
-            contains(&grow, p).then_some((m, *r))
-        })
-    })
+    let as_array = |r: &RECT| [r.left, r.top, r.right, r.bottom];
+    let lines: Vec<(Vec<[i32; 4]>, Category)> = marks.iter().map(|m| (m.rects.iter().map(as_array).collect(), m.card.category)).collect();
+    let (i, [left, top, right, bottom]) = crate::live::mark_at(&lines, [p.x, p.y], |r| scale_at(&RECT { left: r[0], top: r[1], right: r[2], bottom: r[3] }))?;
+    Some((&marks[i], RECT { left, top, right, bottom }))
 }
 
 /// A right-click at `p` (from the mouse hook). True if it was on an
@@ -322,7 +310,7 @@ pub fn poll_hover() {
     if let Some((id, r)) = clicked
         && let Some(m) = marks.iter().find(|m| m.card.id == id)
     {
-        let card_rect = cardhost::show(&m.card, r);
+        let card_rect = shown_at(&m.card, r);
         hover.shown = Some((m.card.id.clone(), card_rect));
         hover.candidate = None;
         hover.outside_since = None;
@@ -344,7 +332,7 @@ pub fn poll_hover() {
             }
             match &hover.candidate {
                 Some((id, since)) if id == &m.card.id && since.elapsed() >= SHOW_AFTER => {
-                    let card_rect = cardhost::show(&m.card, r);
+                    let card_rect = shown_at(&m.card, r);
                     hover.shown = Some((m.card.id.clone(), card_rect));
                     hover.candidate = None;
                 }
@@ -364,6 +352,12 @@ pub fn poll_hover() {
             }
         }
     }
+}
+
+/// Shows the card for `card` under `r`; returns where it is.
+fn shown_at(card: &CardData, r: RECT) -> RECT {
+    let [left, top, right, bottom] = cardhost::show(card, [r.left, r.top, r.right, r.bottom]);
+    RECT { left, top, right, bottom }
 }
 
 /// Closes the card (e.g. after an action) without waiting for the mouse.

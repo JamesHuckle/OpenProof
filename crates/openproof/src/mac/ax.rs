@@ -14,9 +14,7 @@ use std::ffi::c_void;
 use std::time::Duration;
 
 use core_foundation::base::{CFRelease, CFRetain, CFType, CFTypeRef, TCFType};
-use core_foundation::array::CFArray;
 use core_foundation::boolean::CFBoolean;
-use core_foundation::number::CFNumber;
 use core_foundation::dictionary::CFDictionary;
 use core_foundation::string::{CFString, CFStringRef};
 
@@ -63,7 +61,6 @@ unsafe extern "C" {
     fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
     fn AXUIElementCopyAttributeValue(element: AXUIElementRef, attribute: CFStringRef, value: *mut CFTypeRef) -> AXError;
     fn AXUIElementCopyParameterizedAttributeValue(element: AXUIElementRef, attribute: CFStringRef, parameter: CFTypeRef, value: *mut CFTypeRef) -> AXError;
-    fn AXUIElementCopyParameterizedAttributeNames(element: AXUIElementRef, names: *mut CFTypeRef) -> AXError;
     fn AXUIElementSetAttributeValue(element: AXUIElementRef, attribute: CFStringRef, value: CFTypeRef) -> AXError;
     fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, seconds: f32) -> AXError;
     fn AXValueCreate(kind: u32, value: *const c_void) -> AXValueRef;
@@ -165,64 +162,17 @@ impl Element {
         (err == AX_SUCCESS && !value.is_null()).then(|| unsafe { CFType::wrap_under_create_rule(value) })
     }
 
-    fn rect_of(value: &CFType) -> Option<[f64; 4]> {
+    /// Where text range (start, len) in UTF-16 units is on screen (top-left
+    /// origin, points), as the app reports it (`AXBoundsForRange`). Chrome
+    /// and Electron answer with an empty rectangle: `None`.
+    pub fn bounds_for_range(&self, start: usize, len: usize) -> Option<[f64; 4]> {
+        let range = CFRange { location: start as isize, length: len as isize };
+        let param = unsafe { CFType::wrap_under_create_rule(AXValueCreate(AX_VALUE_CFRANGE, &range as *const CFRange as *const c_void)) };
+        let value = self.parameterized("AXBoundsForRange", param.as_CFTypeRef())?;
         let mut r = CGRect::default();
         unsafe { AXValueGetValue(value.as_CFTypeRef(), AX_VALUE_CGRECT, &mut r as *mut CGRect as *mut c_void) }
             .then_some([r.origin.x, r.origin.y, r.size.width, r.size.height])
             .filter(|r| r[2] > 0.0 && r[3] > 0.0)
-    }
-
-    /// Where text range (start, len) in UTF-16 units is on screen (top-left
-    /// origin, points): `AXBoundsForRange`, else (Chrome's contenteditable,
-    /// which answers that with an empty rectangle) through text markers.
-    pub fn bounds_for_range(&self, start: usize, len: usize) -> Option<[f64; 4]> {
-        let range = CFRange { location: start as isize, length: len as isize };
-        let param = unsafe { CFType::wrap_under_create_rule(AXValueCreate(AX_VALUE_CFRANGE, &range as *const CFRange as *const c_void)) };
-        if let Some(r) = self.parameterized("AXBoundsForRange", param.as_CFTypeRef()).as_ref().and_then(Self::rect_of) {
-            return Some(r);
-        }
-        let marker = |i: usize| self.parameterized("AXTextMarkerForIndex", CFNumber::from(i as i64).as_CFTypeRef());
-        let (a, b) = (marker(start)?, marker(start + len)?);
-        let pair = CFArray::from_CFTypes(&[a, b]);
-        let markers = self.parameterized("AXTextMarkerRangeForUnorderedTextMarkers", pair.as_CFTypeRef())?;
-        Self::rect_of(&self.parameterized("AXBoundsForTextMarkerRange", markers.as_CFTypeRef())?)
-    }
-
-    /// Probe: the parameterized attributes the element answers, and the raw AXBoundsForRange.
-    pub fn probe_names(&self) -> String {
-        let mut names: CFTypeRef = std::ptr::null();
-        unsafe { AXUIElementCopyParameterizedAttributeNames(self.0, &mut names) };
-        let names = if names.is_null() { String::new() } else { format!("{:?}", unsafe { CFType::wrap_under_create_rule(names) }) };
-        let range = CFRange { location: 2, length: 3 };
-        let param = unsafe { CFType::wrap_under_create_rule(AXValueCreate(AX_VALUE_CFRANGE, &range as *const CFRange as *const c_void)) };
-        let raw = self.parameterized("AXBoundsForRange", param.as_CFTypeRef()).map(|v| {
-            let mut r = CGRect::default();
-            unsafe { AXValueGetValue(v.as_CFTypeRef(), AX_VALUE_CGRECT, &mut r as *mut CGRect as *mut c_void) };
-            r
-        });
-        let whole = self.parameterized("AXTextMarkerRangeForUIElement", self.0).and_then(|r| self.parameterized("AXBoundsForTextMarkerRange", r.as_CFTypeRef())).as_ref().and_then(Self::rect_of);
-        format!("names={}\nraw AXBoundsForRange(2,3)={raw:?}\nmarker bounds of element={whole:?}\n", names.len())
-    }
-
-    /// Probe: the element's children, with their role, text and frame.
-    pub fn probe_children(&self, depth: usize, out: &mut String) {
-        let Some(v) = self.attribute("AXChildren") else { return };
-        let Some(children) = v.downcast::<CFArray>() else { return };
-        for c in children.iter() {
-            let r = *c as CFTypeRef;
-            unsafe { CFRetain(r) };
-            let e = Element(r);
-            let text = e.value().or_else(|| e.string("AXTitle")).unwrap_or_default();
-            out.push_str(&format!("{}{:?} {:?} frame={:?} b(0,3)={:?}\n", "  ".repeat(depth), e.role(), text.chars().take(40).collect::<String>(), e.frame(), e.bounds_for_range(0, 3)));
-            if depth < 3 {
-                e.probe_children(depth + 1, out);
-            }
-        }
-    }
-
-    /// The element's role (`AXTextArea`, `AXTextField`, `AXWebArea`...).
-    pub fn role(&self) -> Option<String> {
-        self.string("AXRole")
     }
 
     /// The part of the element's frame inside its window: a long document
@@ -244,8 +194,11 @@ impl Element {
 }
 
 /// The focused text box of the app in front.
+#[derive(Clone)]
 pub struct Focused {
     pub element: Element,
+    /// The app's process id.
+    pub pid: i32,
     /// The app's name, lower case (`chrome`, `slack`, `textedit`), as app
     /// styles in config.toml name them.
     pub process: String,
@@ -310,7 +263,7 @@ pub fn read_focused(pid: i32, process: &str) -> Result<Focused, Unreadable> {
     let selection = element.selection().unwrap_or((utf16_len(&text), 0));
     let title = app.element("AXFocusedWindow").and_then(|w| w.string("AXTitle")).unwrap_or_default();
     let frame = element.visible_frame();
-    Ok(Focused { element, process: process.to_string(), title, text, selection, frame })
+    Ok(Focused { element, pid, process: process.to_string(), title, text, selection, frame })
 }
 
 pub fn utf16_len(s: &str) -> usize {

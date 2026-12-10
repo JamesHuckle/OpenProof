@@ -4,6 +4,8 @@
 
 mod bench;
 mod card;
+#[cfg(any(windows, target_os = "macos"))]
+mod cardhost;
 mod desktop;
 mod live;
 mod png;
@@ -81,8 +83,6 @@ fn main() {
                 Ok(())
             }
         },
-        #[cfg(target_os = "macos")]
-        Some("ax-probe") => mac::app::ax_probe(&args[1..]),
         Some("review") => review::run(&args[1..]),
         Some("card") => card::run(),
         Some("serve") => {

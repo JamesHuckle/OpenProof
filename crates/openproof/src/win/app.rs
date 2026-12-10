@@ -198,7 +198,7 @@ fn run_inner() -> Result<(), String> {
     underline::set_hover_mode(config.hover_cards());
     {
         let tx = tx.clone();
-        super::cardhost::on_event(move |ev| {
+        crate::cardhost::on_event(move |ev| {
             send(&tx, Job::Card(ev));
         });
     }
@@ -333,7 +333,7 @@ fn run_inner() -> Result<(), String> {
                     }
                     open_file(&paths.dictionary());
                 } else if ev.id == quit.id() {
-                    super::cardhost::stop();
+                    crate::cardhost::stop();
                     PostQuitMessage(0);
                 }
             }
@@ -907,7 +907,7 @@ impl Worker {
                 .suggestions
                 .iter()
                 .filter(|s| unmoved(s.end))
-                .map(|s| Spot { start_utf16: s.start_utf16, end_utf16: s.end_utf16, original: s.original.clone(), card: CardData::from_suggestion(&result.text, s) })
+                .map(|s| Spot::of(&result.text, s))
                 .collect()
         };
         underline::track(self.uia.runtime_id(&f.element), spots);
@@ -1063,7 +1063,7 @@ impl Worker {
         // (another sentence came back): then act on the card itself.
         let (s, base) = match result.suggestions.iter().find(|s| s.id == id).cloned() {
             Some(s) => (s, None),
-            None => match super::cardhost::shown(&id).and_then(|c| self.read_same(&f.element).and_then(|now| suggestion_from_card(&c, &now.text).map(|s| (s, now.text)))) {
+            None => match crate::cardhost::shown(&id).and_then(|c| self.read_same(&f.element).and_then(|now| suggestion_from_card(&c, &now.text).map(|s| (s, now.text)))) {
                 Some((s, text)) => (s, Some(text)),
                 None => {
                     log(&format!("card: the suggestion behind {id} is gone from {}; nothing done", f.process));

@@ -470,6 +470,9 @@ struct App {
 }
 
 fn emit(event: &Event) {
+    if !matches!(event, Event::Size { .. }) {
+        crate::desktop::log(&format!("card: {event:?}"));
+    }
     let mut out = std::io::stdout().lock();
     let _ = writeln!(out, "{}", serde_json::to_string(event).unwrap());
     let _ = out.flush();
@@ -507,7 +510,58 @@ mod native {
     }
 }
 
-#[cfg(not(windows))]
+/// The card's own window on macOS. AppKit windows may only be moved on the
+/// main thread, so moves are queued here and a main-thread timer applies
+/// them. Positions are points from the main display's top-left corner.
+#[cfg(target_os = "macos")]
+mod native {
+    use std::sync::Mutex;
+
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    use objc2_foundation::NSPoint;
+
+    static PENDING: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+    static AT: Mutex<(i32, i32)> = Mutex::new((0, 0));
+
+    pub fn setup() -> isize {
+        1
+    }
+
+    pub fn place(_: isize, x: i32, y: i32) {
+        *PENDING.lock().unwrap() = Some((x, y));
+    }
+
+    pub fn origin(_: isize) -> (i32, i32) {
+        *AT.lock().unwrap()
+    }
+
+    /// Starts applying moves. Call on the main thread.
+    pub fn start() {
+        crate::mac::every_frame(apply);
+    }
+
+    fn apply() {
+        let Some((x, y)) = PENDING.lock().unwrap().take() else { return };
+        unsafe {
+            let app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
+            let windows: Retained<AnyObject> = msg_send![&*app, windows];
+            let Some(window): Option<Retained<AnyObject>> = msg_send![&*windows, firstObject] else {
+                *PENDING.lock().unwrap() = Some((x, y)); // not created yet
+                return;
+            };
+            // Over every app, on every Space, like the badge.
+            let _: () = msg_send![&*window, setLevel: 25isize];
+            let _: () = msg_send![&*window, setCollectionBehavior: 1usize | 16 | 64 | 256];
+            let _: () = msg_send![&*window, setFrameTopLeftPoint: NSPoint::new(x as f64, crate::mac::main_display_height() - y as f64)];
+            let _: () = msg_send![&*window, orderFrontRegardless];
+        }
+        *AT.lock().unwrap() = (x, y);
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 mod native {
     pub fn setup() -> isize {
         0
@@ -578,7 +632,8 @@ impl eframe::App for App {
         }
         // Fit the window to the card and tell the app how big it is.
         let size = shown.response.rect.size();
-        let ppp = ctx.pixels_per_point();
+        // The app places the card in physical pixels on Windows, points on macOS.
+        let ppp = if cfg!(target_os = "macos") { 1.0 } else { ctx.pixels_per_point() };
         let px = ((size.x * ppp).round() as i32, (size.y * ppp).round() as i32);
         if px != self.reported {
             self.reported = px;
@@ -601,13 +656,25 @@ pub fn run() -> Result<(), String> {
         .with_resizable(false)
         .with_active(false)
         .with_taskbar(false);
-    let options = eframe::NativeOptions { viewport, ..Default::default() };
+    #[allow(unused_mut)]
+    let mut options = eframe::NativeOptions { viewport, ..Default::default() };
+    // macOS: start as a background helper, never taking focus (and so the
+    // text cursor) from the app you are typing in.
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+        options.event_loop_builder = Some(Box::new(|builder| {
+            builder.with_activation_policy(ActivationPolicy::Accessory).with_activate_ignoring_other_apps(false);
+        }));
+    }
     let cmds = commands.clone();
     eframe::run_native(
         TITLE,
         options,
         Box::new(move |cc| {
             crate::review::install_style(&cc.egui_ctx);
+            #[cfg(target_os = "macos")]
+            native::start();
             let ctx = cc.egui_ctx.clone();
             let queue = cmds.clone();
             let hwnd = Arc::new(AtomicIsize::new(0));

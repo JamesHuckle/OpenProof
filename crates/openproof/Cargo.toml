@@ -27,3 +27,5 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "libc", "NSApplication", "NSRunningApplication", "NSWorkspace", "NSResponder"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSArray"] }
 tray-icon = "0.26"
+# The one eframe uses: the card helper starts without taking focus from the app you type in.
+winit = { version = "0.30", default-features = false }

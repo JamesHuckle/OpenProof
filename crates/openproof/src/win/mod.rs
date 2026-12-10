@@ -2,7 +2,6 @@
 
 pub mod app;
 mod badge;
-mod cardhost;
 mod input;
 mod notice;
 mod uia;

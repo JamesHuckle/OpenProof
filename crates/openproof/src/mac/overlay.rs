@@ -109,19 +109,32 @@ pub fn create() {
             *d.borrow_mut() = Some(Drawn { panel, disc, label, badge: None, rect: None, shown_at: Instant::now(), buttons: 0, pressed_on_badge: false, hover: false })
         });
     }
-    let timer = CFRunLoopTimer::new(unsafe { CFAbsoluteTimeGetCurrent() }, 1.0 / 30.0, 0, 0, tick, std::ptr::null_mut());
-    CFRunLoop::get_main().add_timer(&timer, unsafe { kCFRunLoopCommonModes });
-    std::mem::forget(timer); // runs for the life of the app
+    every_frame(|| DRAWN.with(|d| d.borrow_mut().as_mut().map(Drawn::tick)).unwrap_or_default());
 }
 
-fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
+/// Functions the main thread runs about 30 times a second.
+static EVERY_FRAME: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
+
+/// Runs `f` on the main thread about 30 times a second, for the life of
+/// the app. Call on the main thread, with its run loop about to run.
+pub fn every_frame(f: fn()) {
+    let mut list = EVERY_FRAME.lock().unwrap();
+    if list.is_empty() {
+        let timer = CFRunLoopTimer::new(unsafe { CFAbsoluteTimeGetCurrent() }, 1.0 / 30.0, 0, 0, tick, std::ptr::null_mut());
+        CFRunLoop::get_main().add_timer(&timer, unsafe { kCFRunLoopCommonModes });
+        std::mem::forget(timer);
+    }
+    list.push(f);
+}
+
+pub(super) fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
     NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
 }
 
 /// A borderless, see-through panel that floats over every app on every
 /// Space (full-screen apps included) and never activates OpenProof.
 /// `clickable`: false lets every click through to the app below.
-fn panel(clickable: bool) -> Retained<AnyObject> {
+pub(super) fn panel(clickable: bool) -> Retained<AnyObject> {
     unsafe {
         // Borderless | NSWindowStyleMaskNonactivatingPanel.
         let panel: Retained<AnyObject> =
@@ -143,7 +156,7 @@ fn panel(clickable: bool) -> Retained<AnyObject> {
 }
 
 /// Height of the main display: AppKit's y goes up from its bottom edge.
-fn main_display_height() -> f64 {
+pub fn main_display_height() -> f64 {
     #[repr(C)]
     struct Rect {
         x: f64,
@@ -160,7 +173,7 @@ fn main_display_height() -> f64 {
 }
 
 /// Moves `panel` to `r` (top-left origin) and shows it.
-fn place(panel: &AnyObject, r: [f64; 4]) {
+pub(super) fn place(panel: &AnyObject, r: [f64; 4]) {
     let flipped = rect(r[0], main_display_height() - r[1] - r[3], r[2], r[3]);
     unsafe {
         let _: () = msg_send![panel, setFrame: flipped, display: true];
@@ -168,15 +181,18 @@ fn place(panel: &AnyObject, r: [f64; 4]) {
     }
 }
 
-fn order_out(panel: &AnyObject) {
+pub(super) fn order_out(panel: &AnyObject) {
     unsafe {
         let _: () = msg_send![panel, orderOut: std::ptr::null::<AnyObject>()];
     }
 }
 
 extern "C" fn tick(_: CFRunLoopTimerRef, _: *mut c_void) {
-    // A panic must not cross into the run loop.
-    let _ = std::panic::catch_unwind(|| DRAWN.with(|d| d.borrow_mut().as_mut().map(Drawn::tick)));
+    let list = EVERY_FRAME.lock().unwrap().clone();
+    for f in list {
+        // A panic must not cross into the run loop.
+        let _ = std::panic::catch_unwind(f);
+    }
 }
 
 impl Drawn {

@@ -24,8 +24,10 @@ use tray_icon::{Icon, TrayIconBuilder};
 use super::ax::{self, Focused, Unreadable};
 use super::keys;
 use super::overlay::{self, BadgeState};
+use super::{track, underline};
+use crate::card::Event;
 use crate::desktop::{app_name, changed_blocks, log, moved_caret, review_request};
-use crate::live::{NextStep, REPHRASE, SentencesAhead, next_step, state_for};
+use crate::live::{NextStep, REPHRASE, SentencesAhead, Spot, next_step, state_for, suggestion_from_card};
 use crate::review::{ReviewInput, ReviewOutput};
 use crate::server;
 
@@ -86,7 +88,15 @@ pub fn run() -> Result<(), String> {
     log(&format!("macOS app started: Accessibility trusted={trusted}, shortcut {} registered={hotkey_ok}, API port {port}", config.hotkey));
 
     overlay::create();
+    underline::create();
+    std::thread::Builder::new().name("openproof-track".into()).spawn(track::run).map_err(|e| e.to_string())?;
     let (tx, rx) = mpsc::channel::<Job>();
+    {
+        let tx = tx.clone();
+        crate::cardhost::on_event(move |ev| {
+            let _ = tx.send(Job::Card(ev));
+        });
+    }
     {
         let engine = engine.clone();
         let auto = config.auto_check;
@@ -150,6 +160,7 @@ pub fn run() -> Result<(), String> {
                         open(&paths.logs().join("openproof.log"));
                     } else if id == ids.6 {
                         log("quit from the menu");
+                        crate::cardhost::stop();
                         std::process::exit(0);
                     }
                 }
@@ -224,6 +235,8 @@ enum Job {
     /// The badge was right-clicked: rephrase the whole text.
     Rephrase,
     SetAuto(bool),
+    /// Accept / Ignore / Add to dictionary clicked in a suggestion card.
+    Card(Event),
 }
 
 struct Worker {
@@ -245,6 +258,8 @@ struct Worker {
     /// unfinished last sentence.
     checked: Option<(String, bool)>,
     ahead: SentencesAhead,
+    /// The field the badge and underlines are on, and its last check.
+    last: Option<(Focused, CheckResult)>,
 }
 
 impl Worker {
@@ -262,6 +277,7 @@ impl Worker {
             seen: None,
             checked: None,
             ahead: SentencesAhead::default(),
+            last: None,
         }
     }
 
@@ -292,6 +308,7 @@ impl Worker {
             Job::Manual => self.manual(None),
             Job::Review => self.manual(None),
             Job::Rephrase => self.manual(Some(REPHRASE.into())),
+            Job::Card(ev) => self.card_event(ev),
             Job::SetAuto(on) => {
                 self.auto = on;
                 if !on {
@@ -305,7 +322,9 @@ impl Worker {
         self.field = None;
         self.seen = None;
         self.checked = None;
+        self.last = None;
         overlay::hide();
+        track::clear();
     }
 
     /// True when a job (a badge click, the shortcut) is waiting, so a long
@@ -325,11 +344,12 @@ impl Worker {
         self.poll_field();
     }
 
-    /// The focused text box of the app in front, unless it is OpenProof's
-    /// own window (then `None` and nothing changes).
+    /// The focused text box of the app in front, unless it is one of
+    /// OpenProof's own windows (then `None` and nothing changes).
     fn read_front(&mut self) -> Option<Result<Focused, Unreadable>> {
         let (pid, process) = frontmost()?;
-        if pid == self.me {
+        // OpenProof itself, or its card or review panel.
+        if pid == self.me || process == "openproof" {
             return None;
         }
         // Chrome and Electron apps build their tree once asked; ask once per app.
@@ -343,11 +363,15 @@ impl Worker {
     /// already in it) and again whenever its text changes and settles.
     fn poll_field(&mut self) {
         let Some(read) = self.read_front() else { return };
-        let Ok(f) = read else {
-            if self.field.is_some() || overlay::current() != BadgeState::Hidden {
-                self.forget_field();
+        let f = match read {
+            Ok(f) => f,
+            Err(why) => {
+                if self.field.is_some() || overlay::current() != BadgeState::Hidden {
+                    log(&format!("left the text box: {} ({why:?})", frontmost().map(|(_, p)| p).unwrap_or_default()));
+                    self.forget_field();
+                }
+                return;
             }
-            return;
         };
         let cfg = self.engine.config();
         if cfg.profile_for(&f.process, &f.title).is_some_and(|p| p.disabled || p.auto_check == Some(false)) {
@@ -445,6 +469,8 @@ impl Worker {
                     if let Some(frame) = now.frame {
                         overlay::show(state, frame);
                     }
+                    track::track(now.element.clone(), result.suggestions.iter().map(|s| Spot::of(&result.text, s)).collect());
+                    self.last = Some((now.clone(), result.clone()));
                     log_state(&now.process, state, &result);
                     drawn = Some((state, ids));
                 }
@@ -466,6 +492,62 @@ impl Worker {
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
+    }
+
+    /// A choice in a suggestion card: accept the fix (only its sentence is
+    /// replaced), ignore it, add the word to the dictionary, ignore every
+    /// suggestion, or open the review. Then the field is checked again.
+    fn card_event(&mut self, ev: Event) {
+        underline::close_card();
+        let Some((f, result)) = self.last.clone() else { return };
+        let id = match ev {
+            Event::Accept { ref id } | Event::Ignore { ref id } | Event::Word { ref id, .. } => id.clone(),
+            Event::Review { .. } => return self.manual(None),
+            Event::IgnoreAll { .. } => {
+                for s in &result.suggestions {
+                    let _ = self.engine.ignore(&s.id);
+                }
+                log(&format!("ignored all {} suggestion(s) in {}", result.suggestions.len(), f.process));
+                self.checked = None;
+                return;
+            }
+            Event::Size { .. } => return,
+        };
+        // The check behind the card may have been replaced since it opened:
+        // then find the card's mistake again in the text as it is now.
+        let now = f.element.value().unwrap_or_default();
+        let found = match result.suggestions.iter().find(|s| s.id == id) {
+            Some(s) if now == result.text => Some((s.clone(), result.text.clone())),
+            _ => crate::cardhost::shown(&id).and_then(|c| suggestion_from_card(&c, &now)).map(|s| (s, now.clone())),
+        };
+        let Some((s, text)) = found else {
+            log(&format!("card: the suggestion behind {id} is gone from {}; nothing done", f.process));
+            self.checked = None;
+            return;
+        };
+        match ev {
+            Event::Accept { .. } => {
+                activate(f.pid);
+                std::thread::sleep(Duration::from_millis(120));
+                let fixed = format!("{}{}{}", &text[..s.start], s.replacements[0], &text[s.end..]);
+                let base = Focused { text: text.clone(), selection: (0, 0), ..f.clone() };
+                match self.apply(&base, &text, &fixed) {
+                    Ok(()) => log(&format!("accepted one {:?} fix in {}", s.category, f.process)),
+                    Err(why) => {
+                        log(&format!("accept: FAILED in {}: {why}", f.process));
+                        tell("The fix was not applied", &why);
+                    }
+                }
+            }
+            Event::Ignore { .. } => {
+                let _ = self.engine.ignore(&s.id);
+            }
+            Event::Word { ref word, .. } => {
+                let _ = self.engine.add_word(word);
+            }
+            _ => {}
+        }
+        self.checked = None; // check again (from the cache: instant)
     }
 
     /// The shortcut: check the focused text box (or just the selection)
@@ -503,6 +585,7 @@ impl Worker {
         log(&format!("manual: {} chars from {process} ({})", text.chars().count(), if selected { "selection" } else { "whole field" }));
         let result = self.engine.check(&review_request(text.clone(), &process, &f.title));
         overlay::hide();
+        track::clear();
         // Check the field afresh once the panel closes.
         self.field = None;
         let Some(output) = self.review(result, &f, instruction) else { return };
@@ -651,7 +734,7 @@ fn panel_position(field: [f64; 4], width: f32, height: f32) -> [f32; 2] {
 }
 
 /// The bounds of the display holding point (x, y), else the main display.
-fn screen_of(x: f64, y: f64) -> [f64; 4] {
+pub fn screen_of(x: f64, y: f64) -> [f64; 4] {
     #[repr(C)]
     struct Point {
         x: f64,
@@ -683,30 +766,6 @@ fn screen_of(x: f64, y: f64) -> [f64; 4] {
         let r = CGDisplayBounds(display);
         [r.x, r.y, r.w, r.h]
     }
-}
-
-/// Probe: where the focused text box's words are on screen (`AXBoundsForRange`).
-pub fn ax_probe(args: &[String]) -> Result<(), String> {
-    let out = args.first().ok_or("usage: openproof ax-probe OUT_FILE")?;
-    let mut report = String::new();
-    let (pid, process) = frontmost().ok_or("no app in front")?;
-    report += &format!("wake={}\n", ax::wake_web_accessibility(pid));
-    std::thread::sleep(Duration::from_millis(1500));
-    let f = ax::focused(pid, &process).map_err(|e| {
-        let _ = std::fs::write(out, format!("{process}: {e:?}"));
-        format!("{process}: {e:?}")
-    })?;
-    report += &format!("app={process} role={:?} frame={:?} chars={} selection={:?}\n", f.element.role(), f.frame, ax::utf16_len(&f.text), f.selection);
-    let mut at = 0;
-    for (i, word) in f.text.split_inclusive(char::is_whitespace).enumerate().take(40) {
-        let len = ax::utf16_len(word.trim_end());
-        report += &format!("{i:2} {:?} @{at}+{len}: {:?}\n", word.trim_end(), f.element.bounds_for_range(at, len));
-        at += ax::utf16_len(word);
-    }
-    report += &f.element.probe_names();
-    f.element.probe_children(0, &mut report);
-    report += &format!("whole: {:?}\n", f.element.bounds_for_range(0, ax::utf16_len(&f.text)));
-    std::fs::write(out, report).map_err(|e| e.to_string())
 }
 
 fn launch_agent_path() -> std::path::PathBuf {

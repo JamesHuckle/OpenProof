@@ -1,13 +1,11 @@
 //! Runs the suggestion card helper (`openproof card`), tells it where to
-//! appear and passes the user's choices back to the app.
+//! appear and passes the user's choices back to the app. Screen positions
+//! are [left, top, right, bottom]: physical pixels on Windows, points
+//! (top-left origin) on macOS.
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
-
-use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect};
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 
 use crate::card::{self, CardData, Event};
 
@@ -60,6 +58,7 @@ fn spawn() -> Option<Helper> {
     let exe = std::env::current_exe().ok()?;
     let mut cmd = Command::new(exe);
     cmd.arg("card").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
@@ -90,31 +89,50 @@ fn spawn() -> Option<Helper> {
 
 /// Shows `data` just below (or above) `under`, the underlined text.
 /// Returns the card's screen rectangle.
-pub fn show(data: &CardData, under: RECT) -> RECT {
+pub fn show(data: &CardData, under: [i32; 4]) -> [i32; 4] {
     let (mut w, mut h) = *SIZE.lock().unwrap();
-    let (scale, work) = unsafe {
-        let mon = MonitorFromRect(&under, MONITOR_DEFAULTTONEAREST);
-        let (mut dx, mut dy) = (96u32, 96u32);
-        let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let _ = GetMonitorInfoW(mon, &mut info);
-        (dx as f32 / 96.0, info.rcWork)
-    };
+    let (scale, [work_left, work_top, work_right, work_bottom]) = screen_of(under);
+    let [left, top, _, bottom] = under;
     if w == 0 {
         (w, h) = ((370.0 * scale) as i32, (150.0 * scale) as i32);
     }
     let margin = (card::MARGIN * scale) as i32;
     // The card's visible edge lines up with the start of the word.
-    let mut x = under.left - margin - (4.0 * scale) as i32;
-    let mut y = under.bottom + (5.0 * scale) as i32 - margin;
-    if y + h > work.bottom {
-        y = under.top - h + margin - (2.0 * scale) as i32;
+    let mut x = left - margin - (4.0 * scale) as i32;
+    let mut y = bottom + (5.0 * scale) as i32 - margin;
+    if y + h > work_bottom {
+        y = top - h + margin - (2.0 * scale) as i32;
     }
-    x = x.clamp(work.left - margin, (work.right - w + margin).max(work.left));
-    y = y.max(work.top - margin);
+    x = x.clamp(work_left - margin, (work_right - w + margin).max(work_left));
+    y = y.max(work_top - margin);
     *SHOWN.lock().unwrap() = Some(data.clone());
     send(&card::Command::Show { x, y, card: data.clone() });
-    RECT { left: x + margin, top: y + margin, right: x + w - margin, bottom: y + h - margin }
+    [x + margin, y + margin, x + w - margin, y + h - margin]
+}
+
+/// The scale (pixels per point) and work area of the screen showing `r`.
+#[cfg(windows)]
+fn screen_of(r: [i32; 4]) -> (f32, [i32; 4]) {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect};
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    unsafe {
+        let mon = MonitorFromRect(&RECT { left: r[0], top: r[1], right: r[2], bottom: r[3] }, MONITOR_DEFAULTTONEAREST);
+        let (mut dx, mut dy) = (96u32, 96u32);
+        let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(mon, &mut info);
+        let w = info.rcWork;
+        (dx as f32 / 96.0, [w.left, w.top, w.right, w.bottom])
+    }
+}
+
+/// macOS works in points: scale 1, and the work area is the display below
+/// the menu bar and above the Dock.
+#[cfg(target_os = "macos")]
+fn screen_of(r: [i32; 4]) -> (f32, [i32; 4]) {
+    let [x, y, w, h] = crate::mac::screen_of(r[0] as f64, r[1] as f64);
+    (1.0, [x as i32, y as i32 + 30, (x + w) as i32, (y + h) as i32 - 80])
 }
 
 pub fn hide() {
