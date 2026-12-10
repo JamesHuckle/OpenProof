@@ -248,6 +248,38 @@ pub fn underline_pixels(lines: &[Line], s: f32) -> Option<([i32; 4], Vec<u32>)> 
     Some((b, px))
 }
 
+/// The last problem told to the user, shown again when the mouse is on
+/// the "!" badge: (title, body).
+static LAST_PROBLEM: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+
+pub fn remember_problem(title: &str, body: &str) {
+    *LAST_PROBLEM.lock().unwrap() = Some((title.to_string(), body.to_string()));
+}
+
+pub fn last_problem() -> Option<(String, String)> {
+    LAST_PROBLEM.lock().unwrap().clone()
+}
+
+/// How long a notice stays: long enough to read at about 4 words a
+/// second, at least 6 s, at most 20 s (ms).
+pub fn notice_ms(title: &str, body: &str) -> u32 {
+    let words = (title.split_whitespace().count() + body.split_whitespace().count()) as u32;
+    (words * 250).clamp(6000, 20000)
+}
+
+/// Where a notice of `size` goes: under `anchor` (the badge or field),
+/// right-aligned with it, or above it near the bottom of the screen; with
+/// no anchor, the bottom-right corner of `work` (the screen's free area).
+/// All [left, top, right, bottom]; returns the notice's top-left corner.
+pub fn notice_place(anchor: Option<[i32; 4]>, size: [i32; 2], work: [i32; 4], gap: i32) -> [i32; 2] {
+    let ([width, height], [left, top, right, bottom]) = (size, work);
+    let Some(a) = anchor else { return [right - width - 2 * gap, bottom - height - 2 * gap] };
+    let x = (a[2] - width).clamp(left, (right - width).max(left));
+    let below = a[3] + gap;
+    let y = if below + height <= bottom { below } else { (a[1] - gap - height).max(top) };
+    [x, y]
+}
+
 /// The underline under point `p`: its index in `marks` (each a mark's line
 /// rectangles [left, top, right, bottom] and its category) and the line
 /// hit. A word's own mistake wins over the sentence-wide clarity mark.
@@ -301,6 +333,15 @@ mod tests {
         assert_eq!(mark_at(&marks, [50, 10], |_| 1.0), Some((1, [40, 0, 60, 14])));
         assert_eq!(mark_at(&marks, [100, 17], |_| 1.0), Some((0, [0, 0, 200, 14]))); // just under the line
         assert_eq!(mark_at(&marks, [100, 30], |_| 1.0), None);
+    }
+
+    #[test]
+    fn notices_sit_under_the_badge_or_above_it_near_the_bottom() {
+        let work = [0, 25, 1000, 800];
+        assert_eq!(notice_place(Some([500, 100, 516, 116]), [300, 60], work, 6), [216, 122]);
+        assert_eq!(notice_place(Some([500, 760, 516, 776]), [300, 60], work, 6), [216, 694]);
+        assert_eq!(notice_place(None, [300, 60], work, 6), [688, 728]);
+        assert_eq!(notice_ms("Short", "One two"), 6000);
     }
 
     #[test]

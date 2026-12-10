@@ -1,7 +1,8 @@
 //! The windows OpenProof draws over other apps on macOS (the counterpart of
-//! `win/badge.rs`): the badge at the corner of the field you type in. It
-//! is a borderless, non-activating panel on every Space, so it never takes
-//! focus from the app you type in.
+//! `win/badge.rs` and `win/notice.rs`): the badge at the corner of the field
+//! you type in, and the notice beside it that says why something did not
+//! work. Both are borderless, non-activating panels on every Space, so they
+//! never take focus from the app you type in.
 //!
 //! AppKit windows may only be touched on the main thread. Other threads
 //! say what they want shown through the `PENDING` state here; a run-loop
@@ -15,7 +16,7 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use core_foundation::date::CFAbsoluteTimeGetCurrent;
 use core_foundation::runloop::{CFRunLoop, CFRunLoopTimer, CFRunLoopTimerRef, kCFRunLoopCommonModes};
@@ -48,6 +49,8 @@ struct Badge {
 }
 
 static PENDING: Mutex<Option<Badge>> = Mutex::new(None);
+/// A notice to show beside the badge: (title, body).
+static NOTICE: Mutex<Option<(String, String)>> = Mutex::new(None);
 static CURRENT: Mutex<BadgeState> = Mutex::new(BadgeState::Hidden);
 
 /// Shows `state` at the bottom-right corner of `field` (its frame on
@@ -59,6 +62,17 @@ pub fn show(state: BadgeState, field: [f64; 4]) {
 
 pub fn hide() {
     show(BadgeState::Hidden, [0.0; 4]);
+}
+
+/// Tells the user why something did not work: the orange "!" badge on
+/// `field` (when there is one) and a notice beside it, shown again when the
+/// mouse is on the badge. Safe to call from any thread.
+pub fn tell(title: &str, body: &str, field: Option<[f64; 4]>) {
+    crate::live::remember_problem(title, body);
+    if let Some(field) = field {
+        show(BadgeState::Error, field);
+    }
+    *NOTICE.lock().unwrap() = Some((title.to_string(), body.to_string()));
 }
 
 pub fn current() -> BadgeState {
@@ -78,6 +92,82 @@ struct Drawn {
     buttons: usize,
     pressed_on_badge: bool,
     hover: bool,
+    notice: Notice,
+}
+
+/// The notice panel: a rounded box with a bold title and the message.
+struct Notice {
+    panel: Retained<AnyObject>,
+    title: Retained<AnyObject>,
+    body: Retained<AnyObject>,
+    /// Where it is on screen and until when, while shown.
+    shown: Option<([f64; 4], Instant, Duration)>,
+}
+
+/// Width of the notice's text, in points.
+const NOTICE_WIDTH: f64 = 300.0;
+const NOTICE_PAD: f64 = 10.0;
+
+impl Notice {
+    fn create() -> Notice {
+        let panel = panel(true);
+        unsafe {
+            let _: () = msg_send![&*panel, setHasShadow: true];
+            let content: Retained<AnyObject> = msg_send![&*panel, contentView];
+            let back: Retained<AnyObject> = msg_send![msg_send![class!(NSBox), alloc], initWithFrame: rect(0.0, 0.0, 1.0, 1.0)];
+            let _: () = msg_send![&*back, setBoxType: 4usize]; // NSBoxCustom
+            let _: () = msg_send![&*back, setTitlePosition: 0usize];
+            let _: () = msg_send![&*back, setCornerRadius: 8.0f64];
+            let _: () = msg_send![&*back, setBorderWidth: 0.5f64];
+            let fill: Retained<AnyObject> = msg_send![class!(NSColor), windowBackgroundColor];
+            let edge: Retained<AnyObject> = msg_send![class!(NSColor), separatorColor];
+            let _: () = msg_send![&*back, setFillColor: &*fill];
+            let _: () = msg_send![&*back, setBorderColor: &*edge];
+            let _: () = msg_send![&*back, setAutoresizingMask: 18usize]; // width and height follow the panel
+            let _: () = msg_send![&*content, addSubview: &*back];
+            let label = |bold: bool| -> Retained<AnyObject> {
+                let l: Retained<AnyObject> = msg_send![class!(NSTextField), wrappingLabelWithString: &*NSString::from_str("")];
+                let font: Retained<AnyObject> = if bold { msg_send![class!(NSFont), boldSystemFontOfSize: 12.0f64] } else { msg_send![class!(NSFont), systemFontOfSize: 12.0f64] };
+                let _: () = msg_send![&*l, setFont: &*font];
+                let _: () = msg_send![&*l, setPreferredMaxLayoutWidth: NOTICE_WIDTH];
+                let _: () = msg_send![&*content, addSubview: &*l];
+                l
+            };
+            let (title, body) = (label(true), label(false));
+            Notice { panel, title, body, shown: None }
+        }
+    }
+
+    /// Shows `title` and `body` under `anchor` (or the screen's bottom-right corner).
+    fn show(&mut self, title: &str, body: &str, anchor: Option<[f64; 4]>) {
+        let height = |label: &AnyObject, text: &str| unsafe {
+            let _: () = msg_send![label, setStringValue: &*NSString::from_str(text)];
+            let size: NSSize = msg_send![label, fittingSize];
+            size.height.ceil()
+        };
+        let (th, bh) = (height(&self.title, title), height(&self.body, body));
+        let (w, h) = (NOTICE_WIDTH + 2.0 * NOTICE_PAD, th + 4.0 + bh + 2.0 * NOTICE_PAD);
+        unsafe {
+            // AppKit's y goes up inside the panel.
+            let _: () = msg_send![&*self.title, setFrame: rect(NOTICE_PAD, h - NOTICE_PAD - th, NOTICE_WIDTH, th)];
+            let _: () = msg_send![&*self.body, setFrame: rect(NOTICE_PAD, NOTICE_PAD, NOTICE_WIDTH, bh)];
+        }
+        let near = anchor.unwrap_or([0.0; 4]);
+        let [sx, sy, sw, sh] = super::screen_of(near[0], near[1]);
+        // The screen's free area: below the menu bar, above the Dock.
+        let work = [sx as i32, sy as i32 + 30, (sx + sw) as i32, (sy + sh) as i32 - 80];
+        let anchor = anchor.map(|a| [a[0] as i32, a[1] as i32, (a[0] + a[2]) as i32, (a[1] + a[3]) as i32]);
+        let [x, y] = crate::live::notice_place(anchor, [w as i32, h as i32], work, 6);
+        let at = [x as f64, y as f64, w, h];
+        place(&self.panel, at);
+        self.shown = Some((at, Instant::now(), Duration::from_millis(crate::live::notice_ms(title, body) as u64)));
+    }
+
+    fn hide(&mut self) {
+        if self.shown.take().is_some() {
+            order_out(&self.panel);
+        }
+    }
 }
 
 thread_local! {
@@ -102,11 +192,12 @@ pub fn create() {
         let _: () = msg_send![&*label, setTextColor: &*white];
         let font: Retained<AnyObject> = msg_send![class!(NSFont), boldSystemFontOfSize: 10.0f64];
         let _: () = msg_send![&*label, setFont: &*font];
-        let _: () = msg_send![&*label, setAlignment: 2isize]; // NSTextAlignmentCenter (macOS)
+        // NSTextAlignmentCenter: 1 on Apple silicon (iOS numbering), 2 on Intel.
+        let _: () = msg_send![&*label, setAlignment: if cfg!(target_arch = "aarch64") { 1isize } else { 2 }];
         let _: () = msg_send![&*label, setFrame: rect(0.0, 1.5, SIZE, 13.0)];
         let _: () = msg_send![&*content, addSubview: &*label];
         DRAWN.with(|d| {
-            *d.borrow_mut() = Some(Drawn { panel, disc, label, badge: None, rect: None, shown_at: Instant::now(), buttons: 0, pressed_on_badge: false, hover: false })
+            *d.borrow_mut() = Some(Drawn { panel, disc, label, badge: None, rect: None, shown_at: Instant::now(), buttons: 0, pressed_on_badge: false, hover: false, notice: Notice::create() })
         });
     }
     every_frame(|| DRAWN.with(|d| d.borrow_mut().as_mut().map(Drawn::tick)).unwrap_or_default());
@@ -204,6 +295,12 @@ impl Drawn {
             self.badge = Some(next);
             self.draw();
         }
+        if let Some((title, body)) = NOTICE.lock().unwrap().take() {
+            self.notice.show(&title, &body, self.rect);
+        }
+        if self.notice.shown.is_some_and(|(_, since, stay)| since.elapsed() >= stay) {
+            self.notice.hide();
+        }
         match self.badge.map(|b| b.state) {
             // The checking dots move.
             Some(BadgeState::Checking) => self.set_label(&dots(self.shown_at.elapsed().as_secs_f64())),
@@ -273,10 +370,21 @@ impl Drawn {
         if on_badge != self.hover {
             self.hover = on_badge;
             self.set_alpha();
+            // The "!" badge: say again what went wrong.
+            if on_badge && current() == BadgeState::Error
+                && let Some((title, body)) = crate::live::last_problem()
+            {
+                self.notice.show(&title, &body, self.rect);
+            }
         }
         let (pressed, released) = (buttons & !self.buttons, self.buttons & !buttons);
         if pressed != 0 {
             self.pressed_on_badge = on_badge;
+        }
+        // A click on the notice closes it.
+        let on_notice = self.notice.shown.is_some_and(|(r, _, _)| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]);
+        if released != 0 && on_notice {
+            self.notice.hide();
         }
         if released != 0 && self.pressed_on_badge && on_badge {
             if released & 1 != 0 {

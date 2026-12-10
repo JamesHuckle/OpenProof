@@ -18,8 +18,6 @@ const HIDE_TIMER: usize = 1;
 static HWND_NOTICE: AtomicIsize = AtomicIsize::new(0);
 /// What to show next: (title, body, anchor). `None` hides it.
 static PENDING: Mutex<Option<Option<(String, String, RECT)>>> = Mutex::new(None);
-/// The last problem (for the "!" badge's hover).
-static LAST: Mutex<Option<(String, String)>> = Mutex::new(None);
 /// The message on screen now.
 static SHOWN: Mutex<Option<(String, String)>> = Mutex::new(None);
 /// Width of the text at 96 DPI.
@@ -69,13 +67,12 @@ pub fn show(title: &str, body: &str, anchor: RECT) {
 /// Keeps a problem to show when the mouse is on the "!" badge, without
 /// showing it now (a check that could not reach the model).
 pub fn remember(title: &str, body: &str) {
-    *LAST.lock().unwrap() = Some((title.to_string(), body.to_string()));
+    crate::live::remember_problem(title, body);
 }
 
 /// Shows the last message again, if there was one (the "!" badge is hovered).
 pub fn show_last(anchor: RECT) {
-    let last = LAST.lock().unwrap().clone();
-    if let Some((title, body)) = last {
+    if let Some((title, body)) = crate::live::last_problem() {
         post(Some((title, body, anchor)));
     }
 }
@@ -155,12 +152,8 @@ fn place(anchor: RECT, width: i32, height: i32, dpi: u32) -> (i32, i32) {
         let mon = if anchor.right > anchor.left { MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST) } else { MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY) };
         let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         let wa = if GetMonitorInfoW(mon, &mut info).as_bool() { info.rcWork } else { RECT { left: 0, top: 0, right: 1920, bottom: 1080 } };
-        if anchor.right <= anchor.left {
-            return (wa.right - width - 2 * gap, wa.bottom - height - 2 * gap);
-        }
-        let x = (anchor.right - width).clamp(wa.left, (wa.right - width).max(wa.left));
-        let below = anchor.bottom + gap;
-        let y = if below + height <= wa.bottom { below } else { (anchor.top - gap - height).max(wa.top) };
+        let anchor = (anchor.right > anchor.left).then_some([anchor.left, anchor.top, anchor.right, anchor.bottom]);
+        let [x, y] = crate::live::notice_place(anchor, [width, height], [wa.left, wa.top, wa.right, wa.bottom], gap);
         (x, y)
     }
 }
@@ -215,9 +208,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let _ = SetWindowRgn(hwnd, Some(region), false);
                 let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
                 let _ = InvalidateRect(Some(hwnd), None, true);
-                // Long enough to read: about 4 words a second, at least 6 s.
-                let words = (title.split_whitespace().count() + body.split_whitespace().count()) as u32;
-                SetTimer(Some(hwnd), HIDE_TIMER, (words * 250).clamp(6000, 20000), None);
+                SetTimer(Some(hwnd), HIDE_TIMER, crate::live::notice_ms(&title, &body), None);
             }
             LRESULT(0)
         }

@@ -192,12 +192,11 @@ fn open(path: &std::path::Path) {
     let _ = std::process::Command::new("/usr/bin/open").arg("-t").arg(path).spawn();
 }
 
-/// Tells the user why something did not work (a macOS notification) and logs it.
-fn tell(title: &str, body: &str) {
+/// Tells the user why something did not work: the orange "!" badge on
+/// `field` (when known) and a notice beside it; and logs it.
+fn tell(title: &str, body: &str, field: Option<[f64; 4]>) {
     log(&format!("told the user: {title}: {body}"));
-    let quote = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-    let script = format!("display notification \"{}\" with title \"OpenProof\" subtitle \"{}\"", quote(body), quote(title));
-    let _ = std::process::Command::new("/usr/bin/osascript").arg("-e").arg(script).spawn();
+    overlay::tell(title, body, field);
 }
 
 /// The app in front: (pid, name as config.toml's app styles name it).
@@ -476,6 +475,8 @@ impl Worker {
                 }
                 if let Some(e) = failed {
                     log(&format!("check failed in {}: {e}", now.process));
+                    // Shown when the mouse is on the "!" badge.
+                    crate::live::remember_problem("OpenProof could not check the text", &e);
                     self.checked = Some((req.text, !only_complete)); // the next edit retries
                     return;
                 }
@@ -535,7 +536,7 @@ impl Worker {
                     Ok(()) => log(&format!("accepted one {:?} fix in {}", s.category, f.process)),
                     Err(why) => {
                         log(&format!("accept: FAILED in {}: {why}", f.process));
-                        tell("The fix was not applied", &why);
+                        tell("The fix was not applied", &why, f.frame);
                     }
                 }
             }
@@ -558,7 +559,7 @@ impl Worker {
             return;
         }
         if !ax::trusted(false) {
-            tell("OpenProof needs Accessibility access", "System Settings > Privacy & Security > Accessibility: switch on OpenProof.");
+            tell("OpenProof needs Accessibility access", "System Settings > Privacy & Security > Accessibility: switch on OpenProof.", None);
             return;
         }
         let f = match ax::focused(pid, &process) {
@@ -566,7 +567,7 @@ impl Worker {
             Err(Unreadable::Password) => return,
             Err(why) => {
                 log(&format!("manual: nothing readable in {process}: {why:?}"));
-                tell("Nothing to check here", &format!("OpenProof could not read a text box in {}. Click in the text, then press the shortcut again.", app_name(&process)));
+                tell("Nothing to check here", &format!("OpenProof could not read a text box in {}. Click in the text, then press the shortcut again.", app_name(&process)), None);
                 return;
             }
         };
@@ -579,7 +580,7 @@ impl Worker {
             f.text.clone()
         };
         if text.trim().is_empty() {
-            tell("Nothing to check here", "The text box is empty.");
+            tell("Nothing to check here", "The text box is empty.", f.frame);
             return;
         }
         log(&format!("manual: {} chars from {process} ({})", text.chars().count(), if selected { "selection" } else { "whole field" }));
@@ -606,7 +607,7 @@ impl Worker {
                 let fresh: Vec<&str> = text::split_sentences(&final_text).into_iter().map(|s| &final_text[s.range]).filter(|s| !text.contains(s)).collect();
                 self.engine.seed_clean(&CheckRequest { app: process, title: f.title.clone(), ..Default::default() }, &fresh.join("\n"));
             }
-            Err(why) => tell("Your change was not applied", &why),
+            Err(why) => tell("Your change was not applied", &format!("{why} Click the badge to try again."), f.frame),
         }
     }
 
@@ -637,7 +638,7 @@ impl Worker {
         let status = std::process::Command::new(exe).arg("review").arg(&in_path).arg(&out_path).status();
         let _ = std::fs::remove_file(&in_path);
         if let Err(e) = status {
-            tell("The review did not open", &format!("OpenProof could not start the review window ({e})."));
+            tell("The review did not open", &format!("OpenProof could not start the review window ({e})."), f.frame);
             return None;
         }
         let out = std::fs::read_to_string(&out_path).ok().and_then(|s| serde_json::from_str(&s).ok());
