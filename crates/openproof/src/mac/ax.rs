@@ -84,6 +84,12 @@ impl Drop for Element {
     }
 }
 
+impl PartialEq for Element {
+    fn eq(&self, other: &Self) -> bool {
+        unsafe { core_foundation::base::CFEqual(self.0, other.0) != 0 }
+    }
+}
+
 impl Clone for Element {
     fn clone(&self) -> Self {
         unsafe { CFRetain(self.0) };
@@ -219,6 +225,16 @@ impl Element {
         self.string("AXRole")
     }
 
+    /// The part of the element's frame inside its window: a long document
+    /// reports its whole height, most of it scrolled out of view.
+    pub fn visible_frame(&self) -> Option<[f64; 4]> {
+        let f = self.frame()?;
+        let Some(w) = self.element("AXWindow").and_then(|w| w.frame()) else { return Some(f) };
+        let (left, top) = (f[0].max(w[0]), f[1].max(w[1]));
+        let (right, bottom) = ((f[0] + f[2]).min(w[0] + w[2]), (f[1] + f[3]).min(w[1] + w[3]));
+        Some(if right - left >= 8.0 && bottom - top >= 8.0 { [left, top, right - left, bottom - top] } else { f })
+    }
+
     /// The element's frame on screen (top-left origin, points).
     pub fn frame(&self) -> Option<[f64; 4]> {
         let p: CGPoint = self.ax_value("AXPosition", AX_VALUE_CGPOINT)?;
@@ -266,28 +282,34 @@ pub fn wake_web_accessibility(pid: i32) -> bool {
     chrome || electron
 }
 
-/// Reads the focused text box of app `pid`.
+/// Reads the focused text box of app `pid`, first asking a Chrome or
+/// Electron app to build its accessibility tree if it has not yet.
 pub fn focused(pid: i32, process: &str) -> Result<Focused, Unreadable> {
-    let app = Element::application(pid);
-    let mut element = app.element("AXFocusedUIElement");
-    if element.as_ref().and_then(|e| e.value()).is_none() && wake_web_accessibility(pid) {
-        // Chrome and Electron build the tree on request; give them a moment.
-        for _ in 0..10 {
-            std::thread::sleep(Duration::from_millis(60));
-            element = app.element("AXFocusedUIElement");
-            if element.as_ref().and_then(|e| e.value()).is_some() {
-                break;
-            }
+    let first = read_focused(pid, process);
+    if !matches!(first, Err(Unreadable::NoFocus | Unreadable::NoText)) || !wake_web_accessibility(pid) {
+        return first;
+    }
+    // Chrome and Electron build the tree on request; give them a moment.
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(60));
+        if let Ok(f) = read_focused(pid, process) {
+            return Ok(f);
         }
     }
-    let element = element.ok_or(Unreadable::NoFocus)?;
+    read_focused(pid, process)
+}
+
+/// Reads the focused text box of app `pid` as it is now (no waiting).
+pub fn read_focused(pid: i32, process: &str) -> Result<Focused, Unreadable> {
+    let app = Element::application(pid);
+    let element = app.element("AXFocusedUIElement").ok_or(Unreadable::NoFocus)?;
     if element.string("AXSubrole").as_deref() == Some("AXSecureTextField") || element.string("AXRole").as_deref() == Some("AXSecureTextField") {
         return Err(Unreadable::Password);
     }
     let text = element.value().ok_or(Unreadable::NoText)?;
     let selection = element.selection().unwrap_or((utf16_len(&text), 0));
     let title = app.element("AXFocusedWindow").and_then(|w| w.string("AXTitle")).unwrap_or_default();
-    let frame = element.frame();
+    let frame = element.visible_frame();
     Ok(Focused { element, process: process.to_string(), title, text, selection, frame })
 }
 

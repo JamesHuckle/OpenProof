@@ -32,7 +32,7 @@ use crate::card::{CardData, Event};
 use crate::review::{ReviewInput, ReviewOutput};
 use crate::server;
 use crate::desktop::{app_name, changed_blocks, difference, moved_caret, review_request};
-use crate::live::{NextStep, SentencesAhead, TYPING_PAUSE_MS, locate, next_step, state_for, suggestion_from_card, widen};
+use crate::live::{NextStep, REPHRASE, SentencesAhead, TYPING_PAUSE_MS, locate, next_step, state_for, suggestion_from_card, widen};
 pub(super) use crate::desktop::log;
 
 enum Job {
@@ -465,10 +465,6 @@ struct OpenReview {
 fn field_request(f: &Focused, only_complete: bool) -> CheckRequest {
     CheckRequest { text: f.text.clone(), app: f.process.clone(), title: f.title.clone(), only_complete, ..Default::default() }
 }
-
-/// What a right-click on the badge asks the proofreader to do with the
-/// whole text.
-const REPHRASE: &str = "Rephrase it so it reads clearly and naturally. Keep my meaning, facts and voice.";
 
 /// How long an app has to show a pasted fix (ms).
 const PASTE_SHOWS_MS: u64 = 4000;

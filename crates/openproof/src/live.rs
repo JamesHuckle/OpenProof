@@ -33,6 +33,10 @@ impl BadgeState {
     }
 }
 
+/// What a right-click on the badge asks the proofreader to do with the
+/// whole text.
+pub const REPHRASE: &str = "Rephrase it so it reads clearly and naturally. Keep my meaning, facts and voice.";
+
 /// Pause after typing before an automatic check (ms).
 pub const TYPING_PAUSE_MS: u64 = 900;
 /// After this long without changes the unfinished last sentence is

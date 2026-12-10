@@ -2,10 +2,14 @@
 //! icon, the Ctrl+Option+Z shortcut, the review panel, and accepted fixes
 //! written back into the app the text came from.
 //!
-//! First version: a check runs when you press the shortcut (or "Check
-//! now"), not yet as you type; there is no badge or underlines yet.
+//! It checks the focused text box as you type (see `live.rs` for when) and
+//! shows the badge at its corner (`overlay.rs`); clicking the badge opens
+//! the review, right-clicking it rephrases the whole text.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use global_hotkey::hotkey::HotKey;
@@ -13,13 +17,15 @@ use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSApplicationActivationOptions, NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace};
 use openproof_core::config::{Config, Paths};
-use openproof_core::{CheckRequest, Engine, text};
+use openproof_core::{CheckRequest, CheckResult, Engine, text};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIconBuilder};
 
 use super::ax::{self, Focused, Unreadable};
 use super::keys;
+use super::overlay::{self, BadgeState};
 use crate::desktop::{app_name, changed_blocks, log, moved_caret, review_request};
+use crate::live::{NextStep, REPHRASE, SentencesAhead, next_step, state_for};
 use crate::review::{ReviewInput, ReviewOutput};
 use crate::server;
 
@@ -58,13 +64,14 @@ pub fn run() -> Result<(), String> {
     let hotkey_ok = hotkeys.register(hotkey).is_ok();
     let shown_hotkey = config.hotkey.replace("Alt", "Option");
     let check_now = MenuItem::new(format!("Check now ({shown_hotkey})"), true, None);
+    let auto_item = CheckMenuItem::new("Check as I type", true, config.auto_check, None);
     let autostart = CheckMenuItem::new("Start at login", true, autostart_enabled(), None);
     let settings = MenuItem::new("Settings and app styles…", true, None);
     let dictionary = MenuItem::new("Dictionary…", true, None);
     let open_log = MenuItem::new("Open log", true, None);
     let quit = MenuItem::new("Quit OpenProof", true, None);
     let menu = Menu::new();
-    menu.append_items(&[&check_now, &PredefinedMenuItem::separator(), &autostart, &settings, &dictionary, &open_log, &PredefinedMenuItem::separator(), &quit])
+    menu.append_items(&[&check_now, &auto_item, &PredefinedMenuItem::separator(), &autostart, &settings, &dictionary, &open_log, &PredefinedMenuItem::separator(), &quit])
         .map_err(|e| e.to_string())?;
     let (rgba, size) = crate::desktop::tray_icon_rgba();
     let tooltip = if hotkey_ok { format!("OpenProof: {shown_hotkey} to check") } else { format!("OpenProof: {shown_hotkey} is taken; use this menu") };
@@ -78,12 +85,24 @@ pub fn run() -> Result<(), String> {
     let trusted = ax::trusted(true);
     log(&format!("macOS app started: Accessibility trusted={trusted}, shortcut {} registered={hotkey_ok}, API port {port}", config.hotkey));
 
-    let ids = (check_now.id().clone(), autostart.id().clone(), settings.id().clone(), dictionary.id().clone(), open_log.id().clone(), quit.id().clone());
+    overlay::create();
+    let (tx, rx) = mpsc::channel::<Job>();
+    {
+        let engine = engine.clone();
+        let auto = config.auto_check;
+        std::thread::Builder::new()
+            .name("openproof-worker".into())
+            .spawn(move || Worker::new(engine, port, auto, rx).run())
+            .map_err(|e| e.to_string())?;
+    }
+    // Turns shortcut, menu and badge clicks into jobs for the worker; the
+    // menu's own items are handled here.
+    let ids = (check_now.id().clone(), auto_item.id().clone(), autostart.id().clone(), settings.id().clone(), dictionary.id().clone(), open_log.id().clone(), quit.id().clone());
     let hotkey_id = hotkey.id();
+    let paths = engine.paths().clone();
     std::thread::Builder::new()
-        .name("openproof-worker".into())
+        .name("openproof-events".into())
         .spawn(move || {
-            let worker = Worker { engine, port, me: std::process::id() as i32 };
             let mut trusted = trusted;
             let mut trust_checked = Instant::now();
             loop {
@@ -97,29 +116,39 @@ pub fn run() -> Result<(), String> {
                 }
                 while let Ok(ev) = GlobalHotKeyEvent::receiver().try_recv() {
                     if ev.id == hotkey_id && ev.state == HotKeyState::Pressed {
-                        worker.manual();
+                        let _ = tx.send(Job::Manual);
                     }
+                }
+                if overlay::CLICKED.swap(false, Ordering::Relaxed) {
+                    let _ = tx.send(Job::Review);
+                }
+                if overlay::RIGHT_CLICKED.swap(false, Ordering::Relaxed) {
+                    let _ = tx.send(Job::Rephrase);
                 }
                 while let Ok(ev) = MenuEvent::receiver().try_recv() {
                     let id = ev.id;
                     if id == ids.0 {
-                        worker.manual();
+                        let _ = tx.send(Job::Manual);
                     } else if id == ids.1 {
-                        let on = !autostart_enabled();
-                        if let Err(e) = set_autostart(on) {
+                        let mut cfg = Config::load(&paths.config()).unwrap_or_default();
+                        cfg.auto_check = !cfg.auto_check;
+                        let _ = cfg.save(&paths.config());
+                        let _ = tx.send(Job::SetAuto(cfg.auto_check));
+                    } else if id == ids.2 {
+                        if let Err(e) = set_autostart(!autostart_enabled()) {
                             log(&format!("could not change Start at login: {e}"));
                         }
-                    } else if id == ids.2 {
-                        open(&worker.engine.paths().config());
                     } else if id == ids.3 {
-                        let p = worker.engine.paths().dictionary();
+                        open(&paths.config());
+                    } else if id == ids.4 {
+                        let p = paths.dictionary();
                         if !p.exists() {
                             let _ = std::fs::write(&p, "");
                         }
                         open(&p);
-                    } else if id == ids.4 {
-                        open(&worker.engine.paths().logs().join("openproof.log"));
                     } else if id == ids.5 {
+                        open(&paths.logs().join("openproof.log"));
+                    } else if id == ids.6 {
                         log("quit from the menu");
                         std::process::exit(0);
                     }
@@ -187,16 +216,261 @@ fn activate(pid: i32) -> bool {
     app.activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps)
 }
 
+enum Job {
+    /// The shortcut or "Check now": review the focused text box (or selection).
+    Manual,
+    /// The badge was clicked: review the field it is on.
+    Review,
+    /// The badge was right-clicked: rephrase the whole text.
+    Rephrase,
+    SetAuto(bool),
+}
+
 struct Worker {
     engine: Arc<Engine>,
     port: u16,
     me: i32,
+    rx: mpsc::Receiver<Job>,
+    /// Jobs that arrived while a check was running.
+    queued: VecDeque<Job>,
+    auto: bool,
+    last_poll: Instant,
+    /// Apps already asked to build their accessibility tree.
+    woken: std::collections::HashSet<i32>,
+    /// The readable field focused at the last poll.
+    field: Option<ax::Element>,
+    /// The field's text as last polled, and since when it has looked like that.
+    seen: Option<(String, Instant)>,
+    /// The text last checked to the end, and whether that included the
+    /// unfinished last sentence.
+    checked: Option<(String, bool)>,
+    ahead: SentencesAhead,
 }
 
 impl Worker {
+    fn new(engine: Arc<Engine>, port: u16, auto: bool, rx: mpsc::Receiver<Job>) -> Self {
+        Self {
+            engine,
+            port,
+            me: std::process::id() as i32,
+            rx,
+            queued: VecDeque::new(),
+            auto,
+            last_poll: Instant::now(),
+            woken: Default::default(),
+            field: None,
+            seen: None,
+            checked: None,
+            ahead: SentencesAhead::default(),
+        }
+    }
+
+    /// Runs jobs, and checks the focused field in between, until the app
+    /// quits. A panic in one job is logged and forgotten.
+    fn run(mut self) {
+        loop {
+            let job = match self.queued.pop_front() {
+                Some(job) => Ok(job),
+                None => self.rx.recv_timeout(Duration::from_millis(100)),
+            };
+            if matches!(job, Err(RecvTimeoutError::Disconnected)) {
+                break;
+            }
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job {
+                Ok(job) => self.handle(job),
+                Err(_) => self.tick(),
+            }));
+            if outcome.is_err() {
+                log("the checker recovered from a panic");
+                self.forget_field();
+            }
+        }
+    }
+
+    fn handle(&mut self, job: Job) {
+        match job {
+            Job::Manual => self.manual(None),
+            Job::Review => self.manual(None),
+            Job::Rephrase => self.manual(Some(REPHRASE.into())),
+            Job::SetAuto(on) => {
+                self.auto = on;
+                if !on {
+                    self.forget_field();
+                }
+            }
+        }
+    }
+
+    fn forget_field(&mut self) {
+        self.field = None;
+        self.seen = None;
+        self.checked = None;
+        overlay::hide();
+    }
+
+    /// True when a job (a badge click, the shortcut) is waiting, so a long
+    /// check should stop and let it run.
+    fn interrupted(&mut self) -> bool {
+        while let Ok(job) = self.rx.try_recv() {
+            self.queued.push_back(job);
+        }
+        !self.queued.is_empty()
+    }
+
+    fn tick(&mut self) {
+        if !self.auto || self.last_poll.elapsed() < Duration::from_millis(250) {
+            return;
+        }
+        self.last_poll = Instant::now();
+        self.poll_field();
+    }
+
+    /// The focused text box of the app in front, unless it is OpenProof's
+    /// own window (then `None` and nothing changes).
+    fn read_front(&mut self) -> Option<Result<Focused, Unreadable>> {
+        let (pid, process) = frontmost()?;
+        if pid == self.me {
+            return None;
+        }
+        // Chrome and Electron apps build their tree once asked; ask once per app.
+        if self.woken.insert(pid) {
+            ax::wake_web_accessibility(pid);
+        }
+        Some(ax::read_focused(pid, &process))
+    }
+
+    /// Checks the focused field as soon as it is focused (whatever is
+    /// already in it) and again whenever its text changes and settles.
+    fn poll_field(&mut self) {
+        let Some(read) = self.read_front() else { return };
+        let Ok(f) = read else {
+            if self.field.is_some() || overlay::current() != BadgeState::Hidden {
+                self.forget_field();
+            }
+            return;
+        };
+        let cfg = self.engine.config();
+        if cfg.profile_for(&f.process, &f.title).is_some_and(|p| p.disabled || p.auto_check == Some(false)) {
+            return;
+        }
+        if self.field.as_ref() != Some(&f.element) {
+            self.field = Some(f.element.clone());
+            self.seen = Some((f.text.clone(), Instant::now()));
+            self.checked = None;
+            overlay::hide();
+            if !f.text.trim().is_empty() {
+                self.check_and_draw(f, false);
+            }
+            return;
+        }
+        if self.seen.as_ref().is_none_or(|(t, _)| *t != f.text) {
+            self.seen = Some((f.text.clone(), Instant::now()));
+            // A tick for text that has changed since would be a promise
+            // the next check may not keep.
+            if overlay::current() == BadgeState::Clean {
+                overlay::hide();
+            }
+        }
+        // Keep the badge on the field as its window moves.
+        if let (Some(frame), state) = (f.frame, overlay::current())
+            && state != BadgeState::Hidden
+        {
+            overlay::show(state, frame);
+        }
+        if f.text.trim().is_empty() {
+            return;
+        }
+        self.prefetch_finished(&f);
+        let unchanged = self.seen.as_ref().map_or(0, |(_, since)| since.elapsed().as_millis() as u64);
+        match next_step(&f.text, unchanged, self.checked.as_ref()) {
+            NextStep::Nothing | NextStep::DrawCached => {}
+            NextStep::Check { only_complete } => self.check_and_draw(f, only_complete),
+        }
+    }
+
+    /// While the user is still typing, finished sentences that have stayed
+    /// the same go to the model in the background (see `SentencesAhead`).
+    fn prefetch_finished(&mut self, f: &Focused) {
+        let steady = self.ahead.steady(&f.text);
+        if !self.ahead.polled(&f.text) || steady.is_empty() {
+            return;
+        }
+        let req = CheckRequest { text: steady.join("\n"), app: f.process.clone(), title: f.title.clone(), only_complete: true, ..Default::default() };
+        if !self.engine.needs_model(&req) {
+            return;
+        }
+        self.ahead.asked(steady);
+        let engine = self.engine.clone();
+        let _ = std::thread::Builder::new().name("openproof-ahead".into()).spawn(move || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.prefetch(&req)));
+        });
+    }
+
+    /// Checks the field and shows what it finds as it comes in: every
+    /// unchecked sentence goes to the model at once on another thread while
+    /// this one reads the cache, so the badge counts up sentence by
+    /// sentence and a click is served straight away. The green tick only
+    /// shows once nothing is left to check, the unfinished last sentence
+    /// included.
+    fn check_and_draw(&mut self, f: Focused, only_complete: bool) {
+        let req = CheckRequest { text: f.text.clone(), app: f.process.clone(), title: f.title.clone(), only_complete, ..Default::default() };
+        let full = CheckRequest { clarity: true, model_budget: None, ..req.clone() };
+        let everything = CheckRequest { only_complete: false, ..full.clone() };
+        let mut drawn: Option<(BadgeState, Vec<String>)> = None;
+        loop {
+            let asking = if self.engine.needs_model(&full) {
+                let (engine, r) = (self.engine.clone(), full.clone());
+                std::thread::Builder::new().name("openproof-prefetch".into()).spawn(move || engine.prefetch(&r)).ok()
+            } else {
+                None
+            };
+            loop {
+                let done = asking.as_ref().is_none_or(|h| h.is_finished());
+                // Cache only while the model is busy; once it is done, one
+                // more call is allowed, which reports a model that failed.
+                let result = self.engine.check(&CheckRequest { model_budget: Some(usize::from(done)), ..full.clone() });
+                // Typing again, or focus moved: the next poll takes over.
+                let Some(Ok(now)) = self.read_front() else { return };
+                if now.element != f.element || now.text != req.text {
+                    return;
+                }
+                let more = !done || self.engine.needs_model(&full);
+                let failed = result.model_error.clone();
+                let state = match state_for(&result) {
+                    BadgeState::Clean if more || self.engine.needs_model(&everything) => BadgeState::Checking,
+                    s => s,
+                };
+                let ids: Vec<String> = result.suggestions.iter().map(|s| s.id.clone()).collect();
+                if drawn.as_ref().is_none_or(|(s, i)| *s != state || *i != ids) {
+                    if let Some(frame) = now.frame {
+                        overlay::show(state, frame);
+                    }
+                    log_state(&now.process, state, &result);
+                    drawn = Some((state, ids));
+                }
+                if let Some(e) = failed {
+                    log(&format!("check failed in {}: {e}", now.process));
+                    self.checked = Some((req.text, !only_complete)); // the next edit retries
+                    return;
+                }
+                if done && !more {
+                    self.checked = Some((req.text, !only_complete));
+                    return;
+                }
+                if done {
+                    break; // something the model was not asked yet
+                }
+                if self.interrupted() {
+                    return; // the model carries on; the next check reads its answers
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+
     /// The shortcut: check the focused text box (or just the selection)
     /// and open the review panel.
-    fn manual(&self) {
+    fn manual(&mut self, instruction: Option<String>) {
         let Some((pid, process)) = frontmost() else { return };
         if pid == self.me {
             return;
@@ -228,7 +502,10 @@ impl Worker {
         }
         log(&format!("manual: {} chars from {process} ({})", text.chars().count(), if selected { "selection" } else { "whole field" }));
         let result = self.engine.check(&review_request(text.clone(), &process, &f.title));
-        let Some(output) = self.review(result, &f) else { return };
+        overlay::hide();
+        // Check the field afresh once the panel closes.
+        self.field = None;
+        let Some(output) = self.review(result, &f, instruction) else { return };
         if output.ignore_all && output.final_text.is_none() {
             let r = self.engine.check(&CheckRequest { text: text.clone(), app: process.clone(), title: f.title.clone(), clarity: true, ..Default::default() });
             for s in &r.suggestions {
@@ -251,7 +528,7 @@ impl Worker {
     }
 
     /// Runs the review panel (its own process) and returns what was accepted.
-    fn review(&self, result: openproof_core::CheckResult, f: &Focused) -> Option<ReviewOutput> {
+    fn review(&self, result: CheckResult, f: &Focused, instruction: Option<String>) -> Option<ReviewOutput> {
         let cfg = self.engine.config();
         let stamp = crate::desktop::now_ms();
         let dir = std::env::temp_dir();
@@ -268,7 +545,7 @@ impl Worker {
             proofread_first: true,
             chunk_words: cfg.chunk_words,
             passages: None,
-            instruction: None,
+            instruction,
         };
         let [w, h] = crate::review::panel_size(&input);
         input.pos = f.frame.map(|field| panel_position(field, w + 20.0, h + 20.0));
@@ -336,6 +613,11 @@ impl Worker {
     }
 }
 
+/// One line per badge change, so a test can follow what happened.
+fn log_state(process: &str, state: BadgeState, result: &CheckResult) {
+    log(&format!("badge in {process}: {state:?} ({} chars, {} suggestion(s))", result.text.chars().count(), result.suggestions.len()));
+}
+
 fn wait_for(ok: &impl Fn() -> bool, ms: u64) -> bool {
     let deadline = Instant::now() + Duration::from_millis(ms);
     loop {
@@ -381,6 +663,11 @@ fn screen_of(x: f64, y: f64) -> [f64; 4] {
         y: f64,
         w: f64,
         h: f64,
+    }
+    #[repr(C)]
+    struct Point {
+        x: f64,
+        y: f64,
     }
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
