@@ -269,7 +269,7 @@ impl Worker {
             instruction: None,
         };
         let [w, h] = crate::review::panel_size(&input);
-        input.pos = f.frame.map(|[x, y, fw, fh]| panel_position([x, y, fw, fh], w + 20.0, h + 20.0));
+        input.pos = f.frame.map(|field| panel_position(field, w + 20.0, h + 20.0));
         std::fs::write(&in_path, serde_json::to_string(&input).unwrap()).ok()?;
         let exe = std::env::current_exe().ok()?;
         let status = std::process::Command::new(exe).arg("review").arg(&in_path).arg(&out_path).status();
@@ -347,12 +347,48 @@ fn wait_for(ok: &impl Fn() -> bool, ms: u64) -> bool {
     }
 }
 
-/// Below the text box, or above it when there is no room below.
-fn panel_position([x, y, _w, h]: [f64; 4], _width: f32, height: f32) -> [f32; 2] {
-    let screen_h = 2000.0_f64; // clamped again by macOS
-    let below = y + h + 8.0;
-    let top = if below + height as f64 > screen_h { (y - height as f64 - 8.0).max(30.0) } else { below };
-    [x.max(0.0) as f32, top.max(30.0) as f32]
+/// Below the text box, or above it when there is no room below, kept on
+/// the screen the text box is on (top-left origin, points).
+fn panel_position(field: [f64; 4], width: f32, height: f32) -> [f32; 2] {
+    let [x, y, _, h] = field;
+    let [sx, sy, sw, sh] = screen_of(x, y);
+    // Room for the menu bar at the top and the Dock at the bottom.
+    let (top, bottom) = (sy + 30.0, sy + sh - 80.0);
+    let (width, height) = (width as f64, height as f64);
+    let panel_y = if y + h + 8.0 + height <= bottom {
+        y + h + 8.0
+    } else if y - 8.0 - height >= top {
+        y - 8.0 - height
+    } else {
+        (bottom - height).max(top)
+    };
+    let panel_x = x.clamp(sx, (sx + sw - width).max(sx));
+    [panel_x as f32, panel_y as f32]
+}
+
+/// The bounds of the display holding point (x, y), else the main display.
+fn screen_of(x: f64, y: f64) -> [f64; 4] {
+    #[repr(C)]
+    struct Rect {
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+    }
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGGetDisplaysWithPoint(point: [f64; 2], max: u32, displays: *mut u32, count: *mut u32) -> i32;
+        fn CGMainDisplayID() -> u32;
+        fn CGDisplayBounds(display: u32) -> Rect;
+    }
+    let (mut display, mut count) = (0u32, 0u32);
+    unsafe {
+        if CGGetDisplaysWithPoint([x + 1.0, y + 1.0], 1, &mut display, &mut count) != 0 || count == 0 {
+            display = CGMainDisplayID();
+        }
+        let r = CGDisplayBounds(display);
+        [r.x, r.y, r.w, r.h]
+    }
 }
 
 fn launch_agent_path() -> std::path::PathBuf {
