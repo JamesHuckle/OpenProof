@@ -245,41 +245,13 @@ fn render(hwnd: HWND, marks: &[Mark]) {
             return;
         }
         let s = scale_at(&lines[0].0);
-        let (amp, period, thick) = (1.1 * s, 4.0 * s, 1.3 * s);
-        let pad = (3.0 * s).ceil() as i32;
-        let mut b = RECT { left: i32::MAX, top: i32::MAX, right: i32::MIN, bottom: i32::MIN };
-        for (r, _, _) in &lines {
-            b.left = b.left.min(r.left - pad);
-            b.right = b.right.max(r.right + pad);
-            b.top = b.top.min(r.bottom - pad);
-            b.bottom = b.bottom.max(r.bottom + 2 * pad);
-        }
-        let (w, h) = (b.right - b.left, b.bottom - b.top);
-        if w <= 0 || h <= 0 || w > 16_000 || h > 16_000 {
+        let shared: Vec<crate::live::Line> = lines.iter().map(|(r, rgb, straight)| crate::live::Line { rect: [r.left, r.top, r.right, r.bottom], rgb: *rgb, straight: *straight }).collect();
+        let Some(([left, top, right, bottom], px)) = crate::live::underline_pixels(&shared, s) else {
             let _ = ShowWindow(hwnd, SW_HIDE);
             return;
-        }
-        let mut px = vec![0u32; (w * h) as usize];
-        for (r, (cr, cg, cb), straight) in &lines {
-            let base = (r.bottom - b.top) as f32 + 0.5 * s;
-            for x in (r.left - b.left).max(0)..(r.right - b.left).min(w) {
-                let phase = (x + b.left - r.left) as f32 / period * std::f32::consts::TAU;
-                let yc = if *straight { base + 1.6 * s } else { base + amp * phase.sin() };
-                let y0 = (yc - thick - 1.0).floor().max(0.0) as i32;
-                let y1 = (yc + thick + 1.0).ceil().min((h - 1) as f32) as i32;
-                for y in y0..=y1 {
-                    let cov = (thick / 2.0 + 0.5 - (y as f32 + 0.5 - yc).abs()).clamp(0.0, 1.0);
-                    if cov <= 0.0 {
-                        continue;
-                    }
-                    let i = (y * w + x) as usize;
-                    let a_old = (px[i] >> 24) as f32 / 255.0;
-                    let a = a_old.max(cov);
-                    let pm = |c: u8| ((c as f32) * a) as u32;
-                    px[i] = ((a * 255.0) as u32) << 24 | pm(*cr) << 16 | pm(*cg) << 8 | pm(*cb);
-                }
-            }
-        }
+        };
+        let b = RECT { left, top, right, bottom };
+        let (w, h) = (right - left, bottom - top);
         let screen = GetDC(None);
         let mem = CreateCompatibleDC(Some(screen));
         let bmi = BITMAPINFO {

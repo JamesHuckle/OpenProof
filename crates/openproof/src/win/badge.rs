@@ -20,14 +20,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TM
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BadgeState {
-    Hidden,
-    Checking,
-    Clean,
-    Issues(usize),
-    Error,
-}
+pub use crate::live::BadgeState;
 
 const WM_APP_BADGE: u32 = WM_APP + 1;
 /// From Win32_UI_Controls, which the crate doesn't otherwise need.
@@ -413,13 +406,7 @@ fn render(hwnd: HWND, state: BadgeState, anchor: RECT) {
             x = x.clamp(wa.left, wa.right - size);
             y = y.clamp(wa.top, wa.bottom - size);
         }
-        let (color, label): ((u8, u8, u8), String) = match state {
-            BadgeState::Checking => ((10, 132, 255), String::new()),
-            BadgeState::Clean => ((52, 199, 89), "\u{2713}".into()),
-            BadgeState::Issues(n) => ((255, 59, 48), if n > 9 { "9+".into() } else { n.to_string() }),
-            BadgeState::Error => ((255, 149, 0), "!".into()),
-            BadgeState::Hidden => unreachable!(),
-        };
+        let Some((color, label)) = state.look() else { unreachable!() };
         let dots = (state == BadgeState::Checking).then(|| FRAME.load(Ordering::Relaxed));
         let alpha = if HOVER.load(Ordering::Relaxed) || PRESS.lock().unwrap().is_some() { 255 } else { RESTING_ALPHA };
         let _ = paint_layered(hwnd, x, y, size, color, &label, dpi, dots, alpha);

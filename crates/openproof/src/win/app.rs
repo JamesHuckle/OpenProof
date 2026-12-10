@@ -32,6 +32,7 @@ use crate::card::{CardData, Event};
 use crate::review::{ReviewInput, ReviewOutput};
 use crate::server;
 use crate::desktop::{app_name, changed_blocks, difference, moved_caret, review_request};
+use crate::live::{NextStep, SentencesAhead, TYPING_PAUSE_MS, locate, next_step, state_for, suggestion_from_card, widen};
 pub(super) use crate::desktop::log;
 
 enum Job {
@@ -446,10 +447,8 @@ struct Worker {
     review: Option<OpenReview>,
     /// Field text whose check panicked; not checked again until it changes.
     skip: Option<String>,
-    /// The field's text at the previous poll (see `prefetch_finished`).
-    polled: String,
-    /// Finished sentences already sent ahead to the model (see `prefetch_finished`).
-    asked: std::collections::HashSet<String>,
+    /// Finished sentences sent ahead to the model (see `prefetch_finished`).
+    ahead: SentencesAhead,
     /// The field's passages proofread as a whole (chunk-level highlighting).
     passages: Option<ProofreadResult>,
     /// Passage cards the user ignored.
@@ -473,11 +472,6 @@ const REPHRASE: &str = "Rephrase it so it reads clearly and naturally. Keep my m
 
 /// How long an app has to show a pasted fix (ms).
 const PASTE_SHOWS_MS: u64 = 4000;
-/// Pause after typing before an automatic check (ms).
-const TYPING_PAUSE_MS: u64 = 900;
-/// After this long without changes the unfinished last sentence is
-/// checked too: the user has stopped typing it (ms).
-const SETTLED_MS: u64 = 2500;
 
 impl Worker {
     fn new(engine: Arc<Engine>, auto: bool, port: u16, rx: mpsc::Receiver<Job>, tx: mpsc::Sender<Job>) -> Self {
@@ -497,8 +491,7 @@ impl Worker {
             tx,
             review: None,
             skip: None,
-            polled: String::new(),
-            asked: Default::default(),
+            ahead: SentencesAhead::default(),
             passages: None,
             dismissed: Default::default(),
         }
@@ -666,18 +659,14 @@ impl Worker {
         self.prefetch_finished(&f);
         let key_idle = input::now_ms().saturating_sub(input::LAST_KEY_MS.load(Ordering::Relaxed));
         let unchanged = self.seen.as_ref().map_or(0, |(_, since)| since.elapsed().as_millis() as u64);
-        let stable = key_idle.min(unchanged);
-        let settled = stable >= SETTLED_MS;
-        let done = self.checked.as_ref().is_some_and(|(t, whole)| *t == f.text && (*whole || !settled));
-        if done {
-            return;
+        match next_step(&f.text, key_idle.min(unchanged), self.checked.as_ref()) {
+            NextStep::Nothing => {}
+            NextStep::DrawCached => self.draw_cached(f),
+            NextStep::Check { only_complete } => {
+                let req = field_request(&f, only_complete);
+                self.check_and_draw(f, req);
+            }
         }
-        if stable < TYPING_PAUSE_MS {
-            self.draw_cached(f);
-            return;
-        }
-        let req = field_request(&f, !settled);
-        self.check_and_draw(f, req);
     }
 
     /// While the user types: underlines for the finished sentences whose
@@ -711,15 +700,10 @@ impl Worker {
     /// model call later. A sentence being edited changes between polls and
     /// waits until it settles.
     fn prefetch_finished(&mut self, f: &Focused) {
-        let before = std::mem::replace(&mut self.polled, f.text.clone());
-        if before == f.text {
+        let steady = self.ahead.steady(&f.text);
+        if !self.ahead.polled(&f.text) {
             return;
         }
-        let finished = |t: &str| -> Vec<String> { text::split_sentences(t).into_iter().filter(|s| s.complete).map(|s| t[s.range].to_string()).collect() };
-        let was: std::collections::HashSet<String> = finished(&before).into_iter().collect();
-        // Each sentence is sent once, as soon as it is steady: a second
-        // sentence doesn't wait for the first one's answer.
-        let steady: Vec<String> = finished(&f.text).into_iter().filter(|s| was.contains(s) && !self.asked.contains(s)).collect();
         let cfg = self.engine.config();
         if steady.is_empty() || cfg.profile_for(&f.process, &f.title).is_some_and(|p| p.disabled || p.auto_check == Some(false)) {
             return;
@@ -728,10 +712,7 @@ impl Worker {
         if !self.engine.needs_model(&req) {
             return;
         }
-        if self.asked.len() > 2000 {
-            self.asked.clear();
-        }
-        self.asked.extend(steady);
+        self.ahead.asked(steady);
         let engine = self.engine.clone();
         let _ = std::thread::Builder::new().name("openproof-ahead".into()).spawn(move || {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.prefetch(&req)));
@@ -1779,71 +1760,6 @@ fn tell(title: &str, body: &str, anchor: RECT) {
     notice::show(title, body, badge::screen_rect().unwrap_or(anchor));
 }
 
-fn state_for(r: &CheckResult) -> BadgeState {
-    let n = r.suggestions.len();
-    if r.model_error.is_some() && n == 0 {
-        BadgeState::Error
-    } else if n == 0 {
-        BadgeState::Clean
-    } else {
-        BadgeState::Issues(n)
-    }
-}
-
-/// The suggestion a card shows, found again in `text` by its sentence
-/// (the card keeps the words either side of the change).
-fn suggestion_from_card(card: &CardData, text: &str) -> Option<Suggestion> {
-    if card.chunk {
-        return None;
-    }
-    let sentence = format!("{}{}{}", card.before, card.original, card.after);
-    let at = text.find(&sentence)?;
-    let start = at + card.before.len();
-    Some(Suggestion::new(text, start..start + card.original.len(), vec![card.replacement.clone()], String::new(), card.category, openproof_core::Source::Model))
-}
-
-/// Where `range` of `old` (a sentence) is in `now`, the field's text since:
-/// the same place if it is still there, else its nearest copy. `None` once
-/// the sentence itself has changed.
-fn locate(old: &str, now: &str, range: std::ops::Range<usize>) -> Option<usize> {
-    let needle = &old[range.clone()];
-    if now.get(range.clone()) == Some(needle) {
-        return Some(range.start);
-    }
-    now.match_indices(needle).map(|(i, _)| i).min_by_key(|i| i.abs_diff(range.start))
-}
-
-/// A short or empty mistake ("a", a missing comma) grown to whole words,
-/// and then by a word either side (within `bounds`) until it holds a few
-/// letters, so it can be found in the field by its text. Longer ones stay
-/// as they are (pasting over neighbours could lose their formatting).
-fn widen(text: &str, range: std::ops::Range<usize>, bounds: std::ops::Range<usize>) -> std::ops::Range<usize> {
-    if text[range.clone()].trim().chars().count() >= 3 {
-        return range;
-    }
-    let (mut s, mut e) = (range.start, range.end);
-    let back = |mut i: usize, ws: bool| {
-        while i > bounds.start && text[..i].chars().next_back().is_some_and(|c| c.is_whitespace() == ws) {
-            i -= text[..i].chars().next_back().unwrap().len_utf8();
-        }
-        i
-    };
-    let fwd = |mut i: usize, ws: bool| {
-        while i < bounds.end && text[i..].chars().next().is_some_and(|c| c.is_whitespace() == ws) {
-            i += text[i..].chars().next().unwrap().len_utf8();
-        }
-        i
-    };
-    // Whole words first.
-    s = back(s, false);
-    e = fwd(e, false);
-    while text[s..e].trim().chars().count() < 8 && (s > bounds.start || e < bounds.end) {
-        s = back(back(s, true), false);
-        e = fwd(fwd(e, true), false);
-    }
-    s..e
-}
-
 /// Byte offset where the sentence containing the first change starts.
 /// `original` and `final_text` are identical before it.
 fn changed_tail_start(original: &str, final_text: &str) -> usize {
@@ -1953,34 +1869,4 @@ mod tests {
         assert_eq!(&f[start..], "I have an apple.");
         assert_eq!(changed_tail_start("caf\u{e9} ok", "caf\u{e9} OK"), 0);
     }
-
-    #[test]
-    fn short_fixes_are_found_by_their_neighbours() {
-        use super::widen;
-        let t = "Hi Sam. Of course we can meet a day later.";
-        let all = 8..t.len();
-        // A missing comma after "course": grown to whole words around it.
-        let at = t.find(" we").unwrap();
-        assert_eq!(&t[widen(t, at..at, all.clone())], "Of course we");
-        // "a" is short too; a real word stays as it is.
-        let a = t.find(" a ").unwrap() + 1;
-        assert_eq!(&t[widen(t, a..a + 1, all.clone())], "meet a day");
-        let m = t.find("meet").unwrap();
-        assert_eq!(widen(t, m..m + 4, all.clone()), m..m + 4);
-        // Never past the sentence.
-        assert_eq!(&t[widen(t, 8..8, 8..10)], "Of");
-    }
-
-    #[test]
-    fn finds_a_sentence_again_after_edits_elsewhere() {
-        use super::locate;
-        let old = "Hi there. I has a apple. Bye.";
-        let r = 10..24; // "I has a apple."
-        assert_eq!(locate(old, old, r.clone()), Some(10));
-        assert_eq!(locate(old, "Hi there, Sam. I has a apple. Bye.", r.clone()), Some(15));
-        assert_eq!(locate(old, "Hi there. I have a apple. Bye.", r.clone()), None);
-        // Two copies: the one nearest where it was.
-        assert_eq!(locate("I has a apple. I has a apple.", "Yo. I has a apple. I has a apple.", 15..29), Some(19));
-    }
-
 }
