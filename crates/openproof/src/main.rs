@@ -8,6 +8,8 @@ mod desktop;
 mod png;
 mod review;
 mod server;
+#[cfg(target_os = "macos")]
+mod mac;
 #[cfg(windows)]
 mod win;
 
@@ -31,6 +33,7 @@ Usage:
   openproof serve [PORT]          Run only the local HTTP API (default port 38111)
   openproof usage                 Show model calls, tokens and estimated spend per day
   openproof paths                 Show where settings and the dictionary live
+  openproof autostart [on|off]    macOS: start at login (LaunchAgent com.openproof.app)
 ";
 
 #[cfg(windows)]
@@ -38,9 +41,14 @@ fn run_app() -> Result<(), String> {
     win::app::run()
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn run_app() -> Result<(), String> {
-    eprintln!("The desktop app is Windows-only for now; serving the API instead.");
+    mac::app::run()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn run_app() -> Result<(), String> {
+    eprintln!("The desktop app is for Windows and macOS; serving the API instead.");
     let engine = std::sync::Arc::new(engine());
     let (srv, port) = server::bind(&engine, server::DEFAULT_PORT)?;
     eprintln!("OpenProof API on http://127.0.0.1:{port}");
@@ -63,6 +71,15 @@ fn main() {
         Some("proofread") => cmd_check(&args[1..], "proofread"),
         Some("add-word") => engine().add_word(args.get(1).map(String::as_str).unwrap_or("")),
         Some("bench") => bench::run(&args[1..]),
+        #[cfg(target_os = "macos")]
+        Some("autostart") => match args.get(1).map(String::as_str) {
+            Some("on") => mac::app::set_autostart(true),
+            Some("off") => mac::app::set_autostart(false),
+            _ => {
+                println!("{}", if mac::app::autostart_enabled() { "on" } else { "off" });
+                Ok(())
+            }
+        },
         Some("review") => review::run(&args[1..]),
         Some("card") => card::run(),
         Some("serve") => {

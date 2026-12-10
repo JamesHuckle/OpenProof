@@ -113,6 +113,39 @@ pub fn moved_caret(original: &str, final_text: &str, caret: usize) -> usize {
     }
 }
 
+/// The tray icon: a white tick on a blue rounded square, as RGBA pixels
+/// (32 by 32).
+pub fn tray_icon_rgba() -> (Vec<u8>, u32) {
+    const S: usize = 32;
+    let mut rgba = vec![0u8; S * S * 4];
+    let tick = |x: f32, y: f32| -> f32 {
+        // Distance to the two strokes of a tick.
+        let seg = |ax: f32, ay: f32, bx: f32, by: f32| {
+            let (vx, vy, wx, wy) = (bx - ax, by - ay, x - ax, y - ay);
+            let t = ((wx * vx + wy * vy) / (vx * vx + vy * vy)).clamp(0.0, 1.0);
+            ((wx - t * vx).powi(2) + (wy - t * vy).powi(2)).sqrt()
+        };
+        seg(9.0, 16.5, 14.0, 21.5).min(seg(14.0, 21.5, 23.5, 10.5))
+    };
+    for y in 0..S {
+        for x in 0..S {
+            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+            // Rounded square, radius 8.
+            let (cx, cy) = (fx.clamp(8.0, 24.0), fy.clamp(8.0, 24.0));
+            let d = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt();
+            let a = (8.5 - d).clamp(0.0, 1.0);
+            let t = (2.4 - tick(fx, fy)).clamp(0.0, 1.0);
+            let mix = |bg: f32| (bg * (1.0 - t) + 255.0 * t) as u8;
+            let i = (y * S + x) * 4;
+            rgba[i] = mix(10.0);
+            rgba[i + 1] = mix(132.0);
+            rgba[i + 2] = mix(255.0);
+            rgba[i + 3] = (a * 255.0) as u8;
+        }
+    }
+    (rgba, S as u32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{changed_blocks, moved_caret};
