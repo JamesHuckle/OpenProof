@@ -869,19 +869,22 @@ pub fn install_style(ctx: &egui::Context) {
     ctx.set_global_style(style);
 }
 
-/// Uses Segoe UI when available so the panel matches Windows.
+/// Uses the system's own font (Segoe UI on Windows, SF on macOS) so the
+/// panel matches the system, and its symbol fonts for arrows and icons.
 fn install_fonts(ctx: &egui::Context) {
-    let candidates = [r"C:\Windows\Fonts\segoeui.ttf", "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf"];
+    let candidates = [r"C:\Windows\Fonts\segoeui.ttf", "/System/Library/Fonts/SFNS.ttf", "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf"];
+    let symbols = [r"C:\Windows\Fonts\seguisym.ttf", "/System/Library/Fonts/Apple Symbols.ttf", "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"];
     if let Some(bytes) = candidates.iter().find_map(|p| std::fs::read(p).ok()) {
         let mut fonts = egui::FontDefinitions::default();
         fonts.font_data.insert("ui".into(), Arc::new(egui::FontData::from_owned(bytes)));
         if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
             family.insert(0, "ui".into());
         }
-        if let Ok(sym) = std::fs::read(r"C:\Windows\Fonts\seguisym.ttf") {
-            fonts.font_data.insert("sym".into(), Arc::new(egui::FontData::from_owned(sym)));
+        for (i, sym) in symbols.iter().filter_map(|p| std::fs::read(p).ok()).enumerate() {
+            let name = format!("sym{i}");
+            fonts.font_data.insert(name.clone(), Arc::new(egui::FontData::from_owned(sym)));
             if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-                family.push("sym".into());
+                family.push(name);
             }
         }
         ctx.set_fonts(fonts);

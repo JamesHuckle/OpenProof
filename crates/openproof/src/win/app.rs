@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use openproof_core::config::{Config, Paths};
-use openproof_core::{CheckRequest, CheckResult, Engine, ProofreadResult, Suggestion, diff, text, usage};
+use openproof_core::{CheckRequest, CheckResult, Engine, ProofreadResult, Suggestion, text, usage};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIconBuilder};
 use windows::Win32::Foundation::{HWND, RECT};
@@ -31,6 +31,8 @@ use super::watchdog;
 use crate::card::{CardData, Event};
 use crate::review::{ReviewInput, ReviewOutput};
 use crate::server;
+use crate::desktop::{app_name, changed_blocks, difference, moved_caret, review_request};
+pub(super) use crate::desktop::log;
 
 enum Job {
     /// Shortcut pressed: check the focused field (or selection) now.
@@ -1768,25 +1770,6 @@ fn whatsapp_replacement(original: &str, selected: &str, corrected: &str) -> Opti
     Some(result)
 }
 
-/// Opening a review never waits for the model. The panel requests the
-/// complete proofread asynchronously and displays cached fixes meanwhile.
-fn review_request(text: String, app: &str, title: &str) -> CheckRequest {
-    CheckRequest { text, app: app.into(), title: title.into(), model_budget: Some(0), ..Default::default() }
-}
-
-/// Appends a line to logs/openproof.log (kept under 1 MB).
-pub(super) fn log(line: &str) {
-    use std::io::Write;
-    let path = Paths::discover().logs().join("openproof.log");
-    let _ = std::fs::create_dir_all(Paths::discover().logs());
-    if std::fs::metadata(&path).map(|m| m.len() > 1_000_000).unwrap_or(false) {
-        let _ = std::fs::remove_file(&path);
-    }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(f, "{} {line}", input::now_ms());
-    }
-}
-
 /// Tells the user why something did not work: the "!" badge, a short
 /// message beside it (shown again when the mouse is on the badge), and a
 /// line in the log.
@@ -1794,34 +1777,6 @@ fn tell(title: &str, body: &str, anchor: RECT) {
     log(&format!("told the user: {title}: {body}"));
     badge::show(BadgeState::Error, anchor);
     notice::show(title, body, badge::screen_rect().unwrap_or(anchor));
-}
-
-/// An app's name as people know it, from its process name.
-fn app_name(process: &str) -> String {
-    let known = [
-        ("whatsapp.root", "WhatsApp"),
-        ("whatsapp", "WhatsApp"),
-        ("chrome", "Chrome"),
-        ("msedge", "Edge"),
-        ("firefox", "Firefox"),
-        ("slack", "Slack"),
-        ("winword", "Word"),
-        ("outlook", "Outlook"),
-        ("olk", "Outlook"),
-        ("onenote", "OneNote"),
-        ("ms-teams", "Teams"),
-        ("notepad", "Notepad"),
-        ("t3 code (nightly)", "T3 Code"),
-        ("t3 code", "T3 Code"),
-    ];
-    if let Some((_, name)) = known.iter().find(|(p, _)| *p == process) {
-        return name.to_string();
-    }
-    let mut chars = process.chars();
-    match chars.next() {
-        Some(c) => c.to_uppercase().chain(chars).collect(),
-        None => "the app".into(),
-    }
 }
 
 fn state_for(r: &CheckResult) -> BadgeState {
@@ -1832,61 +1787,6 @@ fn state_for(r: &CheckResult) -> BadgeState {
         BadgeState::Clean
     } else {
         BadgeState::Issues(n)
-    }
-}
-
-/// Groups the differences between `original` and `final_text` into whole
-/// sentences: (old sentence text, new sentence text).
-pub fn changed_blocks(original: &str, final_text: &str) -> Vec<(String, String)> {
-    let edits = diff::word_edits(original, final_text);
-    let sentences = text::split_sentences(original);
-    let mut blocks: Vec<std::ops::Range<usize>> = Vec::new();
-    for e in &edits {
-        let start = sentences.iter().find(|s| s.range.end >= e.range.start).map_or(e.range.start, |s| s.range.start.min(e.range.start));
-        let end = sentences.iter().rev().find(|s| s.range.start <= e.range.end).map_or(e.range.end, |s| s.range.end.max(e.range.end));
-        match blocks.last_mut() {
-            Some(b) if start <= b.end => b.end = b.end.max(end),
-            _ => blocks.push(start..end),
-        }
-    }
-    blocks
-        .into_iter()
-        .map(|b| {
-            let inside: Vec<diff::Edit> = edits
-                .iter()
-                .filter(|e| e.range.start >= b.start && e.range.end <= b.end)
-                .map(|e| diff::Edit { range: e.range.start - b.start..e.range.end - b.start, replacement: e.replacement.clone() })
-                .collect();
-            let old = original[b.clone()].to_string();
-            let new = diff::apply_edits(&old, &inside);
-            (old, new)
-        })
-        .collect()
-}
-
-/// The parts of two texts that differ, with a little of what is around them
-/// (for the log).
-fn difference(a: &str, b: &str) -> (String, String) {
-    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
-    let prefix = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
-    let suffix = a[prefix..].iter().rev().zip(b[prefix..].iter().rev()).take_while(|(x, y)| x == y).count();
-    let part = |t: &[char]| t[prefix.saturating_sub(20)..(t.len() - suffix + 20).min(t.len())].iter().take(300).collect();
-    (part(&a), part(&b))
-}
-
-/// Where a caret at UTF-16 offset `caret` in `original` belongs in
-/// `final_text`: the same place before the changes, shifted after them,
-/// and at the end of the changed stretch when it was inside it.
-fn moved_caret(original: &str, final_text: &str, caret: usize) -> usize {
-    let (a, b): (Vec<u16>, Vec<u16>) = (original.encode_utf16().collect(), final_text.encode_utf16().collect());
-    let prefix = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
-    let suffix = a[prefix..].iter().rev().zip(b[prefix..].iter().rev()).take_while(|(x, y)| x == y).count();
-    if caret <= prefix {
-        caret
-    } else if caret >= a.len() - suffix {
-        (caret + b.len()).saturating_sub(a.len()).min(b.len())
-    } else {
-        b.len() - suffix
     }
 }
 
@@ -2050,15 +1950,7 @@ fn tray_icon_image() -> Icon {
 
 #[cfg(test)]
 mod tests {
-    use super::{changed_blocks, changed_tail_start};
-
-    #[test]
-    fn messages_name_apps_as_people_know_them() {
-        assert_eq!(super::app_name("whatsapp.root"), "WhatsApp");
-        assert_eq!(super::app_name("t3 code (nightly)"), "T3 Code");
-        assert_eq!(super::app_name("signal"), "Signal");
-        assert_eq!(super::app_name(""), "the app");
-    }
+    use super::changed_tail_start;
 
     #[test]
     fn whatsapp_apply_preserves_blank_paragraphs_from_native_selection() {
@@ -2079,27 +1971,6 @@ mod tests {
     }
 
     #[test]
-    fn opening_review_never_calls_model_for_uncached_text() {
-        use openproof_core::{Engine, config::{Config, Paths}, llm::Llm};
-        use std::sync::Arc;
-        struct NoCalls;
-        impl Llm for NoCalls {
-            fn complete(&self, _: &str, _: &str, _: u32) -> Result<String, String> {
-                panic!("opening the review must not wait for a model call");
-            }
-            fn describe(&self) -> String { "no calls".into() }
-        }
-        let dir = std::env::temp_dir().join(format!("openproof-review-cache-{}", std::process::id()));
-        let engine = Engine::with_llm(Config::default(), Paths { root: dir.clone() }, Some(Arc::new(NoCalls)));
-        let req = super::review_request("I saw teh cat today. And teh dog.".into(), "whatsapp.root", "WhatsApp");
-        let result = engine.check(&req);
-        assert_eq!(result.text, req.text);
-        assert!(result.suggestions.is_empty());
-        assert!(engine.needs_model(&req), "the panel still needs to finish checking");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
     fn typed_tail_starts_at_the_changed_sentence() {
         let o = "All good here. i has a apple";
         let f = "All good here. I have an apple.";
@@ -2107,15 +1978,6 @@ mod tests {
         assert_eq!(&o[start..], "i has a apple");
         assert_eq!(&f[start..], "I have an apple.");
         assert_eq!(changed_tail_start("caf\u{e9} ok", "caf\u{e9} OK"), 0);
-    }
-
-    #[test]
-    fn caret_follows_the_text_around_changes() {
-        use super::moved_caret;
-        let (o, f) = ("Hi teh cat. Bye", "Hi the big cat. Bye");
-        assert_eq!(moved_caret(o, f, 2), 2); // before the change
-        assert_eq!(moved_caret(o, f, 15), 19); // at the end, after it
-        assert_eq!(moved_caret(o, f, 5), 10); // inside: the end of the change
     }
 
     #[test]
@@ -2147,13 +2009,4 @@ mod tests {
         assert_eq!(locate("I has a apple. I has a apple.", "Yo. I has a apple. I has a apple.", 15..29), Some(19));
     }
 
-    #[test]
-    fn groups_changes_by_sentence() {
-        let o = "Hello there. I has a apple. This is fine.\nTheir going home.";
-        let f = "Hello there. I have an apple. This is fine.\nThey're going home.";
-        assert_eq!(
-            changed_blocks(o, f),
-            vec![("I has a apple.".to_string(), "I have an apple.".to_string()), ("Their going home.".to_string(), "They're going home.".to_string())]
-        );
-    }
 }
