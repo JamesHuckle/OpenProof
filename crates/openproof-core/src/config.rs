@@ -236,6 +236,11 @@ impl Paths {
     pub fn usage(&self) -> PathBuf {
         self.root.join("usage.csv")
     }
+    /// The API key as `GEMINI_API_KEY=...`, for apps that do not see shell
+    /// settings (a Mac app started from Finder or at login).
+    pub fn secrets(&self) -> PathBuf {
+        self.root.join("secrets.env")
+    }
 
 }
 

@@ -13,6 +13,10 @@ pub trait Llm: Send + Sync {
     fn describe(&self) -> String;
     /// Gets ready ahead of the first check. Default: nothing to do.
     fn preload(&self) {}
+    /// Why no call can work yet (no API key), if so.
+    fn missing_setup(&self) -> Option<String> {
+        None
+    }
 }
 
 fn chat(agent: &ureq::Agent, url: &str, api_key: Option<&str>, body: &Value, meter: Option<&Meter>) -> Result<String, String> {
@@ -52,6 +56,8 @@ pub struct RemoteLlm {
     pub base_url: String,
     pub model: String,
     pub api_key: Option<String>,
+    /// Without `api_key`: the file holding `NAME=key`, and the NAME.
+    key_file: Option<(PathBuf, String)>,
     /// Sent as `reasoning_effort` when not empty.
     pub reasoning_effort: String,
     /// Set once the model rejected `reasoning_effort` (an alias such as
@@ -82,6 +88,7 @@ impl RemoteLlm {
             base_url: base_url.trim_end_matches('/').into(),
             model: model.into(),
             api_key,
+            key_file: None,
             reasoning_effort: reasoning_effort.trim().into(),
             skip_reasoning: Default::default(),
             last_call: Default::default(),
@@ -95,6 +102,21 @@ impl RemoteLlm {
         self
     }
 
+    /// Reads the key from `file` (a `NAME=key` line) when none was given.
+    pub fn with_key_file(mut self, file: PathBuf, name: &str) -> Self {
+        self.key_file = Some((file, name.to_string()));
+        self
+    }
+
+    /// The API key: the one given, else the key file's, read on every call
+    /// so a key saved while the app runs works at once. An error says where
+    /// to put it.
+    fn key(&self) -> Result<Option<String>, String> {
+        let Some((file, name)) = self.key_file.as_ref().filter(|_| self.api_key.is_none()) else { return Ok(self.api_key.clone()) };
+        let saved = std::fs::read_to_string(file).ok().and_then(|s| key_in(&s, name));
+        saved.map(Some).ok_or_else(|| format!("no API key: set {name}, or put {name}=your-key in {} (get a free Gemini key at https://aistudio.google.com/apikey)", file.display()))
+    }
+
     fn request(&self, system: &str, user: &str, max_tokens: u32, reasoning: bool) -> Result<String, String> {
         let mut body = json!({
             "model": self.model,
@@ -106,8 +128,13 @@ impl RemoteLlm {
         if reasoning {
             body["reasoning_effort"] = json!(self.reasoning_effort);
         }
-        chat(&self.agent, &format!("{}/chat/completions", self.base_url), self.api_key.as_deref(), &body, self.meter.as_ref())
+        chat(&self.agent, &format!("{}/chat/completions", self.base_url), self.key()?.as_deref(), &body, self.meter.as_ref())
     }
+}
+
+/// The value of `name` in `NAME=value` lines (`#` comments, optional quotes); empty is none.
+fn key_in(env_file: &str, name: &str) -> Option<String> {
+    env_file.lines().filter_map(|l| l.trim().split_once('=')).find(|(k, _)| k.trim() == name).map(|(_, v)| v.trim().trim_matches('"').to_string()).filter(|v| !v.is_empty())
 }
 
 /// Appends one line per model call to `OPENPROOF_TRACE_FILE`, when set
@@ -136,6 +163,9 @@ impl Llm for RemoteLlm {
     fn describe(&self) -> String {
         format!("{} at {}", self.model, self.base_url)
     }
+    fn missing_setup(&self) -> Option<String> {
+        self.key().err()
+    }
     /// Opens a connection ahead of the first check (a text box was just
     /// focused): listing the models costs no tokens.
     fn preload(&self) {
@@ -145,7 +175,7 @@ impl Llm for RemoteLlm {
             return;
         }
         let mut req = self.agent.get(&format!("{}/models", self.base_url));
-        if let Some(key) = &self.api_key {
+        if let Ok(Some(key)) = self.key() {
             req = req.header("Authorization", &format!("Bearer {key}"));
         }
         let _ = req.call().map(|mut r| r.body_mut().read_to_vec());
@@ -178,6 +208,18 @@ mod tests {
         let openai = json!({"error": {"message": "Unsupported value: 'reasoning_effort'"}});
         assert_eq!(error_message(&openai), "Unsupported value: 'reasoning_effort'");
         assert_eq!(error_message(&json!({"detail": "x"})), r#"{"detail":"x"}"#);
+    }
+
+    #[test]
+    fn a_missing_key_names_the_file_to_put_it_in() {
+        let file = std::env::temp_dir().join(format!("openproof-key-test-{}.env", std::process::id()));
+        let llm = RemoteLlm::new("https://example.invalid/v1", "m", None, "").with_key_file(file.clone(), "GEMINI_API_KEY");
+        std::fs::write(&file, "# Paste your key after the =\nGEMINI_API_KEY=\n").unwrap();
+        let err = llm.complete("s", "u", 10).unwrap_err();
+        assert!(err.contains("GEMINI_API_KEY=your-key in") && err.contains(&file.display().to_string()) && err.contains("aistudio.google.com"), "{err}");
+        std::fs::write(&file, "GEMINI_API_KEY=\"abc\"\n").unwrap();
+        assert_eq!(llm.key(), Ok(Some("abc".into())));
+        let _ = std::fs::remove_file(&file);
     }
 }
 

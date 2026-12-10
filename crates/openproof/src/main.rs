@@ -104,7 +104,7 @@ fn main() {
         }
         Some("paths") => {
             let p = Paths::discover();
-            println!("settings:   {}\ndictionary: {}", p.config().display(), p.dictionary().display());
+            println!("settings:   {}\ndictionary: {}\nAPI key:    {}", p.config().display(), p.dictionary().display(), p.secrets().display());
             Ok(())
         }
         Some("-h" | "--help" | "help") => {

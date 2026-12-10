@@ -307,15 +307,13 @@ impl Engine {
     pub fn from_config(config: Config, paths: Paths) -> Self {
         let llm: Option<Arc<dyn Llm>> = match config.llm.mode.as_str() {
             "off" => None,
-            _ => Some(Arc::new(
-                RemoteLlm::new(
-                    &config.llm.endpoint,
-                    &config.llm.remote_model,
-                    std::env::var(&config.llm.api_key_env).ok(),
-                    &config.llm.reasoning_effort,
-                )
-                .with_meter(usage::Meter::new(paths.usage(), config.llm.prices())),
-            )),
+            _ => {
+                let llm = RemoteLlm::new(&config.llm.endpoint, &config.llm.remote_model, std::env::var(&config.llm.api_key_env).ok(), &config.llm.reasoning_effort)
+                    .with_meter(usage::Meter::new(paths.usage(), config.llm.prices()));
+                // A model on this computer needs no key.
+                let local = ["://localhost", "://127.0.0.1"].iter().any(|h| config.llm.endpoint.contains(h));
+                Some(Arc::new(if local { llm } else { llm.with_key_file(paths.secrets(), &config.llm.api_key_env) }))
+            }
         };
         Self::with_llm(config, paths, llm)
     }

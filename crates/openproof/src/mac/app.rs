@@ -42,7 +42,6 @@ pub fn run() -> Result<(), String> {
     if lock.try_lock().is_err() {
         return Err("OpenProof is already running (see the menu bar)".into());
     }
-    load_env_file(&paths.root.join("secrets.env"));
     let mut config = Config::load(&paths.config()).unwrap_or_default();
     // The first Mac builds used Windows' Ctrl+Option+Q; James asked for Z (10 Dec 2026).
     if !paths.config().exists() || config.hotkey == "Ctrl+Alt+Q" {
@@ -70,10 +69,11 @@ pub fn run() -> Result<(), String> {
     let autostart = CheckMenuItem::new("Start at login", true, autostart_enabled(), None);
     let settings = MenuItem::new("Settings and app styles…", true, None);
     let dictionary = MenuItem::new("Dictionary…", true, None);
+    let api_key = MenuItem::new("Set Gemini API key…", true, None);
     let open_log = MenuItem::new("Open log", true, None);
     let quit = MenuItem::new("Quit OpenProof", true, None);
     let menu = Menu::new();
-    menu.append_items(&[&check_now, &auto_item, &PredefinedMenuItem::separator(), &autostart, &settings, &dictionary, &open_log, &PredefinedMenuItem::separator(), &quit])
+    menu.append_items(&[&check_now, &auto_item, &PredefinedMenuItem::separator(), &autostart, &settings, &dictionary, &api_key, &open_log, &PredefinedMenuItem::separator(), &quit])
         .map_err(|e| e.to_string())?;
     let (rgba, size) = crate::desktop::tray_icon_rgba();
     let tooltip = if hotkey_ok { format!("OpenProof: {shown_hotkey} to check") } else { format!("OpenProof: {shown_hotkey} is taken; use this menu") };
@@ -89,6 +89,10 @@ pub fn run() -> Result<(), String> {
 
     overlay::create();
     underline::create();
+    if let Some(why) = engine.llm().and_then(|l| l.missing_setup()) {
+        log(&why);
+        tell("OpenProof needs a Gemini API key", "Click the OpenProof icon in the menu bar, then Set Gemini API key…. A free key is at aistudio.google.com/apikey.", None);
+    }
     std::thread::Builder::new().name("openproof-track".into()).spawn(track::run).map_err(|e| e.to_string())?;
     let (tx, rx) = mpsc::channel::<Job>();
     {
@@ -107,9 +111,10 @@ pub fn run() -> Result<(), String> {
     }
     // Turns shortcut, menu and badge clicks into jobs for the worker; the
     // menu's own items are handled here.
-    let ids = (check_now.id().clone(), auto_item.id().clone(), autostart.id().clone(), settings.id().clone(), dictionary.id().clone(), open_log.id().clone(), quit.id().clone());
+    let ids = (check_now.id().clone(), auto_item.id().clone(), autostart.id().clone(), settings.id().clone(), dictionary.id().clone(), open_log.id().clone(), quit.id().clone(), api_key.id().clone());
     let hotkey_id = hotkey.id();
     let paths = engine.paths().clone();
+    let api_key_name = config.llm.api_key_env.clone();
     std::thread::Builder::new()
         .name("openproof-events".into())
         .spawn(move || {
@@ -158,6 +163,8 @@ pub fn run() -> Result<(), String> {
                         open(&p);
                     } else if id == ids.5 {
                         open(&paths.logs().join("openproof.log"));
+                    } else if id == ids.7 {
+                        open(&key_file(&paths, &api_key_name));
                     } else if id == ids.6 {
                         log("quit from the menu");
                         crate::cardhost::stop();
@@ -172,20 +179,18 @@ pub fn run() -> Result<(), String> {
     Ok(())
 }
 
-/// Sets variables missing from the environment (the API key) from a
-/// `NAME=value` file: an app started at login does not see shell settings.
-fn load_env_file(path: &std::path::Path) {
-    let Ok(s) = std::fs::read_to_string(path) else { return };
-    for line in s.lines() {
-        let line = line.trim();
-        if let Some((k, v)) = line.split_once('=')
-            && !k.starts_with('#')
-            && std::env::var_os(k.trim()).is_none()
-        {
-            // Safe: called before any other thread starts.
-            unsafe { std::env::set_var(k.trim(), v.trim().trim_matches('"')) };
-        }
+/// The API key file, created readable only by you, with instructions, when missing.
+fn key_file(paths: &Paths, name: &str) -> std::path::PathBuf {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = paths.secrets();
+    let template = format!(
+        "# OpenProof's Gemini API key. Get a free key at https://aistudio.google.com/apikey\n# Paste it after the = on the last line and save. No restart needed.\n{name}=\n"
+    );
+    if let Ok(mut f) = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&file) {
+        let _ = f.write_all(template.as_bytes());
     }
+    file
 }
 
 fn open(path: &std::path::Path) {
