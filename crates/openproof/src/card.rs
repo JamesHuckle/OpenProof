@@ -551,8 +551,8 @@ mod native {
                 *PENDING.lock().unwrap() = Some((x, y)); // not created yet
                 return;
             };
-            // Over every app, on every Space, like the badge.
-            let _: () = msg_send![&*window, setLevel: 25isize];
+            // Over every app (and the badge, one level below), on every Space.
+            let _: () = msg_send![&*window, setLevel: 26isize];
             let _: () = msg_send![&*window, setCollectionBehavior: 1usize | 16 | 64 | 256];
             let _: () = msg_send![&*window, setFrameTopLeftPoint: NSPoint::new(x as f64, crate::mac::main_display_height() - y as f64)];
             let _: () = msg_send![&*window, orderFrontRegardless];

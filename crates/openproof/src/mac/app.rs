@@ -518,7 +518,14 @@ impl Worker {
         // then find the card's mistake again in the text as it is now.
         let now = f.element.value().unwrap_or_default();
         let found = match result.suggestions.iter().find(|s| s.id == id) {
-            Some(s) if now == result.text => Some((s.clone(), result.text.clone())),
+            Some(s) if now == result.text => {
+                // Cache the changed sentence with its other suggestions, so the
+                // check after this is instant and the other underlines stay.
+                if matches!(ev, Event::Accept { .. }) {
+                    let _ = self.engine.accept(&CheckRequest { app: f.process.clone(), title: f.title.clone(), ..Default::default() }, &result, std::slice::from_ref(s));
+                }
+                Some((s.clone(), result.text.clone()))
+            }
             _ => crate::cardhost::shown(&id).and_then(|c| suggestion_from_card(&c, &now)).map(|s| (s, now.clone())),
         };
         let Some((s, text)) = found else {
