@@ -748,11 +748,6 @@ pub fn screen_of(x: f64, y: f64) -> [f64; 4] {
         w: f64,
         h: f64,
     }
-    #[repr(C)]
-    struct Point {
-        x: f64,
-        y: f64,
-    }
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
         fn CGGetDisplaysWithPoint(point: Point, max: u32, displays: *mut u32, count: *mut u32) -> i32;
