@@ -78,7 +78,8 @@ impl Default for Config {
         Self {
             dialect: "british".into(),
             auto_check: true,
-            hotkey: "Ctrl+Alt+Q".into(),
+            // macOS: Z, as Option+Q sits next to Cmd+Q, which quits the app in front.
+            hotkey: if cfg!(target_os = "macos") { "Ctrl+Alt+Z" } else { "Ctrl+Alt+Q" }.into(),
             default_style: "Polite, direct and easy to understand. Keep my voice.".into(),
             clarity: true,
             highlighting: "word".into(),

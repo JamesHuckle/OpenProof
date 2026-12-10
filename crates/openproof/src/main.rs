@@ -80,6 +80,8 @@ fn main() {
                 Ok(())
             }
         },
+        #[cfg(target_os = "macos")]
+        Some("ax-probe") => mac::app::ax_probe(&args[1..]),
         Some("review") => review::run(&args[1..]),
         Some("card") => card::run(),
         Some("serve") => {

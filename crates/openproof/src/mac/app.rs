@@ -1,5 +1,5 @@
 //! The macOS desktop app (the counterpart of `win/app.rs`): a menu-bar
-//! icon, the Ctrl+Option+Q shortcut, the review panel, and accepted fixes
+//! icon, the Ctrl+Option+Z shortcut, the review panel, and accepted fixes
 //! written back into the app the text came from.
 //!
 //! First version: a check runs when you press the shortcut (or "Check
@@ -35,8 +35,10 @@ pub fn run() -> Result<(), String> {
         return Err("OpenProof is already running (see the menu bar)".into());
     }
     load_env_file(&paths.root.join("secrets.env"));
-    let config = Config::load(&paths.config()).unwrap_or_default();
-    if !paths.config().exists() {
+    let mut config = Config::load(&paths.config()).unwrap_or_default();
+    // The first Mac builds used Windows' Ctrl+Option+Q; James asked for Z (10 Dec 2026).
+    if !paths.config().exists() || config.hotkey == "Ctrl+Alt+Q" {
+        config.hotkey = Config::default().hotkey;
         let _ = config.save(&paths.config());
     }
     let engine = Arc::new(Engine::from_config(config.clone(), paths.clone()));
@@ -52,7 +54,7 @@ pub fn run() -> Result<(), String> {
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
 
     let hotkeys = GlobalHotKeyManager::new().map_err(|e| e.to_string())?;
-    let hotkey: HotKey = config.hotkey.parse().unwrap_or_else(|_| "Ctrl+Alt+Q".parse().unwrap());
+    let hotkey: HotKey = config.hotkey.parse().unwrap_or_else(|_| Config::default().hotkey.parse().unwrap());
     let hotkey_ok = hotkeys.register(hotkey).is_ok();
     let shown_hotkey = config.hotkey.replace("Alt", "Option");
     let check_now = MenuItem::new(format!("Check now ({shown_hotkey})"), true, None);
@@ -394,6 +396,30 @@ fn screen_of(x: f64, y: f64) -> [f64; 4] {
         let r = CGDisplayBounds(display);
         [r.x, r.y, r.w, r.h]
     }
+}
+
+/// Probe: where the focused text box's words are on screen (`AXBoundsForRange`).
+pub fn ax_probe(args: &[String]) -> Result<(), String> {
+    let out = args.first().ok_or("usage: openproof ax-probe OUT_FILE")?;
+    let mut report = String::new();
+    let (pid, process) = frontmost().ok_or("no app in front")?;
+    report += &format!("wake={}\n", ax::wake_web_accessibility(pid));
+    std::thread::sleep(Duration::from_millis(1500));
+    let f = ax::focused(pid, &process).map_err(|e| {
+        let _ = std::fs::write(out, format!("{process}: {e:?}"));
+        format!("{process}: {e:?}")
+    })?;
+    report += &format!("app={process} role={:?} frame={:?} chars={} selection={:?}\n", f.element.role(), f.frame, ax::utf16_len(&f.text), f.selection);
+    let mut at = 0;
+    for (i, word) in f.text.split_inclusive(char::is_whitespace).enumerate().take(40) {
+        let len = ax::utf16_len(word.trim_end());
+        report += &format!("{i:2} {:?} @{at}+{len}: {:?}\n", word.trim_end(), f.element.bounds_for_range(at, len));
+        at += ax::utf16_len(word);
+    }
+    report += &f.element.probe_names();
+    f.element.probe_children(0, &mut report);
+    report += &format!("whole: {:?}\n", f.element.bounds_for_range(0, ax::utf16_len(&f.text)));
+    std::fs::write(out, report).map_err(|e| e.to_string())
 }
 
 fn launch_agent_path() -> std::path::PathBuf {
