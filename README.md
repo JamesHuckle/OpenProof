@@ -156,7 +156,7 @@ The desktop app and `serve` expose `POST /v1/check`, `/v1/rewrite`, `/v1/proofre
 | | Status |
 |---|---|
 | Windows 10/11 | Desktop app: tray, shortcut, badge, review, auto-apply. Tested end to end. |
-| macOS 13+ | Menu-bar app (`scripts/macos-app.sh` builds OpenProof.app; allow it under Privacy & Security > Accessibility). **Ctrl+Option+Z** opens the review (Q sits beside Cmd+Q). Checks as you type with the badge, the notice beside it, and the right-click card. Underlines need the app to say where its words are (`AXBoundsForRange`): TextEdit and other native Cocoa text boxes do; Chrome and Electron apps (Slack, T3 Code) answer with empty rectangles, so there you get the badge, its count and the review, but no underlines. |
+| macOS 13+ | Menu-bar app (`scripts/macos-app.sh` builds OpenProof.app; allow it under Privacy & Security > Accessibility). **Ctrl+Option+Z** opens the review (Q sits beside Cmd+Q). Checks as you type with the badge, the notice beside it, and the right-click card. Underlines need the app to say where its words are (`AXBoundsForRange`): TextEdit, other native Cocoa text boxes and plain web text areas in Chrome do; rich web editors (contenteditable, as in Gmail, Slack and other Electron apps) answer with empty rectangles, so there you get the badge, its count and the review, but no underlines. |
 | Linux (Ubuntu) | `openproof-core`, CLI and API are portable Rust. `openproof` runs the API. The desktop integration (AT-SPI text access, hotkey, badge) is still to do and is **not yet compiled or tested on Linux**. |
 | Android | Planned through OpenWhisper's accessibility service. See [docs/android.md](docs/android.md). |
 
