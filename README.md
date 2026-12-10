@@ -1,6 +1,6 @@
 # OpenProof
 
-An open-source Grammarly for every app. OpenProof checks each sentence as you finish it with a hosted language model (Google's `gemini-flash-latest` by default, or any OpenAI-compatible endpoint). It flags spelling and grammar mistakes only, never wording or style: mistakes are underlined in place; right-click one to see the fix and accept or ignore it, as in Grammarly. A sentence that makes no sense as written gets an optional corrected version. Press **Ctrl+Alt+Q** for the full list, then **Enter** to accept every fix. Each sentence it checks is sent to the model's endpoint.
+An open-source Grammarly for every app. OpenProof checks each sentence as you finish it with a hosted language model (Google's `gemini-flash-latest` by default, or any OpenAI-compatible endpoint). It flags spelling and grammar mistakes only, never wording or style: mistakes are underlined in place; right-click one to see the fix and accept or ignore it, as in Grammarly. A sentence that makes no sense as written gets an optional corrected version. Press **Ctrl+Alt+Q** (on a Mac, **Ctrl+Option+Z**) for the full list, then **Enter** to accept every fix. Each sentence it checks is sent to the model's endpoint.
 
 It is built to sit next to [OpenWhisper](https://github.com/JamesHuckle/OpenWhisper): dictate with one, polish with the other. See [docs/openwhisper.md](docs/openwhisper.md).
 
@@ -61,6 +61,26 @@ setx GEMINI_API_KEY <your key>              # from Google AI Studio
 ```
 
 Tray menu: Check now · Check as I type · Chunk-level highlighting · Show fixes on hover · Start with Windows · Settings and app styles… · Dictionary… · Style memory… · Quit.
+
+## Install (macOS)
+
+For Macs with Apple silicon (M1 or later) and macOS 13 or newer. In Terminal:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/JamesHuckle/OpenProof/main/scripts/install-macos.sh | bash
+```
+
+It puts OpenProof in Applications and opens it, with no password and no "Open Anyway" step. Or download **OpenProof-macOS.dmg** from the [latest release](https://github.com/JamesHuckle/OpenProof/releases/latest), open it and drag OpenProof onto Applications.
+
+The first time:
+
+1. **Open Anyway** (only for the dmg). OpenProof is signed but not notarised by Apple, so the first open says Apple could not verify it. Click **Done**, open **System Settings > Privacy & Security**, scroll down to "OpenProof was blocked to protect your Mac", click **Open Anyway** and confirm with your password or Touch ID.
+2. **Accessibility.** OpenProof reads and fixes the text box you are typing in through Accessibility. Switch it on in **System Settings > Privacy & Security > Accessibility** (macOS offers to take you there on first start). No restart is needed.
+3. **Your Gemini API key.** Get a free key at [Google AI Studio](https://aistudio.google.com/apikey). Click OpenProof's icon in the menu bar, choose **Set Gemini API key…**, paste the key after `GEMINI_API_KEY=` and save. It works at once. The key stays in `~/.local/share/openproof/secrets.env`, readable only by you, and goes only to the model's endpoint. Until there is a key, OpenProof says so, and the badge shows `!`.
+
+Then type anywhere: it checks as you go, and **Ctrl+Option+Z** (Control, Option and Z; Option is the key marked ⌥ or alt) opens the review for the text box you are in. Menu-bar icon: Check now · Check as I type · Start at login · Settings and app styles… · Dictionary… · Set Gemini API key… · Open log · Quit.
+
+The command line is inside the app: `/Applications/OpenProof.app/Contents/MacOS/openproof check "i has a apple"`.
 
 ## Settings
 
@@ -156,7 +176,7 @@ The desktop app and `serve` expose `POST /v1/check`, `/v1/rewrite`, `/v1/proofre
 | | Status |
 |---|---|
 | Windows 10/11 | Desktop app: tray, shortcut, badge, review, auto-apply. Tested end to end. |
-| macOS 13+ | Menu-bar app (`scripts/macos-app.sh` builds OpenProof.app; allow it under Privacy & Security > Accessibility). **Ctrl+Option+Z** opens the review (Q sits beside Cmd+Q). Checks as you type with the badge, the notice beside it, and the right-click card. Underlines need the app to say where its words are (`AXBoundsForRange`): TextEdit, other native Cocoa text boxes and plain web text areas in Chrome do; rich web editors (contenteditable, as in Gmail, Slack and other Electron apps) answer with empty rectangles, so there you get the badge, its count and the review, but no underlines. |
+| macOS 13+ (Apple silicon) | Menu-bar app: a download on [Releases](https://github.com/JamesHuckle/OpenProof/releases/latest) (see Install (macOS); `scripts/macos-app.sh` builds it from source). **Ctrl+Option+Z** opens the review (Q sits beside Cmd+Q). Checks as you type with the badge, the notice beside it, and the right-click card. Underlines need the app to say where its words are (`AXBoundsForRange`): TextEdit, other native Cocoa text boxes and plain web text areas in Chrome do; rich web editors (contenteditable, as in Gmail, Slack and other Electron apps) answer with empty rectangles, so there you get the badge, its count and the review, but no underlines. |
 | Linux (Ubuntu) | `openproof-core`, CLI and API are portable Rust. `openproof` runs the API. The desktop integration (AT-SPI text access, hotkey, badge) is still to do and is **not yet compiled or tested on Linux**. |
 | Android | Planned through OpenWhisper's accessibility service. See [docs/android.md](docs/android.md). |
 
@@ -164,7 +184,8 @@ The desktop app and `serve` expose `POST /v1/check`, `/v1/rewrite`, `/v1/proofre
 
 ```
 crates/openproof-core   engine: sentences, LLM backends and guards, diff, dictionary, styles
-crates/openproof        CLI, local API, review panel (egui), Windows app (win/)
+crates/openproof        CLI, local API, review panel (egui), Windows app (win/), Mac app (mac/)
+scripts/                Mac app bundle, release downloads (dmg, zip) and the one-line installer
 bench/                  benchmark cases and results
 tests/e2e-windows.ps1   end-to-end test against a throwaway window
 tests/ui/               UI robustness test: right-clicks each underline, clicks Accept, times it
@@ -172,6 +193,7 @@ tests/demo-chrome.ps1   visible demo in a throwaway Chrome window, optionally re
 ```
 
 - Unit tests: `cargo test`
+- Releases: raise `version` in `Cargo.toml` and push to main. `.github/workflows/release.yml` tests, builds and signs the Mac app (`scripts/macos-release.sh`), checks that it starts, and publishes `vX.Y.Z` with `OpenProof-macOS.dmg` and `OpenProof-macOS.zip`. It runs only while the repository is public; run it again by hand with `gh workflow run release.yml`.
 - End-to-end (sends real keystrokes to its own test window; waits until you're idle):
   `powershell -File tests\e2e-windows.ps1 [-Control TextBox|RichTextBox|Wpf] [-ForceTyped] [-Chunk] [-NoEarlyTick]`
   (`-Chunk -Control Wpf`: one passage mark and the Proofread tab; `-NoEarlyTick`: no tick until checking is over)

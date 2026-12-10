@@ -1,0 +1,73 @@
+# Publishes vX.Y.Z (the workspace version in Cargo.toml) with the Mac
+# downloads, once per version: on a push to main that changes the app,
+# when that version has no tag yet. Only while the repository is public
+# (private macOS minutes cost ten times as much).
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths: ["crates/**", "Cargo.toml", "Cargo.lock", "scripts/**", ".github/workflows/release.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+
+jobs:
+  version:
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      untagged: ${{ steps.version.outputs.untagged }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: version
+        run: |
+          tag="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then untagged=false; else untagged=true; fi
+          echo "untagged=$untagged" >> "$GITHUB_OUTPUT"
+          echo "$tag untagged=$untagged"
+
+  test:
+    needs: version
+    if: needs.version.outputs.untagged == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # The app crate is not built on Linux yet (README, Platforms); it is tested on the Mac below.
+      - run: cargo test -p openproof-core
+
+  macos:
+    needs: [version, test]
+    runs-on: macos-latest # Apple silicon
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test -p openproof
+      - name: Build, sign and package
+        env:
+          MACOS_RELEASE_SIGNING_P12_BASE64: ${{ secrets.MACOS_RELEASE_SIGNING_P12_BASE64 }}
+          MACOS_RELEASE_SIGNING_P12_PASSWORD: ${{ secrets.MACOS_RELEASE_SIGNING_P12_PASSWORD }}
+        run: scripts/macos-release.sh dist
+      - name: Start test (10 seconds at most)
+        run: |
+          hdiutil attach dist/OpenProof-macOS.dmg -nobrowse -mountpoint "$RUNNER_TEMP/dmg"
+          app="$RUNNER_TEMP/dmg/OpenProof.app"
+          codesign -dvvv "$app" 2>&1 | grep -E "Authority|Identifier|TeamIdentifier"
+          lipo -archs "$app/Contents/MacOS/openproof" | grep -qx arm64
+          in10s() { perl -e 'alarm 10; exec @ARGV' -- "$@"; }
+          in10s "$app/Contents/MacOS/openproof" --help
+          out=$(in10s env -u GEMINI_API_KEY HOME="$(mktemp -d)" "$app/Contents/MacOS/openproof" check "I has a apple." 2>&1)
+          echo "$out"
+          grep -q "no API key: set GEMINI_API_KEY, or put GEMINI_API_KEY=your-key in .*secrets.env" <<< "$out"
+          hdiutil detach "$RUNNER_TEMP/dmg"
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "${{ needs.version.outputs.tag }}" dist/OpenProof-macOS.dmg dist/OpenProof-macOS.zip
+          --target "$GITHUB_SHA" --title "OpenProof ${{ needs.version.outputs.tag }}" --generate-notes --latest
