@@ -554,8 +554,18 @@ mod native {
             // Over every app (and the badge, one level below), on every Space.
             let _: () = msg_send![&*window, setLevel: 26isize];
             let _: () = msg_send![&*window, setCollectionBehavior: 1usize | 16 | 64 | 256];
+            // No fade: a hidden card is gone at once, not taking clicks while it fades.
+            let _: () = msg_send![&*window, setAnimationBehavior: 2isize]; // NSWindowAnimationBehaviorNone
             let _: () = msg_send![&*window, setFrameTopLeftPoint: NSPoint::new(x as f64, crate::mac::main_display_height() - y as f64)];
-            let _: () = msg_send![&*window, orderFrontRegardless];
+            if (x, y) == (super::OFFSCREEN, super::OFFSCREEN) {
+                // Hidden: take it off screen for real. A window only moved
+                // away is put back where it was last shown by the next
+                // display change (wake, a screen plugged in), invisible but
+                // still taking the mouse there over every app.
+                let _: () = msg_send![&*window, orderOut: std::ptr::null::<AnyObject>()];
+            } else {
+                let _: () = msg_send![&*window, orderFrontRegardless];
+            }
         }
         *AT.lock().unwrap() = (x, y);
     }
