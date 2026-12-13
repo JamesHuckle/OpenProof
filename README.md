@@ -189,6 +189,7 @@ scripts/                Mac app bundle, release downloads (dmg, zip) and the one
 bench/                  benchmark cases and results
 tests/e2e-windows.ps1   end-to-end test against a throwaway window
 tests/ui/               UI robustness test: right-clicks each underline, clicks Accept, times it
+tests/macos-vm/         macOS VM check that a hidden card leaves nothing on screen
 tests/demo-chrome.ps1   visible demo in a throwaway Chrome window, optionally recorded
 ```
 
@@ -202,6 +203,7 @@ tests/demo-chrome.ps1   visible demo in a throwaway Chrome window, optionally re
   The exit code is 0 only on PASS. Add `+flaky` to any target (such as `wpf+flaky`) to make OpenProof see the field the way Chrome has at its worst. `chrome-long` always runs `long`, and `long` needs `chrome-long`.
   By default a scripted stand-in model (`tests\ui\fake-llm.ps1`) answers with a realistic delay; `-Model gemini` uses the real one, with the key in `$env:OPENPROOF_TEST_KEY`. `accept-all` accepts whatever the model suggests in an email; `typing` types it at a person's pace and times each sentence's underlines. Each run writes `result.json` (time to underlines, click-to-change for every Accept, any flicker), screenshots, OpenProof's log and `model-calls.jsonl`.
   How it reports its outcome is tested without a desktop, on any system with PowerShell 7: `pwsh -NoProfile -File tests/ui/run.tests.ps1`.
+- macOS VM check (in the `windock-test` Tart VM, never on a real desktop; exit code 0 only on PASS): `tests/macos-vm/run.sh target/release/openproof`. See [tests/macos-vm/README.md](tests/macos-vm/README.md).
 - Model call timings: set `OPENPROOF_TRACE_FILE=calls.jsonl` and OpenProof appends one line per call to a hosted model (start, duration, prompt, sentence length; never the text).
 - Snapshot of the review panel without showing it: set `OPENPROOF_REVIEW_SNAPSHOT=out.png` and run `openproof review in.json out.json`.
 

@@ -18,7 +18,8 @@ echo "CYCLES: $((200-bad)) of 200 hides left nothing on screen ($(( (200-bad)*10
 back=0
 for i in 1 2 3 4 5; do
   echo "{\"cmd\":\"show\",\"x\":684,\"y\":562,\"card\":$A}" >&3; sleep 0.5; echo '{"cmd":"hide"}' >&3; sleep 0.5
-  ./display-mode-flip >/dev/null; w=$(./window-bounds-of-pid $P); case "$w" in *-32000*|"") ;; *) back=$((back+1)); echo "  display change $i: hidden card back on screen at $w";; esac
+  if ! ./display-mode-flip >/dev/null; then back=$((back+1)); echo "  display change $i: display-mode-flip failed"; continue; fi
+  w=$(./window-bounds-of-pid $P); case "$w" in *-32000*|"") ;; *) back=$((back+1)); echo "  display change $i: hidden card back on screen at $w";; esac
 done
 echo "DISPLAY CHANGE: $((5-back)) of 5 kept the hidden card off screen"
 # 3) card A, hide, card B: B must be drawn
@@ -34,4 +35,6 @@ for i in $(seq 1 20); do
 done
 echo "REPAINT: $ok of 20 showed card B on screen after a hide"
 grep -c '"event":"size"' out.txt | sed 's/^/  size events: /'
-echo '{"cmd":"quit"}' >&3; exec 3>&-; sleep 1; kill $P 2>/dev/null
+echo '{"cmd":"quit"}' >&3; exec 3>&-; sleep 1; kill $P 2>/dev/null || true
+fail=; [ $bad = 0 ] || fail="$fail cycles"; [ $back = 0 ] || fail="$fail display-change"; [ $ok = 20 ] || fail="$fail repaint"
+[ -z "$fail" ] && { echo PASS; exit 0; }; echo "FAIL:$fail"; exit 1
