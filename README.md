@@ -204,5 +204,6 @@ tests/demo-chrome.ps1   visible demo in a throwaway Chrome window, optionally re
   How it reports its outcome is tested without a desktop, on any system with PowerShell 7: `pwsh -NoProfile -File tests/ui/run.tests.ps1`.
 - Model call timings: set `OPENPROOF_TRACE_FILE=calls.jsonl` and OpenProof appends one line per call to a hosted model (start, duration, prompt, sentence length; never the text).
 - Snapshot of the review panel without showing it: set `OPENPROOF_REVIEW_SNAPSHOT=out.png` and run `openproof review in.json out.json`.
+- Closing the Mac review panel or card from a shell while the menu-bar app keeps running (each is its own `openproof review <in> <out>` or `openproof card` process): `for p in $(pgrep -x openproof); do ps -o args= -p $p | grep -Eq ' review [^ ]+ [^ ]+\.json$' && kill $p; done`, with `' card$'` in place of the pattern for the card. The patterns match the end of the command line, so a folder named `review` or `card` in the app's path does not select the menu-bar app. Agents' Bash guard refuses `pkill -f` and `pgrep -f`; they would also match the menu-bar app.
 
 Licence: Apache-2.0. The word list in `crates/openproof-core/data` is from SCOWL/ESDB by Kevin Atkinson; see `WORDS-LICENSE.txt`.
