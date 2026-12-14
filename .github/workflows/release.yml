@@ -1,13 +1,10 @@
 # Publishes vX.Y.Z (the workspace version in Cargo.toml) with the Mac
-# downloads, once per version: on a push to main that changes the app,
+# downloads, once per version: on the daily or manual dispatch from main,
 # when that version has no tag yet. Only while the repository is public
 # (private macOS minutes cost ten times as much).
 name: Release
 
 on:
-  push:
-    branches: [main]
-    paths: ["crates/**", "Cargo.toml", "Cargo.lock", "scripts/**", ".github/workflows/release.yml"]
   workflow_dispatch:
 
 permissions:
@@ -18,7 +15,7 @@ concurrency:
 
 jobs:
   version:
-    if: ${{ !github.event.repository.private }}
+    if: github.ref == 'refs/heads/main' && !github.event.repository.private
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.version.outputs.tag }}
@@ -29,7 +26,9 @@ jobs:
         run: |
           tag="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then untagged=false; else untagged=true; fi
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          existing=$(git ls-remote --tags origin "refs/tags/$tag")
+          if [[ -n "$existing" ]]; then untagged=false; else untagged=true; fi
           echo "untagged=$untagged" >> "$GITHUB_OUTPUT"
           echo "$tag untagged=$untagged"
 

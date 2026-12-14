@@ -193,7 +193,7 @@ tests/demo-chrome.ps1   visible demo in a throwaway Chrome window, optionally re
 ```
 
 - Unit tests: `cargo test`
-- Releases: raise `version` in `Cargo.toml` and push to main. `.github/workflows/release.yml` tests, builds and signs the Mac app (`scripts/macos-release.sh`), checks that it starts, and publishes `vX.Y.Z` with `OpenProof-macOS.dmg` and `OpenProof-macOS.zip`. It runs only while the repository is public; run it again by hand with `gh workflow run release.yml`.
+- Releases: raise `version` in `Cargo.toml` and push to main. The daily check at 07:10 London time bundles all changes since the last release. It skips versions that already have a tag. `.github/workflows/release.yml` tests, builds and signs the Mac app (`scripts/macos-release.sh`), checks that it starts, and publishes `vX.Y.Z` with `OpenProof-macOS.dmg` and `OpenProof-macOS.zip`. It runs only while the repository is public; run it early by hand with `gh workflow run release.yml --ref main`.
 - End-to-end (sends real keystrokes to its own test window; waits until you're idle):
   `powershell -File tests\e2e-windows.ps1 [-Control TextBox|RichTextBox|Wpf] [-ForceTyped] [-Chunk] [-NoEarlyTick]`
   (`-Chunk -Control Wpf`: one passage mark and the Proofread tab; `-NoEarlyTick`: no tick until checking is over)
