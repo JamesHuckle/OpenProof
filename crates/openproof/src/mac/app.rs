@@ -840,8 +840,15 @@ mod tests {
     fn applies_a_review_in_a_gmail_shaped_draft_in_chrome() {
         let (pid, process) = frontmost().expect("an app in front");
         ax::wake_web_accessibility(pid);
-        std::thread::sleep(Duration::from_secs(1));
-        let Ok(f) = ax::read_focused(pid, &process) else { panic!("no readable text box in {process}") };
+        let mut read = ax::read_focused(pid, &process);
+        for _ in 0..20 {
+            if read.is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+            read = ax::read_focused(pid, &process);
+        }
+        let Ok(f) = read else { panic!("no readable text box in {process}") };
         let fixed = f.text.replace("check if you", "check whether you").replace("Thanks a lot,", "Thanks so much,");
         assert_ne!(fixed, f.text, "the draft is not the test page");
         apply(&f, &f.text, &fixed).unwrap();
