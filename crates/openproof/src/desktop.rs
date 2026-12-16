@@ -235,7 +235,9 @@ mod tests {
         // "Thanks" at 152 selected "hanks " and "James" at 166 "mes\n-".
         let t = "Hi Sam,\nI wanted to check if you are free next week. Let me know if Tuesday works.\nWe could meet at the office, or if you prefer we can talk on a call.\nThanks a lot,\nJames\n\n-- \nJames Huckle | Zoon";
         assert_eq!(selection_retry(t, 152, 152, "hanks "), Some(151));
-        assert_eq!(selection_retry(t, 166, 166, "mes\n-"), Some(164));
+        // Chrome reports one line break where the text has two: no place
+        // for it, so nothing is written.
+        assert_eq!(selection_retry(t, 166, 166, "mes\n-"), None);
         assert_eq!(selection_retry(t, 152, 152, "Thanks"), None); // where it belongs
         assert_eq!(selection_retry(t, 152, 152, ""), None); // nothing selected yet
         assert_eq!(selection_retry(t, 152, 152, "nowhere"), None);
