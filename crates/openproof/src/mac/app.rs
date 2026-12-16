@@ -544,7 +544,7 @@ impl Worker {
                 std::thread::sleep(Duration::from_millis(120));
                 let fixed = format!("{}{}{}", &text[..s.start], s.replacements[0], &text[s.end..]);
                 let base = Focused { text: text.clone(), selection: (0, 0), ..f.clone() };
-                match self.apply(&base, &text, &fixed) {
+                match apply(&base, &text, &fixed) {
                     Ok(()) => log(&format!("accepted one {:?} fix in {}", s.category, f.process)),
                     Err(why) => {
                         log(&format!("accept: FAILED in {}: {why}", f.process));
@@ -612,7 +612,7 @@ impl Worker {
         let Some(final_text) = output.final_text else { return };
         std::thread::sleep(Duration::from_millis(150));
         let started = Instant::now();
-        let applied = self.apply(&f, &text, &final_text);
+        let applied = apply(&f, &text, &final_text);
         log(&format!("review apply in {process}: success={}, {} ms", applied.is_ok(), started.elapsed().as_millis()));
         match applied {
             Ok(()) => {
@@ -657,68 +657,68 @@ impl Worker {
         let _ = std::fs::remove_file(&out_path);
         out
     }
+}
 
-    /// Writes the accepted text back, sentence by sentence: select the
-    /// sentence and replace it through Accessibility (formatting elsewhere
-    /// is untouched), else paste over it. Stops at the first surprise.
-    fn apply(&self, f: &Focused, original: &str, final_text: &str) -> Result<(), String> {
-        let app = app_name(&f.process);
-        let now = f.element.value().ok_or_else(|| format!("OpenProof can no longer read {app}'s text box, so nothing was changed."))?;
-        if now != f.text {
-            return Err("The text changed while the review was open, so nothing was changed.".into());
-        }
-        // The whole field before and after (a selection is part of it).
-        let (start, len) = f.selection;
-        let (whole_before, whole_after) = if len > 0 {
-            let (a, b) = (ax::byte_at(&now, start), ax::byte_at(&now, start + len));
-            (now.clone(), format!("{}{}{}", &now[..a], final_text, &now[b..]))
-        } else {
-            (original.to_string(), final_text.to_string())
-        };
-        let blocks = changed_blocks(&whole_before, &whole_after);
-        // How far earlier changes moved the text after them.
-        let mut shift = 0isize;
-        for (i, (from, old, new)) in blocks.iter().enumerate() {
-            let current = f.element.value().unwrap_or_default();
-            // The copy of the sentence where it was reviewed, not an
-            // identical one elsewhere.
-            let Some(at) = crate::desktop::nearest(&current, old, from.saturating_add_signed(shift)) else {
-                return Err(format!("A sentence to change is no longer there ({i} of {} changes made). Check the text.", blocks.len()));
-            };
-            shift += new.len() as isize - old.len() as isize;
-            let expected = format!("{}{}{}", &current[..at], new, &current[at + old.len()..]);
-            let u_at = ax::utf16_at(&current, at);
-            // Never write over a selection that does not hold exactly the
-            // words to change.
-            let not_selected = |e: String| {
-                log(&format!("apply: change {} of {} in {}: {e}", i + 1, blocks.len(), f.process));
-                format!("{app} did not let OpenProof select the right words ({i} of {} changes made), so they were not changed.", blocks.len())
-            };
-            let asked = f.element.select_checked(&current, u_at, old, u_at).map_err(&not_selected)?;
-            let shows = || f.element.value().as_deref() == Some(expected.as_str());
-            let mut done = f.element.replace_selection(new) && wait_for(&shows, 400);
-            if !done && f.element.value().as_deref() == Some(current.as_str()) {
-                // Unchanged (Chrome takes the edit without making it): paste
-                // over the words, once they are certainly selected again.
-                f.element.select_checked(&current, u_at, old, asked).map_err(&not_selected)?;
-                done = keys::paste(new, shows).is_ok();
-            }
-            if !done {
-                let now = f.element.value().unwrap_or_default();
-                let (held, wanted) = crate::desktop::difference(&now, &expected);
-                log(&format!("apply: change {} of {} not shown in {}: holds {held:?} where {wanted:?} was expected", i + 1, blocks.len(), f.process));
-                return Err(if i == 0 && now == current {
-                    format!("{app} did not accept the change, so nothing was changed.")
-                } else {
-                    format!("{app} did not show the change as expected ({i} of {} made). Check the text.", blocks.len())
-                });
-            }
-        }
-        // The caret back where the user left it, moved past the changes.
-        f.element.select(moved_caret(&whole_before, &whole_after, start), 0);
-        log(&format!("applied {} sentence(s) in {}", blocks.len(), f.process));
-        Ok(())
+/// Writes the accepted text back, sentence by sentence: select the
+/// sentence and replace it through Accessibility (formatting elsewhere
+/// is untouched), else paste over it. Stops at the first surprise.
+fn apply(f: &Focused, original: &str, final_text: &str) -> Result<(), String> {
+    let app = app_name(&f.process);
+    let now = f.element.value().ok_or_else(|| format!("OpenProof can no longer read {app}'s text box, so nothing was changed."))?;
+    if now != f.text {
+        return Err("The text changed while the review was open, so nothing was changed.".into());
     }
+    // The whole field before and after (a selection is part of it).
+    let (start, len) = f.selection;
+    let (whole_before, whole_after) = if len > 0 {
+        let (a, b) = (ax::byte_at(&now, start), ax::byte_at(&now, start + len));
+        (now.clone(), format!("{}{}{}", &now[..a], final_text, &now[b..]))
+    } else {
+        (original.to_string(), final_text.to_string())
+    };
+    let blocks = changed_blocks(&whole_before, &whole_after);
+    // How far earlier changes moved the text after them.
+    let mut shift = 0isize;
+    for (i, (from, old, new)) in blocks.iter().enumerate() {
+        let current = f.element.value().unwrap_or_default();
+        // The copy of the sentence where it was reviewed, not an
+        // identical one elsewhere.
+        let Some(at) = crate::desktop::nearest(&current, old, from.saturating_add_signed(shift)) else {
+            return Err(format!("A sentence to change is no longer there ({i} of {} changes made). Check the text.", blocks.len()));
+        };
+        shift += new.len() as isize - old.len() as isize;
+        let expected = format!("{}{}{}", &current[..at], new, &current[at + old.len()..]);
+        let u_at = ax::utf16_at(&current, at);
+        // Never write over a selection that does not hold exactly the
+        // words to change.
+        let not_selected = |e: String| {
+            log(&format!("apply: change {} of {} in {}: {e}", i + 1, blocks.len(), f.process));
+            format!("{app} did not let OpenProof select the right words ({i} of {} changes made), so they were not changed.", blocks.len())
+        };
+        let asked = f.element.select_checked(&current, u_at, old, u_at).map_err(&not_selected)?;
+        let shows = || f.element.value().as_deref() == Some(expected.as_str());
+        let mut done = f.element.replace_selection(new) && wait_for(&shows, 400);
+        if !done && f.element.value().as_deref() == Some(current.as_str()) {
+            // Unchanged (Chrome takes the edit without making it): paste
+            // over the words, once they are certainly selected again.
+            f.element.select_checked(&current, u_at, old, asked).map_err(&not_selected)?;
+            done = keys::paste(new, shows).is_ok();
+        }
+        if !done {
+            let now = f.element.value().unwrap_or_default();
+            let (held, wanted) = crate::desktop::difference(&now, &expected);
+            log(&format!("apply: change {} of {} not shown in {}: holds {held:?} where {wanted:?} was expected", i + 1, blocks.len(), f.process));
+            return Err(if i == 0 && now == current {
+                format!("{app} did not accept the change, so nothing was changed.")
+            } else {
+                format!("{app} did not show the change as expected ({i} of {} made). Check the text.", blocks.len())
+            });
+        }
+    }
+    // The caret back where the user left it, moved past the changes.
+    f.element.select(moved_caret(&whole_before, &whole_after, start), 0);
+    log(&format!("applied {} sentence(s) in {}", blocks.len(), f.process));
+    Ok(())
 }
 
 /// One line per badge change, so a test can follow what happened.
@@ -830,6 +830,22 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    /// In the macOS VM, with tests/macos-vm/gmail-draft.html open and in
+    /// front in Chrome (see tests/macos-vm/README.md): the second change is
+    /// past where Chrome's selections land off by a character.
+    #[test]
+    #[ignore]
+    fn applies_a_review_in_a_gmail_shaped_draft_in_chrome() {
+        let (pid, process) = frontmost().expect("an app in front");
+        ax::wake_web_accessibility(pid);
+        std::thread::sleep(Duration::from_secs(1));
+        let Ok(f) = ax::read_focused(pid, &process) else { panic!("no readable text box in {process}") };
+        let fixed = f.text.replace("check if you", "check whether you").replace("Thanks a lot,", "Thanks so much,");
+        assert_ne!(fixed, f.text, "the draft is not the test page");
+        apply(&f, &f.text, &fixed).unwrap();
+        assert_eq!(f.element.value().unwrap(), fixed);
+    }
+
     #[test]
     fn mac_app_names_match_the_app_styles() {
         assert_eq!(super::process_name("Google Chrome"), "chrome");
