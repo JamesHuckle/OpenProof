@@ -1523,7 +1523,9 @@ impl Worker {
                     let caret = self.uia.caret_offset(&f.element);
                     let mut done = 0;
                     let mut failed = String::new();
-                    for (old, new) in &blocks {
+                    // How far earlier changes moved the text after them.
+                    let mut shift = 0isize;
+                    for (from, old, new) in &blocks {
                         // Re-read: earlier replacements shift the text.
                         let Some(current) = self.read_same(&f.element).map(|n| n.text) else {
                             return Err(if done == 0 {
@@ -1532,10 +1534,13 @@ impl Worker {
                                 format!("OpenProof lost {app}'s text box after {done} of {} changes. Check the text.", blocks.len())
                             });
                         };
-                        let result = match current.find(old.as_str()) {
+                        // The copy of the sentence where it was reviewed, not an
+                        // identical one elsewhere.
+                        let result = match crate::desktop::nearest(&current, old, from.saturating_add_signed(shift)) {
                             Some(at) => self.replace_in_field(f, &current, at, old, new),
                             None => Err("A sentence to change is no longer there.".into()),
                         };
+                        shift += new.len() as isize - old.len() as isize;
                         match result {
                             Ok(_) => done += 1,
                             Err(e) => {

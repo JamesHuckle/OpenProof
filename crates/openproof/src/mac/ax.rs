@@ -151,6 +151,37 @@ impl Element {
         ok
     }
 
+    /// Selects `old`, which starts at UTF-16 offset `at` of `text` (the
+    /// field's text), asking first at `ask`, and makes sure exactly it is
+    /// selected: Chrome selects a moment later, and in rich editors (Gmail)
+    /// sometimes a few characters away, so a selection that lands off is
+    /// asked for again where it belongs. Returns where it was asked for when
+    /// it held; an error says what was selected instead (for the log).
+    pub fn select_checked(&self, text: &str, at: usize, old: &str, mut ask: usize) -> Result<usize, String> {
+        let mut got = String::new();
+        for _ in 0..4 {
+            if !self.select(ask, utf16_len(old)) {
+                return Err(format!("selecting {old:?} at {ask} was refused"));
+            }
+            let deadline = std::time::Instant::now() + Duration::from_millis(600);
+            loop {
+                got = self.string("AXSelectedText").unwrap_or_default();
+                if got == old {
+                    return Ok(ask);
+                }
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            match crate::desktop::selection_retry(text, at, ask, &got) {
+                Some(next) => ask = next,
+                None => break,
+            }
+        }
+        Err(format!("asked for {old:?} at {at} (last at {ask}), the app selected {got:?}"))
+    }
+
     /// Replaces the selected text, as typing would (keeps formatting elsewhere).
     pub fn replace_selection(&self, text: &str) -> bool {
         self.set("AXSelectedText", CFString::new(text).as_CFTypeRef())

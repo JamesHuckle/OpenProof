@@ -676,26 +676,38 @@ impl Worker {
             (original.to_string(), final_text.to_string())
         };
         let blocks = changed_blocks(&whole_before, &whole_after);
-        for (i, (old, new)) in blocks.iter().enumerate() {
+        // How far earlier changes moved the text after them.
+        let mut shift = 0isize;
+        for (i, (from, old, new)) in blocks.iter().enumerate() {
             let current = f.element.value().unwrap_or_default();
-            let Some(at) = current.find(old.as_str()) else {
+            // The copy of the sentence where it was reviewed, not an
+            // identical one elsewhere.
+            let Some(at) = crate::desktop::nearest(&current, old, from.saturating_add_signed(shift)) else {
                 return Err(format!("A sentence to change is no longer there ({i} of {} changes made). Check the text.", blocks.len()));
             };
+            shift += new.len() as isize - old.len() as isize;
             let expected = format!("{}{}{}", &current[..at], new, &current[at + old.len()..]);
-            let (u_at, u_len) = (ax::utf16_at(&current, at), ax::utf16_len(old));
-            if !f.element.select(u_at, u_len) {
-                return Err(format!("{app} did not let OpenProof select the text ({i} of {} changes made).", blocks.len()));
-            }
+            let u_at = ax::utf16_at(&current, at);
+            // Never write over a selection that does not hold exactly the
+            // words to change.
+            let not_selected = |e: String| {
+                log(&format!("apply: change {} of {} in {}: {e}", i + 1, blocks.len(), f.process));
+                format!("{app} did not let OpenProof select the right words ({i} of {} changes made), so they were not changed.", blocks.len())
+            };
+            let asked = f.element.select_checked(&current, u_at, old, u_at).map_err(&not_selected)?;
             let shows = || f.element.value().as_deref() == Some(expected.as_str());
             let mut done = f.element.replace_selection(new) && wait_for(&shows, 400);
             if !done && f.element.value().as_deref() == Some(current.as_str()) {
-                // Unchanged: paste over the selection instead.
-                f.element.select(u_at, u_len);
+                // Unchanged (Chrome takes the edit without making it): paste
+                // over the words, once they are certainly selected again.
+                f.element.select_checked(&current, u_at, old, asked).map_err(&not_selected)?;
                 done = keys::paste(new, shows).is_ok();
             }
             if !done {
-                log(&format!("apply: change {} of {} not shown in {}", i + 1, blocks.len(), f.process));
-                return Err(if i == 0 && f.element.value().as_deref() == Some(current.as_str()) {
+                let now = f.element.value().unwrap_or_default();
+                let (held, wanted) = crate::desktop::difference(&now, &expected);
+                log(&format!("apply: change {} of {} not shown in {}: holds {held:?} where {wanted:?} was expected", i + 1, blocks.len(), f.process));
+                return Err(if i == 0 && now == current {
                     format!("{app} did not accept the change, so nothing was changed.")
                 } else {
                     format!("{app} did not show the change as expected ({i} of {} made). Check the text.", blocks.len())

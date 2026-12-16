@@ -59,8 +59,9 @@ pub fn app_name(process: &str) -> String {
 }
 
 /// Groups the differences between `original` and `final_text` into whole
-/// sentences: (old sentence text, new sentence text).
-pub fn changed_blocks(original: &str, final_text: &str) -> Vec<(String, String)> {
+/// sentences: (where the old sentence starts in `original`, old sentence
+/// text, new sentence text).
+pub fn changed_blocks(original: &str, final_text: &str) -> Vec<(usize, String, String)> {
     let edits = diff::word_edits(original, final_text);
     let sentences = text::split_sentences(original);
     let mut blocks: Vec<std::ops::Range<usize>> = Vec::new();
@@ -82,9 +83,31 @@ pub fn changed_blocks(original: &str, final_text: &str) -> Vec<(String, String)>
                 .collect();
             let old = original[b.clone()].to_string();
             let new = diff::apply_edits(&old, &inside);
-            (old, new)
+            (b.start, old, new)
         })
         .collect()
+}
+
+/// The byte offset of the copy of `needle` in `text` nearest byte `near`:
+/// finds a sentence where it is expected even when the same sentence is
+/// also elsewhere.
+pub fn nearest(text: &str, needle: &str, near: usize) -> Option<usize> {
+    if needle.is_empty() {
+        return None;
+    }
+    text.match_indices(needle).map(|(i, _)| i).min_by_key(|&i| i.abs_diff(near))
+}
+
+/// Where to ask for a selection next, so that it lands on UTF-16 offset
+/// `want` of `text`, when asking at `asked` selected `got` instead.
+/// Chrome's rich editors (Gmail) count some line breaks differently in a
+/// selection than in their text, so a selection can land a few characters
+/// away (2026-12-16: "Thanks a lot," became "TThanks so much,ames"); the
+/// copy of `got` nearest where it was asked for says how far. None when
+/// `got` is not near there, or is where it was asked for.
+pub fn selection_retry(text: &str, want: usize, asked: usize, got: &str) -> Option<usize> {
+    let landed = text.match_indices(got).filter(|_| !got.is_empty()).map(|(i, _)| text::utf16_offset(text, i)).min_by_key(|u| u.abs_diff(asked))?;
+    (landed != asked && landed.abs_diff(asked) <= 50).then(|| (asked + want).checked_sub(landed)).flatten()
 }
 
 /// The parts of two texts that differ, with a little of what is around them
@@ -148,7 +171,7 @@ pub fn tray_icon_rgba() -> (Vec<u8>, u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{changed_blocks, moved_caret};
+    use super::{changed_blocks, moved_caret, nearest, selection_retry};
 
     #[test]
     fn messages_name_apps_as_people_know_them() {
@@ -193,7 +216,28 @@ mod tests {
         let f = "Hello there. I have an apple. This is fine.\nThey're going home.";
         assert_eq!(
             changed_blocks(o, f),
-            vec![("I has a apple.".to_string(), "I have an apple.".to_string()), ("Their going home.".to_string(), "They're going home.".to_string())]
+            vec![(13, "I has a apple.".to_string(), "I have an apple.".to_string()), (42, "Their going home.".to_string(), "They're going home.".to_string())]
         );
+    }
+
+    #[test]
+    fn finds_the_copy_of_a_sentence_where_it_is_expected() {
+        let t = "I has one. Then. I has one.";
+        assert_eq!(nearest(t, "I has one.", 17), Some(17));
+        assert_eq!(nearest(t, "I has one.", 3), Some(0));
+        assert_eq!(nearest(t, "missing", 0), None);
+        assert_eq!(nearest(t, "", 5), None);
+    }
+
+    #[test]
+    fn a_selection_that_lands_off_is_asked_for_again_where_it_belongs() {
+        // Chrome on a Gmail-shaped draft (macOS VM, 2026-12-16): asking for
+        // "Thanks" at 152 selected "hanks " and "James" at 166 "mes\n-".
+        let t = "Hi Sam,\nI wanted to check if you are free next week. Let me know if Tuesday works.\nWe could meet at the office, or if you prefer we can talk on a call.\nThanks a lot,\nJames\n\n-- \nJames Huckle | Zoon";
+        assert_eq!(selection_retry(t, 152, 152, "hanks "), Some(151));
+        assert_eq!(selection_retry(t, 166, 166, "mes\n-"), Some(164));
+        assert_eq!(selection_retry(t, 152, 152, "Thanks"), None); // where it belongs
+        assert_eq!(selection_retry(t, 152, 152, ""), None); // nothing selected yet
+        assert_eq!(selection_retry(t, 152, 152, "nowhere"), None);
     }
 }
