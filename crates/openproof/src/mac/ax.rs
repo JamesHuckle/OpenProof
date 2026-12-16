@@ -160,34 +160,46 @@ impl Element {
     pub fn select_checked(&self, text: &str, at: usize, old: &str, mut ask: usize) -> Result<usize, String> {
         // Chrome takes the end of a line for the start of the next one, so
         // a selection ending there takes the line break with it when pasted
-        // over ("Thanks so much,James"): select one character short, then
-        // Shift+Right arrow, which stays on the line.
-        let line_end = !old.is_empty() && text[byte_at(text, at) + old.len()..].starts_with('\n');
+        // over ("Thanks so much,James"): select up to the last character,
+        // then Shift+Right arrow, which stays on the line.
+        let line_end = text[byte_at(text, at) + old.len()..].starts_with('\n');
+        let short = match old.chars().last() {
+            Some(c) if line_end => &old[..old.len() - c.len_utf8()],
+            _ => old,
+        };
         let mut got = String::new();
         for _ in 0..4 {
-            if !self.select(ask, utf16_len(old) - usize::from(line_end)) {
-                return Err(format!("selecting {old:?} at {ask} was refused"));
+            if !self.select(ask, utf16_len(short)) {
+                return Err(format!("selecting {short:?} at {ask} was refused"));
             }
-            if line_end {
-                super::keys::extend_selection_by_one();
-            }
-            let deadline = std::time::Instant::now() + Duration::from_millis(600);
-            loop {
-                got = self.string("AXSelectedText").unwrap_or_default();
-                if got == old {
+            got = self.selected_text_once(short);
+            if got == short {
+                if short.len() == old.len() {
                     return Ok(ask);
                 }
-                if std::time::Instant::now() >= deadline {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(40));
+                super::keys::extend_selection_by_one();
+                got = self.selected_text_once(old);
+                return if got == old { Ok(ask) } else { Err(format!("Shift+Right after {short:?} at {ask} selected {got:?}")) };
             }
             match crate::desktop::selection_retry(text, at, ask, &got) {
                 Some(next) => ask = next,
                 None => break,
             }
         }
-        Err(format!("asked for {old:?} at {at} (last at {ask}), the app selected {got:?}"))
+        Err(format!("asked for {short:?} at {at} (last at {ask}), the app selected {got:?}"))
+    }
+
+    /// The selected text once it is `want` (Chrome selects a moment
+    /// late), else what is selected after 600 ms.
+    fn selected_text_once(&self, want: &str) -> String {
+        let deadline = std::time::Instant::now() + Duration::from_millis(600);
+        loop {
+            let got = self.string("AXSelectedText").unwrap_or_default();
+            if got == want || std::time::Instant::now() >= deadline {
+                return got;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
     }
 
     /// Replaces the selected text, as typing would (keeps formatting elsewhere).
