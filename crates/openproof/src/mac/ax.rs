@@ -158,10 +158,18 @@ impl Element {
     /// asked for again where it belongs. Returns where it was asked for when
     /// it held; an error says what was selected instead (for the log).
     pub fn select_checked(&self, text: &str, at: usize, old: &str, mut ask: usize) -> Result<usize, String> {
+        // Chrome takes the end of a line for the start of the next one, so
+        // a selection ending there takes the line break with it when pasted
+        // over ("Thanks so much,James"): select one character short, then
+        // Shift+Right arrow, which stays on the line.
+        let line_end = !old.is_empty() && text[byte_at(text, at) + old.len()..].starts_with('\n');
         let mut got = String::new();
         for _ in 0..4 {
-            if !self.select(ask, utf16_len(old)) {
+            if !self.select(ask, utf16_len(old) - usize::from(line_end)) {
                 return Err(format!("selecting {old:?} at {ask} was refused"));
+            }
+            if line_end {
+                super::keys::extend_selection_by_one();
             }
             let deadline = std::time::Instant::now() + Duration::from_millis(600);
             loop {
