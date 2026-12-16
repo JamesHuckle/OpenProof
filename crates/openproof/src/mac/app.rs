@@ -830,6 +830,8 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     /// In the macOS VM, with tests/macos-vm/gmail-draft.html open and in
     /// front in Chrome (see tests/macos-vm/README.md): the second change is
     /// past where Chrome's selections land off by a character.
