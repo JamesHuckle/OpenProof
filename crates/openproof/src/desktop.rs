@@ -100,13 +100,31 @@ pub fn nearest(text: &str, needle: &str, near: usize) -> Option<usize> {
 
 /// Where to ask for a selection next, so that it lands on UTF-16 offset
 /// `want` of `text`, when asking at `asked` selected `got` instead.
-/// Chrome's rich editors (Gmail) count some line breaks differently in a
+/// Chrome's rich editors (Gmail) count line breaks differently in a
 /// selection than in their text, so a selection can land a few characters
-/// away (2026-12-16: "Thanks a lot," became "TThanks so much,ames"); the
-/// copy of `got` nearest where it was asked for says how far. None when
-/// `got` is not near there, or is where it was asked for.
+/// away (2026-12-16: "Thanks a lot," became "TThanks so much,ames"), and
+/// its text can leave a line break out. The copy of `got` (line breaks
+/// aside) nearest where it was asked for says how far off it landed. None
+/// when `got` is not near there, or is where it was asked for.
 pub fn selection_retry(text: &str, want: usize, asked: usize, got: &str) -> Option<usize> {
-    let landed = text.match_indices(got).filter(|_| !got.is_empty()).map(|(i, _)| text::utf16_offset(text, i)).min_by_key(|u| u.abs_diff(asked))?;
+    // The text without line breaks, each unit with its offset in `text`.
+    let mut at = 0;
+    let flat: Vec<(u16, usize)> = text
+        .encode_utf16()
+        .map(|u| {
+            at += 1;
+            (u, at - 1)
+        })
+        .filter(|&(u, _)| u != u16::from(b'\n'))
+        .collect();
+    let needle: Vec<u16> = got.encode_utf16().filter(|&u| u != u16::from(b'\n')).collect();
+    if needle.is_empty() || needle.len() > flat.len() {
+        return None;
+    }
+    let landed = (0..=flat.len() - needle.len())
+        .filter(|&i| flat[i..i + needle.len()].iter().map(|p| p.0).eq(needle.iter().copied()))
+        .map(|i| flat[i].1)
+        .min_by_key(|u| u.abs_diff(asked))?;
     (landed != asked && landed.abs_diff(asked) <= 50).then(|| (asked + want).checked_sub(landed)).flatten()
 }
 
@@ -235,9 +253,10 @@ mod tests {
         // "Thanks" at 152 selected "hanks " and "James" at 166 "mes\n-".
         let t = "Hi Sam,\nI wanted to check if you are free next week. Let me know if Tuesday works.\nWe could meet at the office, or if you prefer we can talk on a call.\nThanks a lot,\nJames\n\n-- \nJames Huckle | Zoon";
         assert_eq!(selection_retry(t, 152, 152, "hanks "), Some(151));
-        // Chrome reports one line break where the text has two: no place
-        // for it, so nothing is written.
-        assert_eq!(selection_retry(t, 166, 166, "mes\n-"), None);
+        // In the selected text Chrome leaves a line break out, or keeps one
+        // of two.
+        assert_eq!(selection_retry(t, 152, 153, "hanks a lot,J"), Some(151));
+        assert_eq!(selection_retry(t, 166, 166, "mes\n-"), Some(164));
         assert_eq!(selection_retry(t, 152, 152, "Thanks"), None); // where it belongs
         assert_eq!(selection_retry(t, 152, 152, ""), None); // nothing selected yet
         assert_eq!(selection_retry(t, 152, 152, "nowhere"), None);
