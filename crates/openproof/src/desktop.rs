@@ -255,7 +255,7 @@ mod tests {
         assert_eq!(selection_retry(t, 152, 152, "hanks "), Some(151));
         // In the selected text Chrome leaves a line break out, or keeps one
         // of two.
-        assert_eq!(selection_retry(t, 152, 153, "hanks a lot,J"), Some(151));
+        assert_eq!(selection_retry(t, 152, 152, "hanks a lot,J"), Some(151));
         assert_eq!(selection_retry(t, 166, 166, "mes\n-"), Some(164));
         assert_eq!(selection_retry(t, 152, 152, "Thanks"), None); // where it belongs
         assert_eq!(selection_retry(t, 152, 152, ""), None); // nothing selected yet
